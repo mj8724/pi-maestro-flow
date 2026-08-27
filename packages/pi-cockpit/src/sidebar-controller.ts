@@ -32,6 +32,13 @@ export interface SidebarComponentOptions {
 	getScrollStart(): number;
 	/** Row id (`Section:i`) selected in browse mode, for the highlight. */
 	getFocusedRowId?(): string | undefined;
+	/** Active layout mode; "opencode" appends the Status row. */
+	getLayout?(): CockpitConfig["layout"];
+	/**
+	 * One-line status string for the opencode Status row (host default Working
+	 * label + model tag only). Returning undefined omits the row.
+	 */
+	getStatusLine?(): string | undefined;
 	theme: Theme;
 	onRenderError?(error: unknown): void;
 	now?(): number;
@@ -66,6 +73,8 @@ export function createSidebarComponent(options: SidebarComponentOptions): Compon
 					resizing,
 					scrollStart: options.getScrollStart(),
 					...(options.getFocusedRowId ? { focusedRowId: options.getFocusedRowId() } : {}),
+					...(options.getLayout ? { layout: options.getLayout() } : {}),
+					...(options.getStatusLine ? { statusLine: options.getStatusLine() } : {}),
 				});
 			} catch (error) {
 				reportRenderError(error);
@@ -124,6 +133,10 @@ export interface SidebarControllerOptions {
 	getNavWidth?(): number;
 	/** TUI instance for detecting capturing overlays while browse mode is active. */
 	getTui?(): TUI | undefined;
+	/** Active layout mode; "opencode" appends the Status row to the sidebar. */
+	getLayout?(): CockpitConfig["layout"];
+	/** One-line status string for the opencode Status row; undefined omits it. */
+	getStatusLine?(): string | undefined;
 }
 
 export function createSidebarController(options: SidebarControllerOptions): SidebarController {
@@ -417,6 +430,8 @@ export function createSidebarController(options: SidebarControllerOptions): Side
 						isResizing: split.isResizing,
 						getScrollStart: () => (focused ? focusScroll : 0),
 						getFocusedRowId: () => (focused ? focusSelectedId : undefined),
+						...(options.getLayout ? { getLayout: options.getLayout } : {}),
+						...(options.getStatusLine ? { getStatusLine: options.getStatusLine } : {}),
 						theme,
 						...(options.now ? { now: options.now } : {}),
 						onRenderError: (error) => {

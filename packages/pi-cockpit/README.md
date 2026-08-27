@@ -84,6 +84,8 @@ Cockpit has no package dependency on `pi-maestro-flow`. It observes optional pro
     "showMaestro": false,
     "maxLength": 80
   },
+  "layout": "classic",
+  "sidebarOpencodeWidth": 42,
   "theme": ""
 }
 ```
@@ -93,6 +95,8 @@ Cockpit has no package dependency on `pi-maestro-flow`. It observes optional pro
 - `agentsMode` / `todoMode`: `"list"` or `"compact"`.
 - `todoExpanded`: when `true`, expands the todo widget by default.
 - `stackStyle`: `"classic"` keeps the separate Todo/Agent widgets; `"zen"` projects MISSION, WORK, and ACTORS into one borderless stack. The default remains `"classic"`.
+- **`layout`**: `"classic"` (default) keeps the legacy surface assembly. `"opencode"` reorganizes the surfaces after the opencode TUI structure — the sidebar dock is forced on at a fixed width, the stack is forced into the unified Zen projection, an empty stack shows a single centered prompt (instead of going silent), and a fixed Status row is pinned at the bottom of the sidebar (model tag + host-default Working label only; never Todo/agent content, per the Working-state spec). On a narrow terminal (< 104 columns) the dock still degrades to the widget stack. While `layout` is `"opencode"`, `sidebar.mode` is read-only (forced `"on"`) and `/cockpit sidebar off`/`auto` is refused — switch back to `classic` first.
+- `sidebarOpencodeWidth`: dock width used while `layout` is `"opencode"`, independent of `sidebar.width` so the two modes never crosstalk. Rounded and clamped to `40..44`; default `42` (matches opencode's sidebar width).
 - `hideNativeAgents`: when `true`, clears the teammate extension's own `teammate-agents` widget (it draws a similar list *below* the editor) so the two don't duplicate. On by default.
 - `sidebar.mode`: `"auto"` or `"on"` enables the dock when at least 72 main columns plus 32 sidebar columns fit; `"off"` always uses widgets.
 - `sidebar.width`: persisted dock width, rounded and clamped to `32..56`; default `40`.
@@ -122,6 +126,8 @@ The tab title is `frame + pi - <session> - <working state>`. The session part fo
 - `/cockpit sidebar` — reports the current sidebar mode, width, and density.
 - `/cockpit sidebar auto|on|off` — selects dock behavior.
 - `/cockpit sidebar resize` or `Ctrl+Shift+R` — enters temporary Resize mode. Left/Right adjusts one column, Shift+Left/Shift+Right adjusts four, Enter accepts, and Escape rolls back. Mouse reporting is active only during Resize mode.
+- `/cockpit layout` — reports the current layout mode.
+- `/cockpit layout classic|opencode` — switches the layout mode and persists it. Switching re-applies the dock immediately. In `opencode`, `/cockpit sidebar off`/`auto` is refused (the layout forces the sidebar on); switch to `classic` first.
 - `/cockpit quiet` — toggles quiet mode; `/cockpit bg` shows background jobs.
 - `/theme` — switch theme with live preview; `/theme <name>` applies directly. `cockpit-zen` is the restrained warm-gold theme designed for the Zen stack; selecting it does not change `stackStyle`. Pi ships no standalone theme command; cockpit provides one.
 

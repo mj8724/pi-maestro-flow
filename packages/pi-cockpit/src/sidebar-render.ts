@@ -6,7 +6,7 @@ import { resolveGlyphs, type IconGlyphs, type IconMode } from "./icons.ts";
 import { composeByPriority, type PriorityGroup } from "./layout.ts";
 import type { MaestroUiStateSnapshotV1 } from "./public/v1/events.ts";
 import { formatAgentMetric, formatDuration } from "./render.ts";
-import type { AgentRow, BashBgJob, CockpitConfig, TodoItem } from "./types.ts";
+import type { AgentRow, BashBgJob, CockpitConfig, LayoutMode, TodoItem } from "./types.ts";
 import { tuiStatus, tuiT } from "./tui-i18n.ts";
 
 export interface SidebarRenderInput {
@@ -24,9 +24,18 @@ export interface SidebarRenderInput {
 	scrollStart?: number;
 	/** Row id (`Section:i`) currently selected in browse mode; gets a highlight. */
 	focusedRowId?: string;
+	/** Active layout mode; when "opencode" the sidebar appends a fixed Status row. */
+	layout?: LayoutMode;
+	/**
+	 * One-line status string rendered as a required, never-dropped row at the
+	 * bottom of the sidebar (opencode layout only). Expected to carry the host's
+	 * default Working label + model tag (never Todo/agent content, per the
+	 * "Working 状态不得展示 Todo 内容" spec). Undefined disables the row.
+	 */
+	statusLine?: string;
 }
 
-type SidebarSectionTitle = "Workflow" | "Goal" | "Tasks" | "Agents" | "Jobs" | "Swarm";
+type SidebarSectionTitle = "Workflow" | "Goal" | "Tasks" | "Agents" | "Jobs" | "Swarm" | "Status";
 
 interface SidebarSection {
 	title: SidebarSectionTitle;
@@ -40,7 +49,7 @@ function buildSections(input: SidebarRenderInput): SidebarSection[] {
 	const compact = input.width <= 35 || input.config.sidebar.density === "compact";
 	const now = Number.isFinite(input.now) ? input.now : 0;
 	const hideLiveDuration = input.config.staticMode === true;
-	return [
+	const sections: SidebarSection[] = [
 		{ title: "Workflow" as const, rows: workflowRows(input.maestro, compact, theme, glyphs) },
 		{ title: "Goal" as const, rows: goalRows(input.maestro, compact, theme, glyphs) },
 		{ title: "Tasks" as const, rows: taskRows(input.todos, compact, theme, glyphs) },
@@ -48,6 +57,13 @@ function buildSections(input: SidebarRenderInput): SidebarSection[] {
 		{ title: "Jobs" as const, rows: jobRows(input.jobs, compact, theme, glyphs, now, hideLiveDuration) },
 		{ title: "Swarm" as const, rows: swarmRows(input.maestro, compact, theme, glyphs) },
 	].filter((section) => section.rows.length > 0);
+	// Opencode layout appends a single fixed Status row at the bottom of the
+	// sidebar (analogous to opencode's sidebar footer slot). It is required so a
+	// constrained height never drops it before any section detail.
+	if (input.layout === "opencode" && input.statusLine) {
+		sections.push({ title: "Status" as const, rows: [input.statusLine] });
+	}
+	return sections;
 }
 
 /** Nav-row ids in the same order the sidebar renders them (browse-mode keyboard navigation). */
@@ -343,13 +359,27 @@ function sectionsToGroups(sections: readonly SidebarSection[]): SidebarGroup[] {
 		Agents: 40,
 		Jobs: 35,
 		Swarm: 30,
+		Status: 5,
 	};
 	for (const section of sections) {
 		if (section.rows.length === 0) continue;
 		const base = sectionBase[section.title];
+		// The opencode Status row is required: a constrained height must keep it
+		// pinned at the bottom rather than dropping it for a section summary.
+		const isStatus = section.title === "Status";
 		for (let i = 0; i < section.rows.length; i++) {
 			const row = section.rows[i];
 			if (row === undefined) continue;
+			if (isStatus) {
+				groups.push({
+					name: `${section.title}:${i}`,
+					section: section.title,
+					rows: [row],
+					required: true,
+					dropRank: Number.POSITIVE_INFINITY,
+				});
+				continue;
+			}
 			// Two-tier priority: section summaries (row 0) use the section's base
 			// rank (>= 30), ensuring breadth-first composition — all sections show
 			// their summary before any section gains detail rows.  Detail rows
@@ -496,6 +526,25 @@ function dockRows(rows: readonly string[], width: number, height: number, theme:
 		const padding = " ".repeat(Math.max(0, contentWidth - visibleWidth(content)));
 		return fit(`${divider} ${content}${padding}`, safeWidth);
 	});
+}
+
+/**
+ * Opencode-layout empty-state prompt: a single horizontally-centered line.
+ *
+ * The cockpit has no vertical-centering primitive in the above-editor widget
+ * stack, so we do not try to fill the whole panel height (that would push the
+ * editor off-center and, with `panelRows` capped at ~10, the "centering" would
+ * be invisible anyway). Instead we mirror opencode Home's intent — a single
+ * centered hint line — and leave the editor to sit naturally. This is the
+ * closest terminal analogue to opencode's flexGrow-centered Home route.
+ */
+export function renderOpencodeHome(width: number, theme: Theme): string[] {
+	const prompt = tuiT("opencode.home.prompt");
+	const promptWidth = visibleWidth(prompt);
+	const contentWidth = Math.max(0, Math.trunc(width));
+	if (contentWidth <= 0 || promptWidth === 0) return [];
+	const lead = Math.max(0, Math.trunc((contentWidth - promptWidth) / 2));
+	return [fit(`${" ".repeat(lead)}${prompt}`, contentWidth)];
 }
 
 /** Pure projection renderer. It performs no store reads, file access, or CLI work. */

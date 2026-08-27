@@ -233,7 +233,7 @@ test("Cockpit never pushes the dock overlay above a capturing overlay", () => {
 	// flush once it closes; hide never pushes and stays immediate.
 	assert.match(source, /let deferredSidebarSync = false/);
 	assert.match(source, /\} else if \(capturingOverlayActive \|\| capturingOverlayVisible\(capturedTui\)\) \{\r?\n\t\t\tdeferredSidebarSync = true;/);
-	assert.match(source, /if \(config\.sidebar\.mode === "off"\) \{\r?\n\t\t\tdeferredSidebarSync = false;\r?\n\t\t\tdockEffectiveVisible = false;\r?\n\t\t\tcontroller\.hide\(\)/);
+	assert.match(source, /if \(effectiveSidebarMode\(config\) === "off"\) \{\r?\n\t\t\tdeferredSidebarSync = false;\r?\n\t\t\tdockEffectiveVisible = false;\r?\n\t\t\tcontroller\.hide\(\)/);
 	assert.match(source, /const exitCapturingOverlay = \(\): void => \{\r?\n\t\tcapturingOverlayActive = false;\r?\n\t\tflushDeferredSidebarSync\(\)/);
 	// The unified settings shell is itself a capturing overlay, so it must be
 	// wrapped for the deferral to see it (capturedTui can be unset when cockpit

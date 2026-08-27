@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>pi-cockpit · opencode-style layout (structure preview)</title>
+<style>
+  :root{
+    --bg:#0d0d10; --panel:#15151a; --panel2:#1c1c22;
+    --line:#2a2a32; --line2:#3a3a44;
+    --fg:#eaeaed; --text:#c6c6cc; --muted:#7a7a84; --dim:#4a4a54;
+    --accent:#5fb3d4; --green:#4cd27a; --amber:#e0a93a;
+    --mono:ui-monospace,"JetBrains Mono","Cascadia Code","Fira Code",Consolas,Menlo,monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;height:100%}
+  body{background:var(--bg);color:var(--text);font-family:var(--mono);font-size:13px;line-height:1.55;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:1180px;margin:0 auto;padding:24px 28px 60px}
+  h1{font-size:18px;color:var(--fg);margin:0 0 4px}
+  .sub{color:var(--muted);font-size:12.5px;margin:0 0 22px}
+  .note{color:var(--dim);font-size:11.5px;margin:18px 0 0;border-left:2px solid var(--line2);padding:2px 0 2px 12px}
+  .note b{color:var(--muted)}
+  .legend{display:flex;gap:18px;flex-wrap:wrap;margin:14px 0 22px;font-size:11px;color:var(--muted)}
+  .legend span{display:inline-flex;align-items:center;gap:6px}
+  .sw{display:inline-block;width:12px;height:12px;border:1px solid var(--line2);border-radius:2px}
+  h2{font-size:13px;letter-spacing:1px;text-transform:uppercase;color:var(--muted);margin:28px 0 10px;font-weight:600}
+  /* The opencode structural layout: a vertical column split into
+     [main row (sidebar | main content)] + [bottom footer region]. */
+  .term{display:flex;flex-direction:column;border:1px solid var(--line2);border-radius:8px;overflow:hidden;height:460px;background:var(--bg)}
+  .term-head{display:flex;align-items:center;gap:8px;padding:6px 12px;background:var(--panel);border-bottom:1px solid var(--line);font-size:11px;color:var(--muted)}
+  .term-head .dot{width:9px;height:9px;border-radius:50%;background:var(--line2)}
+  .term-body{flex:1 1 auto;display:flex;min-height:0}
+  .col-main{flex:1 1 auto;display:flex;flex-direction:column;min-width:0}
+  .col-side{width:230px;flex:0 0 230px;background:var(--panel2);border-left:1px solid var(--line2);display:flex;flex-direction:column}
+  /* region tags */
+  .tag{position:absolute;font-size:9.5px;letter-spacing:.5px;text-transform:uppercase;color:var(--accent);background:rgba(95,179,212,.12);border:1px solid rgba(95,179,212,.4);border-radius:3px;padding:1px 6px;font-weight:600}
+  .region{position:relative}
+  /* stack area (above editor) */
+  .stack{flex:0 0 auto;padding:10px 14px;border-bottom:1px solid var(--line)}
+  .stack .sh{font-size:9.5px;letter-spacing:2px;text-transform:uppercase;color:var(--muted);margin-bottom:8px}
+  .mission{display:flex;align-items:center;gap:10px;color:var(--fg);font-weight:600;font-size:13px;margin-bottom:10px}
+  .mission .dot{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 7px var(--green)}
+  .work{margin-bottom:8px}
+  .work .row{display:grid;grid-template-columns:22px 14px 1fr;gap:8px;font-size:12px;padding:2px 0;color:var(--text)}
+  .work .n{color:var(--dim);text-align:right}.work .k{text-align:center}
+  .actors .arow{display:grid;grid-template-columns:14px 70px 1fr;gap:8px;font-size:11.5px;padding:2px 0}
+  .actors .sp{color:var(--accent)}.actors .rl{color:var(--accent)}.actors .tk{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  /* empty-state centered hint (opencode Home analogue) */
+  .empty{flex:1 1 auto;display:flex;align-items:center;justify-content:center;color:var(--dim);font-style:italic;font-size:12px;padding:18px}
+  /* main content / editor */
+  .editor{flex:1 1 auto;background:var(--panel);display:flex;flex-direction:column;min-height:0}
+  .stream{flex:1 1 auto;padding:12px 14px;color:var(--muted);font-size:12px;overflow:auto}
+  .stream .u{color:var(--fg);background:rgba(255,255,255,.04);border-radius:6px;padding:6px 10px;display:inline-block;max-width:80%;margin-bottom:10px}
+  .stream .a{color:var(--text);margin-bottom:10px}
+  .prompt{flex:0 0 auto;border-top:1px solid var(--line);padding:8px 14px;color:var(--fg);font-size:12px;background:var(--panel2)}
+  .prompt .p{color:var(--accent)}
+  /* footer bottom region */
+  .footer{flex:0 0 auto;border-top:1px solid var(--line);background:var(--panel);padding:5px 14px;font-size:11px;color:var(--muted);display:flex;gap:14px;align-items:center}
+  .footer .seg{white-space:nowrap}
+  .footer .bar{display:inline-flex;gap:1px;align-items:center}
+  .footer .bar i{display:inline-block;width:6px;height:8px;background:var(--line2)}
+  .footer .bar i.on{background:var(--accent)}
+  /* sidebar */
+  .side-h{flex:0 0 auto;padding:10px 14px;border-bottom:1px solid var(--line)}
+  .side-h .t{color:var(--fg);font-weight:700;font-size:12.5px}
+  .side-h .m{color:var(--dim);font-size:10.5px;margin-top:2px}
+  .side-body{flex:1 1 auto;padding:8px 14px;overflow:auto}
+  .sec{margin-bottom:10px}
+  .sec .h{font-size:9px;letter-spacing:2px;text-transform:uppercase;color:var(--muted);margin-bottom:4px}
+  .sec .r{font-size:11.5px;color:var(--text);padding:1px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .side-status{flex:0 0 auto;border-top:1px solid var(--line);padding:7px 14px;font-size:11px;color:var(--muted);background:var(--panel)}
+  .side-status .g{color:var(--green)}
+  /* classic comparison */
+  .classic .col-side{display:none}
+  .classic .stack{border-bottom:1px solid var(--line)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>pi-cockpit · opencode-style layout</h1>
+  <p class="sub">借鉴 opencode TUI 的<strong>结构</strong>（非颜色）重组 cockpit 现有 surface 的布局关系。底图是终端布局示意，每个色块标注对应的 cockpit surface。</p>
+
+  <div class="legend">
+    <span><i class="sw" style="background:rgba(95,179,212,.12);border-color:rgba(95,179,212,.4)"></i> surface 归属标签</span>
+    <span><i class="sw" style="background:var(--panel2)"></i> 侧边栏区（opencode 强制开启，宽≈42）</span>
+    <span><i class="sw" style="background:var(--panel)"></i> 主体内容 / footer</span>
+    <span><i class="sw" style="background:var(--line2)"></i> 分隔</span>
+  </div>
+
+  <h2>opencode 模式（layout: "opencode"）</h2>
+  <div class="term">
+    <div class="term-head"><i class="dot"></i><i class="dot"></i><i class="dot"></i> <span>pi - session · opencode layout</span></div>
+    <div class="term-body">
+      <!-- 主行：主内容 + 右侧固定宽 sidebar（opencode box(row) 结构） -->
+      <div class="col-main region">
+        <span class="tag" style="top:8px;left:8px">aboveEditor · STACK (forced zen)</span>
+        <div class="stack">
+          <div class="sh">MISSION</div>
+          <div class="mission"><i class="dot"></i> Ship cockpit sidebar <span style="color:var(--muted);font-weight:400">· 1/4</span></div>
+          <div class="sh">WORK · Todo</div>
+          <div class="work">
+            <div class="row"><span class="n">01</span><span class="k" style="color:var(--green)">✓</span><span>map auth entrypoints</span></div>
+            <div class="row"><span class="n">02</span><span class="k" style="color:var(--accent)">⠋</span><span>trace jwt verify</span></div>
+            <div class="row"><span class="n">03</span><span class="k" style="color:var(--dim)">·</span><span>implement refresh</span></div>
+          </div>
+          <div class="sh">ACTORS · Agents</div>
+          <div class="actors">
+            <div class="arow"><span class="sp">⠋</span><span class="rl">explorer</span><span class="tk">read routes.ts</span></div>
+            <div class="arow"><span class="sp">⠋</span><span class="rl">explorer</span><span class="tk">trace jwt</span></div>
+          </div>
+        </div>
+        <div class="editor region">
+          <span class="tag" style="top:8px;right:8px">native editor (Pi)</span>
+          <div class="stream">
+            <div class="u">Fix a TODO in the codebase</div>
+            <div class="a">I'll map the auth entrypoints and trace the jwt verify path…</div>
+          </div>
+          <div class="prompt"><span class="p">▸</span> dispatch a goal…</div>
+        </div>
+        <!-- 底部 footer 区（opencode 顶层 column 的底部 slot） -->
+        <div class="footer region">
+          <span class="tag" style="top:-9px;left:8px">native footer (setFooter)</span>
+          <span class="seg">pi/gpt-5.6-sol</span>
+          <span class="seg">ctx <span class="bar"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i></i><i></i><i></i><i></i></span> 42%</span>
+          <span class="seg">↑1.2k ↓800</span>
+          <span class="seg" style="color:var(--green)">$0.52</span>
+          <span class="seg">01:23</span>
+          <span class="seg">git:main</span>
+        </div>
+      </div>
+      <!-- 右侧 sidebar（opencode Session 的 Sidebar：宽 42，整高 scrollbox + 底部 footer slot） -->
+      <div class="col-side region">
+        <span class="tag" style="top:8px;right:8px">sidebar overlay (split-pane)</span>
+        <div class="side-h">
+          <div class="t">Delivery · run-1</div>
+          <div class="m">workspace: main</div>
+        </div>
+        <div class="side-body">
+          <div class="sec"><div class="h">Workflow</div><div class="r">running · 2/5 chain</div></div>
+          <div class="sec"><div class="h">Goal</div><div class="r">Ship cockpit · 12k/40k</div></div>
+          <div class="sec"><div class="h">Tasks</div><div class="r">1/4 done · 1 in_progress</div></div>
+          <div class="sec"><div class="h">Agents</div><div class="r">2 running</div></div>
+        </div>
+        <!-- sidebar 底部 footer slot（opencode sidebar footer，固定 required 行） -->
+        <div class="side-status region">
+          <span class="tag" style="top:-9px;left:8px">Status row (required, model+Working)</span>
+          <span class="g">●</span> gpt-5.6-sol · <span style="color:var(--text)">working · 12s</span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="note"><b>opencode 结构映射：</b> 顶层 <code>column</code> = 主体行 + 底部 footer；主体行 <code>row</code> = 主内容(scrollbox+editor) + 右侧固定宽 sidebar；空态时 aboveEditor 显示单行居中提示（类比 opencode Home）；sidebar 底部 Status 行固定不被压掉。</div>
+
+  <h2>classic 模式（layout: "classic" · 现状不变）</h2>
+  <div class="term classic">
+    <div class="term-head"><i class="dot"></i><i class="dot"></i><i class="dot"></i> <span>pi - session · classic layout</span></div>
+    <div class="term-body">
+      <div class="col-main region">
+        <span class="tag" style="top:8px;left:8px">aboveEditor · Todo widget (stackStyle: classic)</span>
+        <div class="stack">
+          <div class="sh">TODO · 1/4</div>
+          <div class="work">
+            <div class="row"><span class="n">01</span><span class="k" style="color:var(--green)">✓</span><span>map auth entrypoints</span></div>
+            <div class="row"><span class="n">02</span><span class="k" style="color:var(--accent)">⠋</span><span>trace jwt verify</span></div>
+            <div class="row"><span class="n">03</span><span class="k" style="color:var(--dim)">·</span><span>implement refresh</span></div>
+          </div>
+        </div>
+        <div class="editor region">
+          <span class="tag" style="top:8px;right:8px">belowEditor · Agent widget (separate)</span>
+          <div class="stream">
+            <div class="u">Fix a TODO in the codebase</div>
+            <div class="a">…</div>
+          </div>
+          <div class="prompt"><span class="p">▸</span> dispatch a goal…</div>
+        </div>
+        <div class="footer region">
+          <span class="tag" style="top:-9px;left:8px">native footer</span>
+          <span class="seg">pi/gpt-5.6-sol</span>
+          <span class="seg">ctx 42%</span>
+          <span class="seg" style="color:var(--green)">$0.52</span>
+          <span class="seg">01:23</span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="note"><b>classic 结构：</b> sidebar 默认 off（无右侧栏）；Todo 与 Agent 是两个独立 widget（aboveEditor / belowEditor）；无空态居中提示；无底部 Status 行。切换 <code>/cockpit layout opencode</code> 进入上图结构。</div>
+
+</div>
+</body>
+</html>

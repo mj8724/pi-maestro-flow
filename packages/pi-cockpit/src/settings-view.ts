@@ -9,6 +9,7 @@
 import type {
 	CockpitConfig,
 	IconMode,
+	LayoutMode,
 	QuietSymbolMode,
 	SidebarDensity,
 	SidebarMode,
@@ -41,6 +42,7 @@ const ICON_MODES: IconMode[] = ["auto", "nerd", "ascii"];
 const SIDEBAR_MODES: SidebarMode[] = ["auto", "on", "off"];
 const SIDEBAR_DENSITIES: SidebarDensity[] = ["comfortable", "compact"];
 const STACK_STYLES: StackStyle[] = ["classic", "zen"];
+const LAYOUT_MODES: LayoutMode[] = ["classic", "opencode"];
 
 function cycle<T>(values: readonly T[], current: T): T {
 	const index = values.indexOf(current);
@@ -68,6 +70,7 @@ const LEGACY_VALUE_KEYS: Readonly<Record<string, string>> = {
 	auto: "common.value.auto",
 	comfortable: "common.value.comfortable",
 	classic: "common.value.classic",
+	opencode: "common.value.opencode",
 	zen: "common.value.zen",
 	"picker…": "common.value.picker",
 	[NO_THEME_LABEL]: "legacy.piSettings",
@@ -192,8 +195,18 @@ export function buildRows(config: CockpitConfig, live?: LiveRowState): SettingsR
 			key: "sidebarMode",
 			accel: "b",
 			label: "sidebar",
-			value: config.sidebar.mode,
-			next: cycle(SIDEBAR_MODES, config.sidebar.mode),
+			// In opencode layout the sidebar is forced on and this row is read-only
+			// (applyRow passes the config through unchanged). The displayed value
+			// mirrors the effective mode so the panel never disagrees with the dock.
+			value: config.layout === "opencode" ? "on" : config.sidebar.mode,
+			next: config.layout === "opencode" ? "on" : cycle(SIDEBAR_MODES, config.sidebar.mode),
+		},
+		{
+			key: "layout",
+			accel: "0",
+			label: "layout",
+			value: config.layout,
+			next: cycle(LAYOUT_MODES, config.layout),
 		},
 		{
 			key: "sidebarDensity",
@@ -330,10 +343,15 @@ export function applyRow(config: CockpitConfig, key: string, textValue?: string)
 		case "hideNativeAgents":
 			return { ...config, hideNativeAgents: !config.hideNativeAgents };
 		case "sidebarMode":
+			// In opencode layout the sidebar is forced on; cycling the stored mode
+			// would only dirty the file while the dock stays visible. Pass through.
+			if (config.layout === "opencode") return config;
 			return {
 				...config,
 				sidebar: { ...config.sidebar, mode: cycle(SIDEBAR_MODES, config.sidebar.mode) },
 			};
+		case "layout":
+			return { ...config, layout: cycle(LAYOUT_MODES, config.layout) };
 		case "sidebarDensity":
 			return {
 				...config,

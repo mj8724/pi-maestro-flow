@@ -147,6 +147,21 @@ export type StackStyle = "classic" | "zen";
 
 export type SidebarMode = "auto" | "on" | "off";
 
+/**
+ * Overall layout organization. "classic" keeps the existing surface assembly
+ * (separate Todo/Agent widgets + opt-in sidebar dock). "opencode" reorganizes
+ * the surfaces after the opencode TUI structure: a forced right-hand sidebar
+ * of a fixed width, the stack forced into the unified Zen projection, a
+ * single-line centered empty-state prompt (instead of the silent stack), and
+ * a fixed status row pinned at the bottom of the sidebar.
+ */
+export type LayoutMode = "classic" | "opencode";
+
+/** Width used for the sidebar dock while `layout` is "opencode" (classic keeps `sidebar.width`). Clamped to 40..44. */
+export const OPENCODE_SIDEBAR_MIN_WIDTH = 40;
+export const OPENCODE_SIDEBAR_MAX_WIDTH = 44;
+export const OPENCODE_SIDEBAR_DEFAULT_WIDTH = 42;
+
 export type SidebarDensity = "comfortable" | "compact";
 
 export interface SidebarConfig {
@@ -256,6 +271,16 @@ export interface CockpitConfig {
 	currencyRate: number;
 	icons: { mode: IconMode };
 	sidebar: SidebarConfig;
+	/**
+	 * Opencode-style layout mode. "classic" keeps the legacy surface assembly;
+	 * "opencode" forces a right-hand fixed-width sidebar, the unified Zen
+	 * stack projection, a single-line centered empty-state prompt, and a fixed
+	 * status row at the bottom of the sidebar. The `sidebar.mode` field keeps its
+	 * value but is treated as "on" in opencode mode (see effectiveSidebarMode).
+	 */
+	layout: LayoutMode;
+	/** Sidebar dock width while `layout` is "opencode". Independent of `sidebar.width` so the two modes do not crosstalk. Clamped to 40..44. */
+	sidebarOpencodeWidth: number;
 	/** Terminal tab title surface (session summary + working state + optional tags). */
 	title: TitleConfig;
 	/**
@@ -285,6 +310,8 @@ export const DEFAULT_CONFIG: CockpitConfig = {
 	currencyRate: 7.2,
 	icons: { mode: "auto" },
 	sidebar: { mode: "off", width: 40, density: "comfortable" },
+	layout: "classic",
+	sidebarOpencodeWidth: OPENCODE_SIDEBAR_DEFAULT_WIDTH,
 	title: {
 		enabled: true,
 		showSession: true,

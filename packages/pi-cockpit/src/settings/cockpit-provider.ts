@@ -75,6 +75,8 @@ const CONFIG_KEYS = [
 	"sidebar.mode",
 	"sidebar.width",
 	"sidebar.density",
+	"layout",
+	"sidebarOpencodeWidth",
 	"title.enabled",
 	"title.showSession",
 	"title.showCwd",
@@ -668,6 +670,8 @@ function getConfigValue(config: CockpitConfig, key: CockpitSettingKey): JsonValu
 	if (key === "sidebar.mode") return config.sidebar.mode;
 	if (key === "sidebar.width") return config.sidebar.width;
 	if (key === "sidebar.density") return config.sidebar.density;
+	if (key === "layout") return config.layout;
+	if (key === "sidebarOpencodeWidth") return config.sidebarOpencodeWidth;
 	if (key.startsWith("title.")) return getTitleValue(config.title, key.slice("title.".length));
 	return config[key as keyof CockpitConfig] as JsonValue;
 }
@@ -689,9 +693,17 @@ function getTitleValue(title: CockpitConfig["title"], field: string): JsonValue 
 
 function setConfigValue(config: CockpitConfig, key: CockpitSettingKey, value: JsonValue): CockpitConfig {
 	if (key === "icons.mode") return { ...config, icons: { mode: value as CockpitConfig["icons"]["mode"] } };
-	if (key === "sidebar.mode") return { ...config, sidebar: { ...config.sidebar, mode: value as CockpitConfig["sidebar"]["mode"] } };
+	// In opencode layout the sidebar is forced on; an editor that writes
+	// `sidebar.mode` would dirty the persisted file while the dock stays
+	// visible and would close the sidebar on switch back to classic. Ignore it.
+	if (key === "sidebar.mode") {
+		if (config.layout === "opencode") return config;
+		return { ...config, sidebar: { ...config.sidebar, mode: value as CockpitConfig["sidebar"]["mode"] } };
+	}
 	if (key === "sidebar.width") return { ...config, sidebar: { ...config.sidebar, width: value as number } };
 	if (key === "sidebar.density") return { ...config, sidebar: { ...config.sidebar, density: value as CockpitConfig["sidebar"]["density"] } };
+	if (key === "layout") return { ...config, layout: value as CockpitConfig["layout"] };
+	if (key === "sidebarOpencodeWidth") return { ...config, sidebarOpencodeWidth: value as number };
 	if (key.startsWith("title.")) return { ...config, title: setTitleValue(config.title, key.slice("title.".length), value) };
 	return { ...config, [key]: value } as CockpitConfig;
 }
@@ -712,6 +724,8 @@ function validValue(key: CockpitSettingKey, value: JsonValue): boolean {
 	if (key === "agentsMode" || key === "todoMode") return value === "list" || value === "compact";
 	if (key === "icons.mode") return value === "auto" || value === "nerd" || value === "ascii";
 	if (key === "sidebar.mode") return value === "auto" || value === "on" || value === "off";
+	if (key === "layout") return value === "classic" || value === "opencode";
+	if (key === "sidebarOpencodeWidth") return typeof value === "number" && Number.isSafeInteger(value) && value >= 40 && value <= 44;
 	return value === "comfortable" || value === "compact";
 }
 

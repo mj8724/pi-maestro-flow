@@ -59,6 +59,7 @@ import { makeWindowThreadWidget } from "./window-thread-view.ts";
 import { agentPanelRows, panelRows } from "./viewport.ts";
 import { createZenBrowseController, type ZenBrowseController } from "./zen-browse.ts";
 import { enumerateZenNavRows, renderZenStack } from "./zen-render.ts";
+import { renderOpencodeHome } from "./sidebar-render.ts";
 import {
 	ZenSheet,
 	buildZenMissionSheet,
@@ -73,7 +74,7 @@ import { ModelPicker, type ModelPickerEntry } from "./model-picker.ts";
 import { getUsageTotals, invalidateUsageCache, renderFooter, setUsageThrottle, type PaintTheme, type WidthUtils } from "./footer.ts";
 import { collectExtensionStatuses } from "./extension-status.ts";
 import { ANIMATION_PERIOD_MS, resolveGlyphs, spinFrame } from "./icons.ts";
-import { ensureConfigExists, loadConfig, saveConfig } from "./config.ts";
+import { effectiveSidebarMode, ensureConfigExists, loadConfig, saveConfig } from "./config.ts";
 import { applyRow, buildRows, rowKeyForAccel, type SaveState } from "./settings-view.ts";
 import { createCockpitSettingsProvider, registerCockpitSettingsProvider } from "./settings/cockpit-provider.ts";
 import { createNativePiSettingsProvider, registerNativePiSettingsProvider } from "./settings/native-pi-provider.ts";
@@ -989,7 +990,7 @@ export default function (pi: ExtensionAPI): void {
 				// The Zen stack absorbs the roster into its ACTORS section; an empty
 				// roster makes makeAgentWidget render zero rows, so the widget slot
 				// stays registered (placement bookkeeping) without duplicating rows.
-				getAgents: () => config.stackStyle === "zen" || sessionUi.mode === "window" ? [] : agents.snapshot(),
+				getAgents: () => config.stackStyle === "zen" || config.layout === "opencode" || sessionUi.mode === "window" ? [] : agents.snapshot(),
 				getConfig: () => config,
 				isRunning: () => running,
 				isAnimating,
@@ -1117,7 +1118,8 @@ export default function (pi: ExtensionAPI): void {
 				// toggle switches the projection live without re-registering widgets.
 				return {
 					render(width: number): string[] {
-						if (config.stackStyle !== "zen") {
+						const opencode = config.layout === "opencode";
+						if (!opencode && config.stackStyle !== "zen") {
 							zenNavRows = [];
 							return todoWidget.render(width);
 						}
@@ -1134,7 +1136,15 @@ export default function (pi: ExtensionAPI): void {
 							browse: browseController.state(),
 						};
 						zenNavRows = enumerateZenNavRows(input);
-						return renderZenStack(input);
+						const stacked = renderZenStack(input);
+						// Opencode empty-state: when the zen projection is silent (no
+						// workflow/goal/tasks/agents/jobs), show a single centered hint
+						// instead of a blank panel, mirroring opencode's Home route.
+						if (opencode && stacked.length === 0) {
+							zenNavRows = [];
+							return renderOpencodeHome(width, theme);
+						}
+						return stacked;
 					},
 					invalidate(): void { todoWidget.invalidate(); },
 					dispose(): void { todoWidget.dispose(); },
@@ -1146,7 +1156,7 @@ export default function (pi: ExtensionAPI): void {
 	};
 
 	const reconcileSurface = (ctx: ExtensionContext): void => {
-		const next = resolveCockpitSurfaceState(config.enabled, config.sidebar.mode, dockEffectiveVisible);
+		const next = resolveCockpitSurfaceState(config.enabled, effectiveSidebarMode(config), dockEffectiveVisible);
 		if (next === surfaceState) return;
 		if (next === "dock" || next === "disabled") clearWidgets(ctx);
 		else {
@@ -1180,7 +1190,11 @@ export default function (pi: ExtensionAPI): void {
 				if (activeCtx && isTuiContext(activeCtx)) reconcileSurface(activeCtx);
 			},
 			onResizeCommit: (width) => {
-				config = { ...config, sidebar: { ...config.sidebar, width } };
+				if (config.layout === "opencode") {
+					config = { ...config, sidebarOpencodeWidth: width };
+				} else {
+					config = { ...config, sidebar: { ...config.sidebar, width } };
+				}
 				const result = saveConfig(config);
 				if (!result.ok) {
 					configProblem = `sidebar width save failed: ${result.error ?? "unknown error"}`;
@@ -1208,6 +1222,28 @@ export default function (pi: ExtensionAPI): void {
 			},
 			getNavWidth: () => capturedTui?.terminal.columns ?? 80,
 			getTui: () => capturedTui,
+			getLayout: () => config.layout,
+			getStatusLine: () => {
+				// Opencode Status row: host-default Working label + model tag only.
+				// MUST NOT carry Todo/agent/bash_bg content (review spec).
+				const ctx = lastCtx;
+				const modelTag = ctx?.model ? ctx.model.id.split("/").at(-1) : undefined;
+				const g = resolveGlyphs(config.icons.mode);
+				const activeTool = [...activeTools.values()].at(-1);
+				const state: AmbientState = {
+					todos: [],
+					agents: [],
+					jobs: [],
+					running,
+					cwd: undefined,
+					activeTool: activeTool?.name,
+					workingStartedAt: activeTool?.startedAt ?? runningStartedAt,
+					hideLiveDuration: config.staticMode,
+					separator: ` ${g.separator} `,
+				};
+				const work = workingMessage(state, nowSnapshot);
+				return [modelTag, work].filter(Boolean).join(g.separator) || undefined;
+			},
 		});
 		return sidebarController;
 	};
@@ -1221,8 +1257,9 @@ export default function (pi: ExtensionAPI): void {
 	let deferredSidebarSync = false;
 	const syncSidebarMode = (ctx: ExtensionContext): void => {
 		const controller = ensureSidebarController(ctx);
-		controller.setWidth(config.sidebar.width);
-		if (config.sidebar.mode === "off") {
+		const width = config.layout === "opencode" ? config.sidebarOpencodeWidth : config.sidebar.width;
+		controller.setWidth(width);
+		if (effectiveSidebarMode(config) === "off") {
 			deferredSidebarSync = false;
 			dockEffectiveVisible = false;
 			controller.hide();
@@ -2312,6 +2349,14 @@ export default function (pi: ExtensionAPI): void {
 		ctx: ExtensionContext,
 		mode: CockpitConfig["sidebar"]["mode"],
 	): void => {
+		// opencode layout forces the sidebar on; an explicit "off"/"auto" write
+		// would dirty the persisted file while the dock stays visible, and would
+		// close the sidebar the moment the user switches back to classic. Refuse
+		// the write and tell the user to switch back to classic first.
+		if (config.layout === "opencode" && mode !== "on") {
+			ctx.ui.notify(tuiT("notice.sidebarLockedByLayout"), "warning");
+			return;
+		}
 		if (config.sidebar.mode === mode) {
 			ctx.ui.notify(tuiT("notice.sidebarMode", { mode: tuiT(`common.value.${mode}`) }), "info");
 			return;
@@ -2350,6 +2395,26 @@ export default function (pi: ExtensionAPI): void {
 		return result.ok;
 	};
 
+	const setLayoutMode = (ctx: ExtensionContext, mode: CockpitConfig["layout"]): void => {
+		if (config.layout === mode) {
+			ctx.ui.notify(tuiT("notice.layout", { mode: tuiT(`common.value.${config.layout}`) }), "info");
+			return;
+		}
+		config = { ...config, layout: mode };
+		const result = saveConfig(config);
+		if (!result.ok) {
+			ctx.ui.notify(tuiT("notice.layoutSaveFailed", {
+				message: result.error ?? tuiT("notice.unknownError"),
+			}), "warning");
+			return;
+		}
+		// layout changes effective sidebar mode and the active width field, so the
+		// dock has to be re-applied immediately (mirrors setSidebarMode's tail).
+		if (config.enabled && isTuiContext(ctx)) syncSidebarMode(ctx);
+		publishUiOwnership();
+		req();
+	};
+
 	const cockpitSettingsProvider = createCockpitSettingsProvider({
 		getRuntimeConfig: () => config,
 		applyRuntimeConfig: async (nextConfig, changedKeys) => {
@@ -2381,7 +2446,7 @@ export default function (pi: ExtensionAPI): void {
 				if (nextConfig.pinEditorBottom && !nextConfig.fullscreenInput) installEditorBottom(ctx);
 				else clearEditorBottom(ctx);
 			}
-			if (changedKeys.some((key) => key.startsWith("sidebar."))) syncSidebarMode(ctx);
+			if (changedKeys.some((key) => key.startsWith("sidebar.") || key === "layout" || key === "sidebarOpencodeWidth")) syncSidebarMode(ctx);
 			if (previous.stackStyle !== nextConfig.stackStyle && nextConfig.stackStyle !== "zen") {
 				zenBrowseController?.end();
 				zenNavRows = [];
@@ -2493,7 +2558,7 @@ export default function (pi: ExtensionAPI): void {
 				ctx.ui.notify(tuiT("notice.closeOverlayBrowse"), "warning");
 				return;
 			}
-			if (config.stackStyle === "zen" && surfaceState === "widgets") {
+			if ((config.stackStyle === "zen" || config.layout === "opencode") && surfaceState === "widgets") {
 				ensureZenBrowseController(ctx).begin();
 				return;
 			}
@@ -2528,6 +2593,7 @@ export default function (pi: ExtensionAPI): void {
 				"quiet", "quiet on", "quiet off", "agents", "bg", "jobs", "todo", "todo expand", "todo collapse",
 				"sidebar", "sidebar auto", "sidebar on", "sidebar off", "sidebar resize",
 				"static", "static on", "static off",
+				"layout", "layout classic", "layout opencode",
 			];
 			const matches = candidates.filter((c) => c.startsWith(query));
 			return matches.length > 0 ? matches.map((c) => ({ value: c, label: c })) : null;
@@ -2561,6 +2627,14 @@ export default function (pi: ExtensionAPI): void {
 			}
 			if (action === "sidebar auto" || action === "sidebar on" || action === "sidebar off") {
 				setSidebarMode(ctx, action.slice("sidebar ".length) as CockpitConfig["sidebar"]["mode"]);
+				return;
+			}
+			if (action === "layout") {
+				ctx.ui.notify(tuiT("notice.layout", { mode: tuiT(`common.value.${config.layout}`) }), "info");
+				return;
+			}
+			if (action === "layout classic" || action === "layout opencode") {
+				setLayoutMode(ctx, action.slice("layout ".length) as CockpitConfig["layout"]);
 				return;
 			}
 			if (action === "todo" || action === "todo toggle") {
@@ -2689,6 +2763,8 @@ export default function (pi: ExtensionAPI): void {
 				const wasStatic = config.staticMode;
 				const wasPinEditorBottom = config.pinEditorBottom;
 				const wasSidebarMode = config.sidebar.mode;
+				const wasLayout = config.layout;
+				const wasSidebarOpencodeWidth = config.sidebarOpencodeWidth;
 				config = applyRow(config, key, textValue);
 				saveState = { kind: "saving" };
 				const result = saveConfig(config);
@@ -2716,7 +2792,11 @@ export default function (pi: ExtensionAPI): void {
 						// Fullscreen owns the fixed editor; the legacy pin stays inert there.
 						if (config.pinEditorBottom && !config.fullscreenInput) installEditorBottom(ctx);
 						else clearEditorBottom(ctx);
-					} else if (config.enabled && wasSidebarMode !== config.sidebar.mode) {
+					} else if (config.enabled && (
+						wasSidebarMode !== config.sidebar.mode
+						|| wasLayout !== config.layout
+						|| wasSidebarOpencodeWidth !== config.sidebarOpencodeWidth
+					)) {
 						syncSidebarMode(ctx);
 					}
 					publishUiOwnership();

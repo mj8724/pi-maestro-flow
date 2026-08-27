@@ -1,10 +1,34 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { type CockpitConfig, type CurrencyMode, DEFAULT_CONFIG, type StackStyle } from "./types.ts";
+import {
+	type CockpitConfig,
+	type CurrencyMode,
+	type LayoutMode,
+	type SidebarMode,
+	DEFAULT_CONFIG,
+	OPENCODE_SIDEBAR_MAX_WIDTH,
+	OPENCODE_SIDEBAR_MIN_WIDTH,
+	OPENCODE_SIDEBAR_DEFAULT_WIDTH,
+	type StackStyle,
+} from "./types.ts";
 
 const SIDEBAR_MIN_WIDTH = 32;
 const SIDEBAR_MAX_WIDTH = 56;
+
+/**
+ * The sidebar mode the cockpit actually renders in. In opencode layout the
+ * stored `sidebar.mode` is ignored and the dock is always treated as "on"
+ * (subject to the split-pane width gate, which still falls back to widgets on
+ * narrow terminals). This is the value the layout decision points must use
+ * instead of reading `config.sidebar.mode` directly.
+ */
+export function effectiveSidebarMode(config: Pick<CockpitConfig, "layout" | "sidebar">): SidebarMode {
+	return config.layout === "opencode" ? "on" : config.sidebar.mode;
+}
+
+const clampOpencodeWidth = (value: number): number =>
+	Math.min(OPENCODE_SIDEBAR_MAX_WIDTH, Math.max(OPENCODE_SIDEBAR_MIN_WIDTH, Math.round(value)));
 
 export function getConfigPath(): string {
 	return join(getAgentDir(), "cockpit.json");
@@ -21,6 +45,7 @@ export function mergeConfig(base: CockpitConfig, over: unknown): CockpitConfig {
 	const isIconMode = (v: unknown): v is "auto" | "nerd" | "ascii" => v === "auto" || v === "nerd" || v === "ascii";
 	const isStackStyle = (v: unknown): v is StackStyle => v === "classic" || v === "zen";
 const isCurrencyMode = (v: unknown): v is CurrencyMode => v === "usd" || v === "cny";
+	const isLayoutMode = (v: unknown): v is LayoutMode => v === "classic" || v === "opencode";
 	const isSidebarMode = (v: unknown): v is "auto" | "on" | "off" => v === "auto" || v === "on" || v === "off";
 	const isSidebarDensity = (v: unknown): v is "comfortable" | "compact" => v === "comfortable" || v === "compact";
 	const iconsRaw = o.icons && typeof o.icons === "object" && !Array.isArray(o.icons)
@@ -32,6 +57,9 @@ const isCurrencyMode = (v: unknown): v is CurrencyMode => v === "usd" || v === "
 	const sidebarWidth = sidebarRaw && typeof sidebarRaw.width === "number" && Number.isFinite(sidebarRaw.width)
 		? Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(sidebarRaw.width)))
 		: base.sidebar.width;
+	const sidebarOpencodeWidth = typeof o.sidebarOpencodeWidth === "number" && Number.isFinite(o.sidebarOpencodeWidth)
+		? clampOpencodeWidth(o.sidebarOpencodeWidth)
+		: base.sidebarOpencodeWidth;
 	const titleRaw = o.title && typeof o.title === "object" && !Array.isArray(o.title)
 		? (o.title as Record<string, unknown>)
 		: undefined;
@@ -79,6 +107,8 @@ const isCurrencyMode = (v: unknown): v is CurrencyMode => v === "usd" || v === "
 			maxLength: titleMaxLength,
 		},
 		theme: typeof o.theme === "string" ? o.theme : base.theme,
+		layout: isLayoutMode(o.layout) ? o.layout : base.layout,
+		sidebarOpencodeWidth,
 	};
 }
 
@@ -149,6 +179,8 @@ export function mergeConfigDocument(raw: unknown, config: CockpitConfig): Record
 		sidebar,
 		title,
 		theme: config.theme,
+		layout: config.layout,
+		sidebarOpencodeWidth: config.sidebarOpencodeWidth,
 	};
 }
 
