@@ -1,9 +1,10 @@
 /**
  * Durable Plan mode lifecycle.
  *
- * Act mode exposes plan-enter. Plan mode keeps the existing non-editing tool
- * surface plus plan-update/review/confirm/exit/status. Markdown drafts are
- * persisted by workspace and chat session; approval must commit before Act tools are restored.
+ * Act mode exposes plan-enter. Plan mode keeps the full tool surface; the
+ * tool-call hook blocks only the built-in file-editing tools until approval.
+ * Markdown drafts are persisted by workspace and chat session; approval must
+ * commit before Act tools are restored.
  */
 
 import { join } from "node:path";
@@ -16,34 +17,38 @@ import type { AgentMessage, AgentToolResult } from "@earendil-works/pi-agent-cor
 import { Key, Text, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { altKey } from "../key-labels.ts";
-import { toolCallLine, toolResultLine, resultSummary } from "../quiet-render.ts";
-import { isRunControlReadAction, isRunControlReadArgv } from "./run-control.ts";
+import type { UserAttentionHandler } from "../notify/user-attention.ts";
+import { toolCallLine, toolResultLine, resultSummary } from "pi-cockpit/src/quiet-tools.ts";
+import { buildPlanDecomposeContract, PlanDecomposeParams } from "./plan-decompose.ts";
 import {
   openPlanConfirmation,
+  type PlanConfirmationModelTransition,
   type PlanWorkflowConfirmationOptions,
 } from "./plan-confirm.ts";
 import { openPlanEditor } from "./plan-editor.ts";
+import { detectDecisionDocuments } from "./plan-sources.ts";
 import {
   PlanApprovalError,
   PlanStore,
   prewarmProcessIdentity,
   type LoadedPlan,
+  type PlanArtifactEntry,
   type PlanExecutionChoice,
   type PlanExecutionContextMode,
   type PlanSessionIdentity,
   type PlanWorkflowBinding,
 } from "./plan-store.ts";
 import {
-  FOLLOW_SESSION_LABEL,
-  listAvailableReviewModels,
-  loadPlanReviewModelSetting,
-  resolvePlanReviewModel,
-  runPlanReview,
-  saveLocalPlanReviewModelSetting,
-  type PlanReviewResult,
-} from "./plan-review.ts";
+  REFINE_ROLES,
+  openRefinePanel,
+  type RefineAppliesAs,
+  type RefineRole,
+  type RefineSession,
+} from "./plan-refine.ts";
+import { renderRollbackOverlay } from "../tui/plan-rollback-overlay.ts";
 import { getVisibleTasks } from "./todo.ts";
 import {
+  COMPACTION_LEASE_TIMEOUT_MS,
   type CompactionArbiter,
 } from "../compaction/compaction-arbiter.ts";
 
@@ -52,8 +57,8 @@ type PlanExecutionMode = PlanExecutionContextMode;
 export type PlanHandoffStatus = "none" | "todo-required" | "ready";
 export type PlanContext = Pick<
   ExtensionContext,
-  "cwd" | "hasUI" | "ui" | "isIdle" | "sessionManager" | "compact" | "model" | "modelRegistry" | "isProjectTrusted"
-> & Partial<Pick<ExtensionContext, "abort" | "getContextUsage">>;
+  "cwd" | "hasUI" | "ui" | "mode" | "isIdle" | "sessionManager" | "compact" | "model" | "modelRegistry" | "isProjectTrusted"
+> & Partial<Pick<ExtensionContext, "abort" | "getContextUsage" | "signal">>;
 
 interface PlanReviewOutcome {
   approved: boolean;
@@ -61,12 +66,14 @@ interface PlanReviewOutcome {
   executionMode?: PlanExecutionMode;
   executionChoice?: PlanExecutionChoice;
   executionMessage?: string;
+  discussionMessage?: string;
+  compactDeferred?: boolean;
 }
 
 type PlanHandoffDelivery = "message" | "tool-result";
 
 export interface PlanToolDetails {
-  action: "enter" | "update" | "review" | "confirm" | "exit" | "status";
+  action: "enter" | "update" | "review" | "confirm" | "decompose" | "exit" | "status";
   mode: Mode;
   revision: number;
   path: string;
@@ -89,10 +96,53 @@ export interface PlanCompactionSnapshot {
   path?: string;
 }
 
+/** Immutable Plan material carried by a Plan-aware deterministic context reset. */
+export interface PlanNewContextPayload {
+  status: "draft" | "approved";
+  revision: number;
+  path: string;
+  handoffKey?: string;
+  checksum?: string;
+  markdown: string;
+  markdownTruncated?: boolean;
+}
+
+export interface LoadedPlanArtifactDocument {
+  entry: PlanArtifactEntry;
+  markdown: string;
+  /** Absolute path of the artifact file under the store's plansDir. */
+  absolutePath: string;
+}
+
+export interface PlanArtifactSummary {
+  available: boolean;
+  revision: number;
+  status: PlanToolDetails["status"];
+}
+
+export interface PlanNewContextScheduleInput {
+  executionMessage: string;
+  plan: PlanNewContextPayload;
+  continueAfterReset(): boolean;
+  onCancelled(reason: string): void;
+}
+
+export interface PlanNewContextScheduleReceipt {
+  requestId: number;
+  coalesced: boolean;
+}
+
 interface PlanRuntimeOptions {
   storeFactory?: (cwd: string, session: PlanSessionIdentity) => PlanStore;
   hasExecutableTodo?: (handoffKey: string) => boolean;
   compactionArbiter?: CompactionArbiter;
+  compactionHandoffTimeoutMs?: number;
+  scheduleNewContext?: (
+    ctx: PlanContext,
+    input: PlanNewContextScheduleInput,
+  ) => PlanNewContextScheduleReceipt;
+  restoreActModel?: (ctx: PlanContext) => Promise<boolean>;
+  describeModelTransition?: (ctx: PlanContext) => PlanConfirmationModelTransition | undefined;
   workflowConfirmation?: (
     ctx: PlanContext,
   ) => PlanWorkflowConfirmationOptions | Promise<PlanWorkflowConfirmationOptions>;
@@ -114,6 +164,7 @@ export const PLAN_TOGGLE_LABEL = altKey("Shift+P");
 const PROPOSED_PLAN_PATTERN = /<proposed_plan>\s*([\s\S]*?)\s*<\/proposed_plan>/i;
 
 const PLAN_ENTER_TOOL = "plan-enter";
+const PLAN_DECOMPOSE_TOOL = "plan-decompose";
 const PLAN_MODE_TOOL_NAMES = [
   "plan-update",
   "plan-review",
@@ -121,7 +172,7 @@ const PLAN_MODE_TOOL_NAMES = [
   "plan-exit",
   "plan-status",
 ] as const;
-const ALL_PLAN_TOOL_NAMES = new Set([PLAN_ENTER_TOOL, ...PLAN_MODE_TOOL_NAMES]);
+const ALL_PLAN_TOOL_NAMES = new Set([PLAN_ENTER_TOOL, PLAN_DECOMPOSE_TOOL, ...PLAN_MODE_TOOL_NAMES]);
 
 const PlanUpdateParams = Type.Object({
   markdown: Type.String({ description: "Complete Markdown text for current.md" }),
@@ -145,12 +196,19 @@ let latestPlan: string | undefined;
 let latestRevision = 0;
 let latestStatus: PlanToolDetails["status"] = "empty";
 let latestHandoffKey: string | undefined;
+let latestApprovedPath: string | undefined;
+let latestApprovedChecksum: string | undefined;
 let latestExecution: PlanExecutionChoice | undefined;
 let latestWorkflowBinding: PlanWorkflowBinding | undefined;
+let latestArtifactAvailable = false;
 let awaitingAction = false;
 let pendingPlanExitReminder: string | undefined;
 let pendingPlanEnterNote: string | undefined;
 let compactionArbiter: CompactionArbiter | undefined;
+let planCompactionHandoffTimeoutMs = COMPACTION_LEASE_TIMEOUT_MS;
+let schedulePlanNewContext: PlanRuntimeOptions["scheduleNewContext"];
+let restorePlanActModel: NonNullable<PlanRuntimeOptions["restoreActModel"]> = async () => true;
+let describePlanModelTransition: NonNullable<PlanRuntimeOptions["describeModelTransition"]> = () => undefined;
 let workflowConfirmation = async (_ctx: PlanContext): Promise<PlanWorkflowConfirmationOptions> => ({ allowNew: false });
 let publishWorkflowPlan: (
   ctx: PlanContext,
@@ -189,6 +247,17 @@ interface PlanOperationIdentity {
   store?: PlanStore;
 }
 
+interface PlanCompactHandoff {
+  request: PlanHandoffRequestIdentity;
+  operation: PlanOperationIdentity;
+  planPath: string;
+  markdown: string;
+  executionMessage: string;
+  onDelivered?: () => Promise<void>;
+  /** Set when another host compaction owns the boundary and must settle first. */
+  waitingForCompactionSettlement?: boolean;
+}
+
 interface PlanContextReplacement {
   lifecycleGeneration: number;
   replacement: AgentMessage;
@@ -200,15 +269,19 @@ let nextPlanHandoffRequestId = 0;
 let nextPlanOperationId = 0;
 let activePlanOperation: PlanOperationIdentity | undefined;
 let activePlanHandoffRequest: PlanHandoffRequestIdentity | undefined;
+let pendingPlanCompactHandoff: PlanCompactHandoff | undefined;
+let activePlanCompactHandoff: PlanCompactHandoff | undefined;
+let planCompactionSettlementTimer: ReturnType<typeof setImmediate> | undefined;
 let pendingCleanContextCompaction: PlanCleanContextCompactionRequest | undefined;
 let planContextReplacement: PlanContextReplacement | undefined;
-// AI review state: the report is attached to the confirmation preview only when
-// it still belongs to the current draft revision.
-let latestReviewReport: string | undefined;
-let latestReviewModel: string | undefined;
-let reviewReportRevision = -1;
-// Last review-model selection (provider/model or FOLLOW_SESSION_LABEL) to seed the next confirm UI.
-let latestReviewSelection: string | undefined;
+// Review & Refine state is scoped to the current draft revision and reset when
+// the revision changes or the Plan is cleared.
+let refineSession: RefineSession | undefined;
+let refineSessionRevision = -1;
+let refineLatestOutput: string | undefined;
+let refineLatestRole: RefineRole | undefined;
+let refineLatestAppliesAs: RefineAppliesAs | undefined;
+let refineLatestRoleLabel: string | undefined;
 // The handoff gate reads todos only. Goal state was decoupled from it in 39a5f2dc;
 // the getters that used to feed it are gone so they cannot be wired back by accident.
 let hasExecutableTodoForHandoff = (handoffKey: string) => getVisibleTasks().some((task) =>
@@ -231,6 +304,10 @@ export function initPlan(pi: ExtensionAPI, options: PlanRuntimeOptions = {}): vo
     && task.blockedBy.length === 0
   ));
   compactionArbiter = options.compactionArbiter;
+  planCompactionHandoffTimeoutMs = Math.max(1, options.compactionHandoffTimeoutMs ?? COMPACTION_LEASE_TIMEOUT_MS);
+  schedulePlanNewContext = options.scheduleNewContext;
+  restorePlanActModel = options.restoreActModel ?? (async () => true);
+  describePlanModelTransition = options.describeModelTransition ?? (() => undefined);
   workflowConfirmation = async (ctx) => options.workflowConfirmation?.(ctx) ?? { allowNew: false };
   publishWorkflowPlan = options.publishWorkflowPlan ?? (async () => {
     throw new Error("Workflow-backed Plan execution is unavailable");
@@ -253,17 +330,42 @@ export function getPlanText(): string {
   return latestPlan ?? "";
 }
 
+export function getPlanArtifactSummary(): PlanArtifactSummary {
+  return {
+    available: latestArtifactAvailable,
+    revision: latestRevision,
+    status: latestStatus,
+  };
+}
+
+export async function loadCurrentPlanArtifacts(ctx: PlanContext): Promise<LoadedPlanArtifactDocument[]> {
+  const store = await ensureStore(ctx);
+  const entries = await store.listArtifacts();
+  latestArtifactAvailable = entries.length > 0;
+  onPlanModeChanged?.(ctx);
+  return Promise.all(entries.map(async (entry) => ({
+    entry,
+    markdown: await store.readArtifact(entry),
+    absolutePath: join(store.plansDir, entry.path),
+  })));
+}
+
 export function clearPlan(): void {
   latestPlan = undefined;
   latestRevision = 0;
   latestStatus = "empty";
   latestHandoffKey = undefined;
+  latestApprovedPath = undefined;
+  latestApprovedChecksum = undefined;
   latestExecution = undefined;
   latestWorkflowBinding = undefined;
-  latestReviewReport = undefined;
-  latestReviewModel = undefined;
-  reviewReportRevision = -1;
-  latestReviewSelection = undefined;
+  latestArtifactAvailable = false;
+  refineSession = undefined;
+  refineSessionRevision = -1;
+  refineLatestOutput = undefined;
+  refineLatestRole = undefined;
+  refineLatestAppliesAs = undefined;
+  refineLatestRoleLabel = undefined;
   awaitingAction = false;
 }
 
@@ -294,8 +396,13 @@ function applyLoadedPlan(loaded: LoadedPlan): void {
     ? loaded.manifest.status
     : "empty";
   latestHandoffKey = loaded.manifest.handoffKey;
+  latestApprovedPath = loaded.manifest.approvedPath;
+  latestApprovedChecksum = loaded.manifest.approvedChecksum;
   latestExecution = loaded.manifest.execution;
   latestWorkflowBinding = loaded.manifest.workflowBinding;
+  latestArtifactAvailable = latestArtifactAvailable
+    || Boolean(loaded.markdown.trim())
+    || loaded.manifest.approvals.length > 0;
   awaitingAction = loaded.manifest.status === "approved" && Boolean(loaded.markdown.trim());
 }
 
@@ -345,6 +452,16 @@ export function exitMode(ctx: PlanContext, operation = beginPlanOperation(ctx)):
   return mode;
 }
 
+export async function exitModeAndRestore(
+  ctx: PlanContext,
+  operation = beginPlanOperation(ctx),
+): Promise<Mode> {
+  const wasPlanMode = mode === "plan";
+  const nextMode = exitMode(ctx, operation);
+  if (wasPlanMode && nextMode === "act") await restorePlanActModel(ctx);
+  return nextMode;
+}
+
 export async function toggleMode(ctx: PlanContext, operation = beginPlanOperation(ctx)): Promise<Mode> {
   if (mode === "act") {
     await enterPlanMode(ctx, operation);
@@ -358,7 +475,7 @@ export async function toggleMode(ctx: PlanContext, operation = beginPlanOperatio
     onPlanModeChanged?.(ctx);
     return mode;
   }
-  return exitMode(ctx, operation);
+  return exitModeAndRestore(ctx, operation);
 }
 
 /** Bind the root UI/UCL to Plan/Act mode transitions. */
@@ -379,6 +496,8 @@ export async function onSessionStartPlan(ctx: PlanContext): Promise<void> {
     const loaded = await store.load();
     if (!isCurrentPlanOperation(ctx, operation)) return;
     applyLoadedPlan(loaded);
+    latestArtifactAvailable = await store.hasArtifacts();
+    if (!isCurrentPlanOperation(ctx, operation)) return;
     if (loaded.manifest.status === "approved"
       && loaded.manifest.execution?.backend === "workflow"
       && (loaded.manifest.workflowBinding?.status !== "bound"
@@ -425,16 +544,20 @@ function bindPlanOperation(
   return isCurrentPlanOperation(ctx, operation);
 }
 
+function planOperationMatchesContext(ctx: PlanContext, operation: PlanOperationIdentity): boolean {
+  const session = currentPlanSession(ctx);
+  return session.id === operation.sessionId
+    && `${ctx.cwd}\0${session.id}` === operation.storeKey;
+}
+
 function isCurrentPlanOperation(
   ctx: PlanContext,
   operation: PlanOperationIdentity,
   requireStore = true,
 ): boolean {
-  const session = currentPlanSession(ctx);
   return activePlanOperation === operation
     && planLifecycleGeneration === operation.lifecycleGeneration
-    && session.id === operation.sessionId
-    && `${ctx.cwd}\0${session.id}` === operation.storeKey
+    && planOperationMatchesContext(ctx, operation)
     && (!requireStore || (
       operation.store !== undefined
       && currentStore === operation.store
@@ -479,7 +602,7 @@ async function recoverWorkflowBinding(
     applyLoadedPlan(bound);
     ctx.ui.notify(`Recovered approved Plan binding to Workflow Session ${published.binding.workflowSessionId}.`, "info");
     const planPath = join(bound.plansDir, approvedPath);
-    const executionMessage = `${published.executionMessage}\n\n${buildPlanExecutionContract(planPath, handoffKey)}`;
+    const executionMessage = `${published.executionMessage}\n\n${buildPlanExecutionContract(planPath, handoffKey, undefined, undefined, bound.manifest.sourceDocuments?.[0])}`;
     if (!isCurrentPlanOperation(ctx, operation)) return;
     await deliverImplementation(
       ctx,
@@ -570,11 +693,24 @@ function resetRuntimeState(): void {
   latestRevision = 0;
   latestStatus = "empty";
   latestHandoffKey = undefined;
+  latestApprovedPath = undefined;
+  latestApprovedChecksum = undefined;
   latestExecution = undefined;
   latestWorkflowBinding = undefined;
+  latestArtifactAvailable = false;
+  refineSession = undefined;
+  refineSessionRevision = -1;
+  refineLatestOutput = undefined;
+  refineLatestRole = undefined;
+  refineLatestAppliesAs = undefined;
+  refineLatestRoleLabel = undefined;
   awaitingAction = false;
   pendingPlanExitReminder = undefined;
   pendingPlanEnterNote = undefined;
+  pendingPlanCompactHandoff = undefined;
+  activePlanCompactHandoff = undefined;
+  if (planCompactionSettlementTimer) clearImmediate(planCompactionSettlementTimer);
+  planCompactionSettlementTimer = undefined;
   pendingCleanContextCompaction = undefined;
   planContextReplacement = undefined;
 }
@@ -582,6 +718,26 @@ function resetRuntimeState(): void {
 export function onCompactPlan(ctx: PlanContext): void {
   planContextReplacement = undefined;
   syncModeStatus(ctx);
+  const handoff = pendingPlanCompactHandoff;
+  if (!handoff?.waitingForCompactionSettlement
+    || !planOperationMatchesContext(ctx, handoff.operation)
+    || !isCurrentPlanOperation(ctx, handoff.operation)) return;
+  // session_compact is emitted while the host still owns its compaction
+  // controller. Defer one macrotask so the host can clear that controller
+  // before the void sendUserMessage call below.
+  if (planCompactionSettlementTimer) return;
+  planCompactionSettlementTimer = setImmediate(() => {
+    planCompactionSettlementTimer = undefined;
+    const current = pendingPlanCompactHandoff;
+    if (!current || current !== handoff
+      || !current.waitingForCompactionSettlement
+      || !planOperationMatchesContext(ctx, current.operation)
+      || !isCurrentPlanOperation(ctx, current.operation)) return;
+    current.waitingForCompactionSettlement = false;
+    pendingPlanCompactHandoff = undefined;
+    deliverPlanHandoff(ctx, current);
+  });
+  planCompactionSettlementTimer.unref?.();
 }
 
 export function onContextPlan(messages: AgentMessage[]): { messages: AgentMessage[] } | undefined {
@@ -667,87 +823,15 @@ export function onToolCallPlan(event: {
   input: Record<string, unknown>;
 }, _bypassHandoff = false): { block: true; reason: string } | undefined {
   if (mode !== "plan") return undefined;
-  const toolName = event.toolName.toLowerCase();
-  const action = typeof event.input.action === "string" ? event.input.action : "";
-  if (toolName === "run-control") {
-    const argv = Array.isArray(event.input.argv) ? event.input.argv.map(String) : [];
-    if (argv.length > 0) {
-      return isRunControlReadArgv(argv)
-        ? undefined
-        : planMutationBlock(`run-control ${argv.join(" ")}`);
-    }
-    return isRunControlReadAction(action)
-      ? undefined
-      : planMutationBlock(`run-control ${action || "mutation"}`);
-  }
-  if (toolName === "todo") {
-    return ["get", "list"].includes(action) ? undefined : planMutationBlock(`todo ${action || "mutation"}`);
-  }
-  if (toolName === "conflict") {
-    return action === "list" || action === "diff" ? undefined : planMutationBlock(`conflict ${action || "resolve"}`);
-  }
-  if (toolName === "goal") {
-    return action === "get" ? undefined : planMutationBlock(`goal ${action || "mutation"}`);
-  }
-  if (["edit", "write", "notebookedit", "notebook_edit"].includes(toolName)) {
+  // Plan mode blocks only the built-in file-editing tools. Everything else —
+  // bash, run-control, todo, teammate, MCP, unknown tools — stays available.
+  // A lexical mutation scanner is an incomplete guard anyway, and a long
+  // blocklist false-blocks read-only tools (e.g. mcp search); the plan-mode
+  // prompt carries the read-only planning convention instead.
+  if (["edit", "write", "notebookedit", "notebook_edit"].includes(event.toolName.toLowerCase())) {
     return planMutationBlock(event.toolName);
   }
-  if (toolName === "bash" || toolName === "bash_bg") {
-    if (toolName === "bash_bg" && ["status", "wait", "list"].includes(action)) return undefined;
-    const command = typeof event.input.command === "string"
-      ? event.input.command
-      : typeof event.input.task === "string" ? event.input.task : "";
-    return isMutatingPlanShell(command)
-      ? planMutationBlock(event.toolName, "the command modifies files or system state")
-      : undefined;
-  }
-  if (toolName === "computer_use") {
-    return planMutationBlock(`computer_use ${action || "unknown"}`);
-  }
-  if (toolName === "browser") {
-    return action === "open" || action === "close" ? undefined : planMutationBlock(`browser ${action || "run"}`);
-  }
-  if (toolName === "lsp") {
-    const readActions = [
-      "diagnostics", "definition", "references", "hover", "symbols", "type_definition",
-      "implementation", "status", "capabilities", "request",
-    ];
-    if (readActions.includes(action)) return undefined;
-    if (["rename", "rename_file", "code_actions"].includes(action) && event.input.apply !== true) return undefined;
-    return planMutationBlock(`lsp ${action || "mutation"}`);
-  }
-  if (toolName === "teammate") {
-    // Plan mode delegates discovery to `explorer` and authoring to `planner` only;
-    // analysis/research belong inside the planner's single nested-agent budget.
-    const readOnlyAgents = new Set(["explorer", "planner"]);
-    const topLevelAgent = typeof event.input.agent === "string" ? event.input.agent : "general";
-    const tasks = Array.isArray(event.input.tasks) ? event.input.tasks : [];
-    const agents = tasks.length > 0
-      ? tasks.map((task) => task && typeof task === "object"
-        && typeof (task as Record<string, unknown>).agent === "string"
-        ? (task as Record<string, unknown>).agent as string
-        : topLevelAgent)
-      : [topLevelAgent];
-    return agents.every((agent) => readOnlyAgents.has(agent))
-      ? undefined
-      : planMutationBlock(`teammate ${agents.join(", ")}`);
-  }
-  if (toolName === "teammate-send") {
-    // Plan mode allows targeted revision of the same read-only planner/explorer
-    // (steer/follow_up are message injections, not project mutations), but still
-    // blocks abort, which terminates the agent and its subtree.
-    const mode = typeof event.input.mode === "string" ? event.input.mode : "follow_up";
-    return mode === "abort"
-      ? planMutationBlock("teammate-send abort")
-      : undefined;
-  }
-  if (new Set([
-    "read", "grep", "glob", "ls", "find", "ffgrep", "fffind", "ask-user-question",
-    "teammate-list", "teammate-watch", "observe", "search_tool_bm25", "smart_search", "source_check",
-    "resource",
-    "plan-enter", "plan-update", "plan-review", "plan-confirm", "plan-exit", "plan-status",
-  ]).has(toolName)) return undefined;
-  return planMutationBlock(event.toolName);
+  return undefined;
 }
 
 function planMutationBlock(operation: string, detail?: string): { block: true; reason: string } {
@@ -755,128 +839,6 @@ function planMutationBlock(operation: string, detail?: string): { block: true; r
     block: true,
     reason: `Plan mode is read-only before approval; ${operation} is blocked${detail ? ` (${detail})` : ""}. Approve or exit the Plan first.`,
   };
-}
-
-/**
- * Default-allow bash in Plan mode: only clearly mutating commands are blocked.
- * The scan is lexical over the whole command; quoted strings are excluded from
- * verb matching (so `rg -rn "rm" .` is not a false positive) while `bash -c
- * "rm -rf src"` is still caught by the shell -c rule. Deliberate evasion via
- * interpreters (`node -e`, `python -c`) is out of scope: this is an
- * accidental-mutation guard, not a sandbox.
- */
-// Lookbehind instead of \b: a hyphen before the verb is a flag fragment
-// (e.g. `rg -ln`), not a command verb — \b would match inside it because `-`
-// is a word boundary.
-const MUTATING_SHELL_VERBS = /(?<![\w-])(?:rm|rmdir|unlink|mv|mkdir|touch|truncate|ln|cp|dd|shred|tee|install|chmod|chown|chgrp|mkfs\w*|mount|umount|kill|pkill|killall|systemctl|service|reboot|halt|poweroff|shutdown|scp|rsync|sftp|vim|vi|nano|make|ninja|mvn|gradle|docker|kubectl|terraform|eval|tar|gzip|gunzip|bzip2|bunzip2|xz|unxz|zstd|unzstd|zip|unzip|7z|7za|rar|unrar)\b/;
-const IN_PLACE_EDIT = /(?:^|\s)-[a-z]*i(?:[a-z]|\.|\s|$)/i;
-const SHELL_EXEC_FLAG = /(?:^|\s)-(?:[a-zA-Z]*c|Command)(?:\s|$)|(?:^|\s)\/c(?:\s|$)/;
-const SHELL_FAMILY = /\b(?:bash|sh|zsh|ksh|dash|fish|pwsh|powershell|cmd|command)\b/;
-const GIT_READ_SUBCOMMANDS = new Set([
-  "status", "diff", "log", "show", "grep", "ls-files", "ls-tree", "ls-remote",
-  "rev-parse", "rev-list", "blame", "describe", "shortlog", "branch", "tag",
-  "help", "version", "range-diff", "cherry", "whatchanged", "merge-base",
-  "cat-file", "check-ignore", "diff-tree", "name-rev",
-]);
-const NPM_WRITE_VERBS = /(?:^|\s)(?:install|add|remove|uninstall|update|upgrade|run|exec|publish|init|create|set|pack|link|unlink|dedupe|prune|rebuild|ci)(?=\s|$)/;
-const PIP_WRITE_VERBS = /(?:^|\s)(?:install|uninstall|download|wheel|build)(?=\s|$)/;
-const APT_WRITE_VERBS = /(?:^|\s)(?:install|uninstall|remove|update|upgrade|purge|autoremove|clean|dist-upgrade|full-upgrade|tap|untap|link|unlink|build|rebuild|reinstall)(?=\s|$)/;
-const CURL_WRITE_FLAGS = /(?:^|\s)-(?:[A-Za-z]*[oOD]|-d|-F|-T)(?:\s|$|=)|(?:^|\s)--(?:output(?:-document)?|data(?:-raw|-url)?|form|upload-file|cookie-jar)(?:\s|=)|(?:^|\s)-(?:X|--request)(?:\s|=)(?:POST|PUT|PATCH|DELETE)\b/i;
-// Maestro CLI read commands; everything else mutates the workflow ledger.
-const MAESTRO_READ_TOP = new Set(["search", "load", "wiki", "explore", "arch-kb", "help", "version"]);
-const MAESTRO_READ_SUB = new Map<string, Set<string>>([
-  ["run", new Set(["status", "brief", "check", "prepare"])],
-  ["session", new Set(["status"])],
-  ["spec", new Set(["history"])],
-  ["knowledge", new Set(["review", "search"])],
-]);
-
-function isMutatingPlanShell(command: string): boolean {
-  const normalized = command.trim();
-  if (!normalized) return false;
-  // Command substitution and backticks run arbitrary code: scan their payload.
-  for (const segment of normalized.match(/\$\([^()]*\)|`[^`]*`/g) ?? []) {
-    const payload = segment.startsWith("$(") ? segment.slice(2, -1) : segment.slice(1, -1);
-    if (isMutatingPlanShell(payload)) return true;
-  }
-  // Quoted strings are data, not commands: drop them before the lexical scan.
-  const unquoted = normalized.replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"/g, "");
-  // File-write redirection (`>`, `>>`, `&>`, `2>`); `>&` is fd duplication, not a write.
-  if (/>(?![&<])(?!\s*\/dev\/null\b)/.test(unquoted)) return true;
-  if (MUTATING_SHELL_VERBS.test(unquoted)) return true;
-  // In-place editing rewrites files; sed/perl/awk without -i is a read filter.
-  if (/\b(?:sed|perl|awk)\b/.test(unquoted) && IN_PLACE_EDIT.test(unquoted)) return true;
-  // Exec hooks can run arbitrary programs.
-  if (/(?:^|\s)--pre(?:=|\s|$)/.test(unquoted)) return true;
-  if (/(?:^|\s)-delete(?:\s|$)/.test(unquoted)) return true;
-  // Shell -c / cmd /c executes a script string; block rather than trust its content.
-  if (SHELL_FAMILY.test(unquoted) && SHELL_EXEC_FLAG.test(unquoted)) return true;
-  if (hasMutatingGitCall(unquoted)) return true;
-  if (hasMutatingMaestroCall(unquoted)) return true;
-  if (/\b(?:npm|npx|yarn|pnpm|bun)\b/.test(unquoted) && NPM_WRITE_VERBS.test(unquoted)) return true;
-  if (/\b(?:pip|pip3)\b/.test(unquoted) && PIP_WRITE_VERBS.test(unquoted)) return true;
-  if (/\b(?:apt|apt-get|dnf|yum|brew|scoop|choco|winget|port)\b/.test(unquoted) && APT_WRITE_VERBS.test(unquoted)) return true;
-  if (/\bcurl\b/.test(unquoted) && CURL_WRITE_FLAGS.test(unquoted)) return true;
-  // wget writes a file unless output goes to stdout (-O- / -O -).
-  if (/\bwget\b/.test(unquoted) && !/(?:-O-|-O\s+-)/.test(unquoted)) return true;
-  return false;
-}
-
-function hasMutatingGitCall(command: string): boolean {
-  const sub = gitSubcommand(command);
-  if (sub?.verb === undefined) return false;
-  if (/(?:^|\s)--(?:output(?:=|\s)|ext-diff(?:\s|$)|textconv(?:\s|$))/.test(sub.rest)) return true;
-  if (!GIT_READ_SUBCOMMANDS.has(sub.verb)) return true;
-  // branch/tag are read as bare listing but write with delete/rename/annotate flags.
-  if (sub.verb === "branch" || sub.verb === "tag") {
-    const writeFlags = sub.verb === "branch" ? "dDmMcC" : "aftdm";
-    if (new RegExp(`\\b${sub.verb}\\s+-[${writeFlags}](?:\\s|$)`).test(sub.rest)) return true;
-  }
-  return false;
-}
-
-function hasMutatingMaestroCall(command: string): boolean {
-  const sub = maestroSubcommand(command);
-  if (sub?.verb === undefined) return false;
-  if (MAESTRO_READ_TOP.has(sub.verb)) return false;
-  const readVerbs = MAESTRO_READ_SUB.get(sub.verb);
-  return !readVerbs || !readVerbs.has(sub.rest.trim().split(/\s+/)[0] ?? "");
-}
-
-function gitSubcommand(command: string): { verb: string | undefined; rest: string } | undefined {
-  const tokens = command.split(/\s+/);
-  const index = tokens.findIndex((token) => token === "git");
-  if (index < 0) return undefined;
-  let cursor = index + 1;
-  while (cursor < tokens.length) {
-    const token = tokens[cursor]!;
-    if (["-C", "--git-dir", "--work-tree", "--namespace", "-c", "--config-env"].includes(token)) {
-      cursor += 2;
-      continue;
-    }
-    if (token.startsWith("-")) {
-      cursor += 1;
-      continue;
-    }
-    return { verb: token, rest: tokens.slice(cursor).join(" ") };
-  }
-  return { verb: undefined, rest: "" };
-}
-
-function maestroSubcommand(command: string): { verb: string | undefined; rest: string } | undefined {
-  const tokens = command.split(/\s+/);
-  const index = tokens.findIndex((token) => token === "maestro");
-  if (index < 0) return undefined;
-  let cursor = index + 1;
-  while (cursor < tokens.length) {
-    const token = tokens[cursor]!;
-    if (token.startsWith("-")) {
-      cursor += 1;
-      continue;
-    }
-    return { verb: token, rest: tokens.slice(cursor + 1).join(" ") };
-  }
-  return { verb: undefined, rest: "" };
 }
 
 
@@ -891,7 +853,9 @@ export async function onAgentEndPlan(event: { messages: unknown[] }, ctx: PlanCo
     const saved = await store.saveDraft(proposedPlan, latestRevision);
     if (!isCurrentPlanOperation(ctx, operation)) return;
     applyLoadedPlan(saved);
+    latestArtifactAvailable = Boolean(saved.markdown.trim()) || latestArtifactAvailable;
     syncModeStatus(ctx);
+    onPlanModeChanged?.(ctx);
     ctx.ui.notify("Compatibility plan captured to current.md. Use plan-review or plan-confirm.", "info");
   } catch (error) {
     if (!isCurrentPlanOperation(ctx, operation, operation.store !== undefined)) return;
@@ -910,7 +874,9 @@ async function savePlan(
   const saved = await store.saveDraft(markdown, expectedRevision);
   if (!isCurrentPlanOperation(ctx, operation)) return undefined;
   applyLoadedPlan(saved);
+  latestArtifactAvailable = Boolean(saved.markdown.trim()) || latestArtifactAvailable;
   syncModeStatus(ctx);
+  onPlanModeChanged?.(ctx);
   return saved;
 }
 
@@ -920,7 +886,10 @@ async function reviewPlan(
   handoffDelivery: PlanHandoffDelivery,
   operation: PlanOperationIdentity,
   signal?: AbortSignal,
+  onUserAttention?: UserAttentionHandler,
 ): Promise<PlanReviewOutcome> {
+  signal ??= ctx.signal;
+  if (signal?.aborted) return { approved: false, exited: false };
   if (!ctx.hasUI) {
     if (isCurrentPlanOperation(ctx, operation, false)) {
       ctx.ui.notify("Plan review requires an interactive UI.", "warning");
@@ -934,26 +903,36 @@ async function reviewPlan(
     if (!isCurrentPlanOperation(ctx, operation)) return { approved: false, exited: false };
   }
   if (!allowConfirm) {
-    await editPlan(ctx, store.currentPath, operation);
+    onUserAttention?.({
+      id: `plan-review:${operation.sessionId}:${operation.operationId}`,
+      kind: "plan-review",
+    }, ctx);
+    await editPlan(ctx, store.currentPath, operation, signal);
     if (!isCurrentPlanOperation(ctx, operation)) return { approved: false, exited: false };
     return { approved: false, exited: false };
   }
 
-  let reviewModels: string[] | undefined;
+  let attentionIndex = 0;
   while (isCurrentPlanOperation(ctx, operation)) {
     const workflow = await workflowConfirmation(ctx);
     if (!isCurrentPlanOperation(ctx, operation)) return { approved: false, exited: false };
-    if (reviewModels === undefined && ctx.hasUI) {
-      reviewModels = await listAvailableReviewModels(ctx);
-      if (!isCurrentPlanOperation(ctx, operation)) return { approved: false, exited: false };
+    let drafts: { revision: number; archivedAt: string; checksum: string }[];
+    try {
+      drafts = (await store.listDrafts()).map((entry) => ({
+        revision: entry.revision,
+        archivedAt: entry.archivedAt,
+        checksum: entry.checksum,
+      }));
+    } catch {
+      drafts = [];
     }
-    const configuredReview = reviewModels?.length
-      ? loadPlanReviewModelSetting(ctx.cwd, ctx.isProjectTrusted())
-      : undefined;
-    const reviewSelection = reviewModels?.length
-      ? (latestReviewSelection
-        ?? (configuredReview && reviewModels.includes(configuredReview) ? configuredReview : FOLLOW_SESSION_LABEL))
-      : undefined;
+    if (!isCurrentPlanOperation(ctx, operation)) return { approved: false, exited: false };
+    onUserAttention?.({
+      id: `plan-confirm:${operation.sessionId}:${operation.operationId}:${++attentionIndex}`,
+      kind: "plan-confirm",
+    }, ctx);
+    const decisionDocuments = await detectDecisionDocuments(latestPlan ?? "", ctx.cwd).catch(() => []);
+    if (!isCurrentPlanOperation(ctx, operation)) return { approved: false, exited: false };
     const decision = await openPlanConfirmation(ctx, {
       markdown: latestPlan ?? "",
       pathLabel: store.currentPath,
@@ -961,98 +940,157 @@ async function reviewPlan(
       contextPercent: ctx.getContextUsage?.()?.percent ?? undefined,
       defaultExecution: latestExecution,
       workflow,
-      reviewReport: reviewReportRevision === latestRevision ? latestReviewReport : undefined,
-      reviewModel: reviewSelection,
-      reviewModels,
+      modelTransition: describePlanModelTransition(ctx),
+      decisionDocuments,
+      drafts,
+      signal,
     });
     if (!isCurrentPlanOperation(ctx, operation)) return { approved: false, exited: false };
     const action = decision.action;
     if (action === "modify") {
-      latestReviewReport = undefined;
-      reviewReportRevision = -1;
-      await editPlan(ctx, store.currentPath, operation);
+      refineSession = undefined;
+      refineSessionRevision = -1;
+      refineLatestOutput = undefined;
+      refineLatestRole = undefined;
+      refineLatestAppliesAs = undefined;
+      refineLatestRoleLabel = undefined;
+      await editPlan(ctx, store.currentPath, operation, signal);
       if (!isCurrentPlanOperation(ctx, operation)) return { approved: false, exited: false };
       continue;
     }
-    if (action === "review") {
+    if (action === "refine") {
       if (!extensionApi) {
-        ctx.ui.notify("AI review is unavailable: extension API is not initialized.", "warning");
+        ctx.ui.notify("Review & Refine is unavailable: extension API is not initialized.", "warning");
         continue;
       }
-      const chosen = decision.reviewModel;
-      let model: string;
-      let label: string;
-      if (chosen && chosen !== FOLLOW_SESSION_LABEL) {
-        model = chosen;
-        label = chosen;
-        latestReviewSelection = chosen;
-        try { await saveLocalPlanReviewModelSetting(ctx.cwd, chosen); } catch { /* best effort */ }
-      } else if (chosen === FOLLOW_SESSION_LABEL) {
-        const sessionKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-        if (!sessionKey) {
-          ctx.ui.notify("AI review unavailable: no session model is set.", "warning");
+      if (refineSessionRevision !== latestRevision) {
+        refineSession = undefined;
+        refineSessionRevision = latestRevision;
+        refineLatestOutput = undefined;
+        refineLatestRole = undefined;
+        refineLatestAppliesAs = undefined;
+        refineLatestRoleLabel = undefined;
+      }
+      const initialRole: RefineRole = refineSession?.currentRole ?? "reviewer";
+      const reviewedRevision = latestRevision;
+      const outcome = await openRefinePanel(extensionApi, ctx, {
+        markdown: latestPlan ?? "",
+        initialRole,
+        session: refineSession,
+        signal,
+        async onOutput(turn) {
+          await store.saveReviewArtifact({
+            revision: reviewedRevision,
+            role: turn.role,
+            markdown: turn.output,
+            createdAt: turn.createdAt,
+          });
+          if (!isCurrentPlanOperation(ctx, operation)) return;
+          latestArtifactAvailable = true;
+          onPlanModeChanged?.(ctx);
+        },
+      });
+      if (!isCurrentPlanOperation(ctx, operation)) return { approved: false, exited: false };
+      refineSession = outcome.session;
+      refineSessionRevision = latestRevision;
+      refineLatestOutput = outcome.latestOutput;
+      refineLatestRole = outcome.latestRole;
+      refineLatestAppliesAs = outcome.latestAppliesAs;
+      refineLatestRoleLabel = outcome.latestRole ? REFINE_ROLES[outcome.latestRole].label : undefined;
+      if (outcome.action === "apply") {
+        const output = refineSessionRevision === latestRevision ? refineLatestOutput : undefined;
+        if (!output) {
+          ctx.ui.notify("No refine result is available to apply; run review/refine first.", "warning");
           continue;
         }
-        model = sessionKey;
-        label = FOLLOW_SESSION_LABEL;
-        latestReviewSelection = FOLLOW_SESSION_LABEL;
-        try { await saveLocalPlanReviewModelSetting(ctx.cwd, null); } catch { /* best effort */ }
-      } else {
-        const resolution = await resolvePlanReviewModel(ctx);
-        if (!isCurrentPlanOperation(ctx, operation)) return { approved: false, exited: false };
-        model = resolution.model;
-        label = resolution.label;
-        latestReviewSelection = FOLLOW_SESSION_LABEL;
+        if (refineLatestAppliesAs === "draft") {
+          // Optimizer-style roles return a full draft: write it directly as the new current.md.
+          const saved = await savePlan(ctx, output, latestRevision, operation);
+          if (!isCurrentPlanOperation(ctx, operation)) return { approved: false, exited: false };
+          if (saved) {
+            refineLatestOutput = undefined;
+            refineLatestRole = undefined;
+            refineLatestAppliesAs = undefined;
+            refineLatestRoleLabel = undefined;
+            refineSession = undefined;
+            refineSessionRevision = -1;
+            ctx.ui.notify("Refine result applied to the Plan draft.", "info");
+          }
+          continue;
+        }
+        // Reviewer/decomposer/brainstormer output continues the Plan discussion.
+        const feedback = buildRefineFeedbackMessage(output, refineLatestRoleLabel);
+        refineLatestOutput = undefined;
+        refineLatestRole = undefined;
+        refineLatestAppliesAs = undefined;
+        refineLatestRoleLabel = undefined;
+        return deliverPlanDiscussion(ctx, handoffDelivery, feedback);
       }
-      const outcome = await runReviewWithProgress(ctx, extensionApi, {
-        markdown: latestPlan ?? "",
-        model,
-        label,
+      if (outcome.action === "discard" || outcome.action === "cancel") {
+        refineLatestOutput = undefined;
+        refineLatestRole = undefined;
+        refineLatestAppliesAs = undefined;
+        refineLatestRoleLabel = undefined;
+        if (outcome.action === "discard") {
+          ctx.ui.notify("Refine result discarded; returning to the Plan preview.", "info");
+        }
+      }
+      continue;
+    }
+    if (action === "rollback") {
+      const entries = await store.listDrafts();
+      if (!isCurrentPlanOperation(ctx, operation)) return { approved: false, exited: false };
+      if (entries.length === 0) {
+        ctx.ui.notify("No archived drafts are available to roll back to.", "warning");
+        continue;
+      }
+      const rollback = await renderRollbackOverlay(ctx, {
+        drafts: entries,
+        readDraft: (path) => store.readDraft(path),
         signal,
       });
       if (!isCurrentPlanOperation(ctx, operation)) return { approved: false, exited: false };
-      if (outcome.cancelled) {
-        ctx.ui.notify("AI review cancelled; returning to Plan confirmation.", "info");
-        continue;
-      }
-      const review = outcome.review;
-      if (review.ok && review.report) {
-        latestReviewReport = review.report;
-        latestReviewModel = label;
-        reviewReportRevision = latestRevision;
-        ctx.ui.notify("AI review complete; the confirmation panel shows the report (R toggles Plan/Report).", "info");
-      } else {
-        latestReviewReport = undefined;
-        reviewReportRevision = -1;
-        ctx.ui.notify(`AI review failed: ${review.error ?? "unknown error"}`, "warning");
+      if (rollback.action === "restore" && rollback.selected) {
+        try {
+          const restored = await store.restoreDraft(rollback.selected.revision, latestRevision);
+          if (!isCurrentPlanOperation(ctx, operation)) return { approved: false, exited: false };
+          applyLoadedPlan(restored);
+          refineSession = undefined;
+          refineSessionRevision = -1;
+          refineLatestOutput = undefined;
+          refineLatestRole = undefined;
+          refineLatestAppliesAs = undefined;
+          refineLatestRoleLabel = undefined;
+          syncModeStatus(ctx);
+          ctx.ui.notify(`Restored Plan draft revision ${rollback.selected.revision} as r${restored.manifest.revision}.`, "info");
+        } catch (error) {
+          ctx.ui.notify(`Rollback failed: ${errorMessage(error)}`, "warning");
+        }
       }
       continue;
-    }
-    if (action === "apply-feedback") {
-      if (latestReviewReport && reviewReportRevision === latestRevision) {
-        queuePlanDiscussion(ctx, buildReviewFeedbackMessage(latestReviewReport));
-      } else {
-        ctx.ui.notify("No review report is attached to the current Plan revision.", "warning");
-      }
-      return { approved: false, exited: false };
     }
     if (action === "continue") {
       const discussion = await ctx.ui.input(
         "Continue discussing the Plan",
         "Enter feedback or a question",
+        { signal },
       );
       if (!isCurrentPlanOperation(ctx, operation)) return { approved: false, exited: false };
       if (!discussion?.trim()) continue;
-      queuePlanDiscussion(ctx, discussion.trim());
-      return { approved: false, exited: false };
+      return deliverPlanDiscussion(ctx, handoffDelivery, discussion.trim());
     }
     if (action === "close") {
       abortPlanTurn(ctx);
       return { approved: false, exited: false };
     }
     if (action === "exit-plan") {
-      exitMode(ctx, operation);
+      await exitModeAndRestore(ctx, operation);
       return { approved: false, exited: true };
+    }
+    if (action !== "execute") {
+      abortPlanTurn(ctx);
+      ctx.ui.notify("Plan confirmation closed without an explicit Execute decision.", "warning");
+      return { approved: false, exited: false };
     }
 
     const markdown = latestPlan ?? "";
@@ -1084,120 +1122,31 @@ async function reviewPlan(
       operation,
     );
     if (!isCurrentPlanOperation(ctx, operation)) return { approved: false, exited: false };
-    return { approved: true, exited: true, executionMode, executionChoice, executionMessage };
+    const compactDeferred = pendingPlanCompactHandoff?.operation === operation;
+    return { approved: true, exited: true, executionMode, executionChoice, executionMessage, compactDeferred };
   }
   return { approved: false, exited: false };
 }
 
-interface PlanReviewProgressOutcome {
-  review: PlanReviewResult;
-  /** True when the user (Esc) or the turn aborted the review before it finished. */
-  cancelled: boolean;
-}
-
-const REVIEW_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-/**
- * Run the AI review while a modal progress overlay shows the model, a spinner
- * and a ticking elapsed clock. Esc cancels the subagent (via AbortSignal) and
- * returns to the confirmation panel without a report.
- */
-async function runReviewWithProgress(
-  ctx: PlanContext,
-  pi: ExtensionAPI,
-  options: { markdown: string; model: string; label: string; signal?: AbortSignal },
-): Promise<PlanReviewProgressOutcome> {
-  const abort = new AbortController();
-  const onExternalAbort = (): void => { if (!abort.signal.aborted) abort.abort(); };
-  if (options.signal?.aborted) abort.abort();
-  options.signal?.addEventListener("abort", onExternalAbort, { once: true });
-  const reviewPromise = runPlanReview(pi, ctx, {
-    markdown: options.markdown,
-    model: options.model,
-    signal: abort.signal,
-  });
-  let outcome: PlanReviewProgressOutcome;
-  try {
-    outcome = await ctx.ui.custom<PlanReviewProgressOutcome>(
-      (tui, theme, _keybindings, done) => {
-        let settled = false;
-        const startedAt = Date.now();
-        let frame = 0;
-        const timer = setInterval(() => {
-          frame = (frame + 1) % REVIEW_SPINNER_FRAMES.length;
-          tui.requestRender();
-        }, 120);
-        const settle = (value: PlanReviewProgressOutcome): void => {
-          if (settled) return;
-          settled = true;
-          clearInterval(timer);
-          done(value);
-        };
-        abort.signal.addEventListener("abort", () => {
-          settle({ review: { ok: false, error: "cancelled" }, cancelled: true });
-        }, { once: true });
-        reviewPromise.then(
-          (review) => settle({ review, cancelled: false }),
-          (error) => settle({ review: { ok: false, error: errorMessage(error) }, cancelled: true }),
-        );
-        return {
-          render(width: number): string[] {
-            const inner = Math.max(1, width - 2);
-            const rows = [
-              `${REVIEW_SPINNER_FRAMES[frame]!}  AI review in progress`,
-              "",
-              `  Model: ${options.label}`,
-              `  Elapsed: ${formatElapsed(Date.now() - startedAt)}`,
-              "",
-              "  Esc cancel · returns to Plan confirmation",
-            ];
-            const border = (text: string) => theme.fg("dim", text);
-            return [
-              border(`╭${"─".repeat(inner)}╮`),
-              ...rows.map((row) => {
-                const content = truncateToWidth(row, inner, "…");
-                return `${border("│")}${content}${' '.repeat(Math.max(0, inner - visibleWidth(content)))}${border("│")}`;
-              }),
-              border(`╰${"─".repeat(inner)}╯`),
-            ];
-          },
-          handleInput(data: string): void {
-            if (matchesKey(data, Key.escape)) abort.abort();
-          },
-          invalidate(): void {},
-          dispose(): void { clearInterval(timer); },
-        };
-      },
-      {
-        overlay: true,
-        overlayOptions: {
-          width: "70%",
-          minWidth: 48,
-          maxHeight: 12,
-          anchor: "center" as const,
-        },
-      },
-    );
-  } catch {
-    outcome = { review: { ok: false, error: "interrupted" }, cancelled: true };
-  }
-  return outcome ?? { review: { ok: false, error: "interrupted" }, cancelled: true };
-}
-
-function formatElapsed(milliseconds: number): string {
-  const total = Math.max(0, Math.round(milliseconds / 1000));
-  const minutes = Math.floor(total / 60);
-  const seconds = total % 60;
-  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
-}
-
-function buildReviewFeedbackMessage(report: string): string {
+function buildRefineFeedbackMessage(output: string, roleLabel?: string): string {
   return [
-    "## AI Review Feedback (Plan)",
-    "The following is the AI review report for the current Plan draft. Revise the Plan with plan-update to address the valid findings (especially P0/P1), then present it again with plan-confirm. If you disagree with a finding, explain why in the discussion.",
+    "## Refine Feedback (Plan)",
+    `The following is the Review & Refine output${roleLabel ? ` from ${roleLabel}` : ""} for the current Plan draft. Revise the Plan with plan-update to incorporate the valid findings, then present it again with plan-confirm. If you disagree with a point, explain why in the discussion.`,
     "",
-    report,
+    output,
   ].join("\n");
+}
+
+function deliverPlanDiscussion(
+  ctx: PlanContext,
+  handoffDelivery: PlanHandoffDelivery,
+  discussion: string,
+): PlanReviewOutcome {
+  if (handoffDelivery === "tool-result") {
+    return { approved: false, exited: false, discussionMessage: discussion };
+  }
+  queuePlanDiscussion(ctx, discussion);
+  return { approved: false, exited: false };
 }
 
 function queuePlanDiscussion(ctx: PlanContext, discussion: string): void {
@@ -1235,12 +1184,14 @@ async function editPlan(
   ctx: PlanContext,
   pathLabel: string,
   operation: PlanOperationIdentity,
+  signal?: AbortSignal,
 ): Promise<void> {
   await openPlanEditor(ctx, {
     markdown: latestPlan ?? "",
     revision: latestRevision,
     allowConfirm: false,
     pathLabel,
+    signal,
     async onSave(markdown, expectedRevision) {
       if (!isCurrentPlanOperation(ctx, operation)) throw new Error("Plan operation was superseded");
       const saved = await savePlan(ctx, markdown, expectedRevision, operation);
@@ -1280,6 +1231,14 @@ function isCurrentPlanHandoff(request: PlanHandoffRequestIdentity): boolean {
 function finishPlanHandoff(request: PlanHandoffRequestIdentity): boolean {
   if (!isCurrentPlanHandoff(request)) return false;
   activePlanHandoffRequest = undefined;
+  if (pendingPlanCompactHandoff?.request.requestId === request.requestId
+    && pendingPlanCompactHandoff.request.lifecycleGeneration === request.lifecycleGeneration) {
+    pendingPlanCompactHandoff = undefined;
+  }
+  if (activePlanCompactHandoff?.request.requestId === request.requestId
+    && activePlanCompactHandoff.request.lifecycleGeneration === request.lifecycleGeneration) {
+    activePlanCompactHandoff = undefined;
+  }
   if (pendingCleanContextCompaction?.requestId === request.requestId
     && pendingCleanContextCompaction.lifecycleGeneration === request.lifecycleGeneration) {
     pendingCleanContextCompaction = undefined;
@@ -1343,10 +1302,21 @@ async function startImplementation(
     : approved.currentPath;
   const executionMode = executionChoice.context;
   exitPlanMode(ctx);
+  await restorePlanActModel(ctx);
   latestPlan = markdown;
   latestStatus = "approved";
   ctx.ui.notify("Plan approved · Act mode active", "info");
-  const executionContract = buildPlanExecutionContract(planPath, latestHandoffKey);
+  const refineFeedback = refineSessionRevision === approved.manifest.revision
+    && refineLatestAppliesAs === "feedback"
+    ? refineLatestOutput
+    : undefined;
+  const executionContract = buildPlanExecutionContract(
+    planPath,
+    latestHandoffKey,
+    refineFeedback,
+    refineLatestRoleLabel,
+    approved.manifest.sourceDocuments?.[0],
+  );
   let executionMessage = executionContract;
   let workflowDelivery: { handoffKey: string; binding: PlanWorkflowBinding } | undefined;
 
@@ -1420,10 +1390,21 @@ async function startImplementation(
   return isCurrentPlanOperation(ctx, operation) ? delivered : undefined;
 }
 
-function buildPlanExecutionContract(planPath: string, handoffKey?: string): string {
-  return [
-    "The approved Plan is already in the current context.",
+function buildPlanExecutionContract(
+  planPath: string,
+  handoffKey?: string,
+  refineFeedback?: string,
+  refineRoleLabel?: string,
+  sourceDocument?: string,
+): string {
+  const base = [
+    "The user selected Execute and explicitly authorized immediate implementation of the approved Plan.",
+    "Begin execution now. Do not ask the user to trigger implementation again.",
+    "The approved Plan is already in the current context for current-context execution; after a deterministic reset, reload it from the source path below before decomposition.",
     `Plan source: ${planPath}`,
+    ...(sourceDocument
+      ? [`Decision document: ${sourceDocument} — honor its locked decisions; do not re-litigate alternatives.`]
+      : []),
     "Before modifying the project:",
     "1. Load the knowledge/spec system (Knowledge Gate) before any project-related work:",
     "   - Make `maestro search \"<1-3 task keywords from this Plan>\" [--type spec|knowhow] --json` the first project-related call.",
@@ -1432,12 +1413,28 @@ function buildPlanExecutionContract(planPath: string, handoffKey?: string): stri
     "2. Reconcile the Plan with every user requirement; do not shrink or reinterpret the approved scope.",
     "3. Decompose the Plan into an ordered Todo dependency graph before implementation.",
     ...(handoffKey
-      ? [`   Pass planHandoffKey: "${handoffKey}" on those todo create calls so they are bound to this approval.`]
-      : []),
-    "4. Attach a Goal as the quality gate only to key Todos that carry verifiable acceptance criteria; do NOT create a Goal for every Todo. Goals are flat and time-ordered — put the overall acceptance Goal on the last Todo when an overall sign-off is needed.",
+      ? [
+          `   - For complex approved work, call plan-decompose with planHandoffKey: "${handoffKey}"; follow the returned decomposition prompt in the current main flow, then create the Todo batch it specifies.`,
+          `   - For simple work, create the Todo directly with planHandoffKey: "${handoffKey}".`,
+        ]
+      : ["   - For complex approved work, use plan-decompose before creating Todos."]),
+    "4. Goal creation is optional. Do not create a Goal solely because the Plan was approved. Create one only when this work genuinely needs cross-turn persistence, a user-requested budget, or independent completion verification and no active Workflow Session already owns execution.",
+    "   - When Todos are used, attach a Goal only to a key Todo with verifiable acceptance criteria; never create one for every Todo. A Todo without a Goal completes through its own acceptance criteria.",
     "5. Prefer the teammate tool to delegate independent Todo work; use direct execution only when delegation would not help.",
-    "6. Execute the Todo sequence; activating a Todo auto-switches to its quality-gate Goal, and a Todo completes only after its Goal verifies.",
-  ].join("\n");
+    "6. Execute the Todo sequence; activating a Todo switches to its quality-gate Goal only when that Todo explicitly has one, and only that Todo waits for Goal verification.",
+    "7. After implementation and verification, assess the task execution for reusable knowledge before declaring completion:",
+    "   - Stage only a non-obvious pitfall, failure lesson, trade-off, or newly established prescriptive constraint through the active Run/Session knowledge workflow; do not duplicate facts already auto-staged from accepted decisions or locked constraints.",
+    "   - If nothing meets the knowledge quality bar, explicitly report zero knowledge candidates. Never fabricate a candidate merely to complete the process.",
+  ];
+  if (refineFeedback) {
+    base.push(
+      `8. Review & Refine feedback${refineRoleLabel ? ` from ${refineRoleLabel}` : ""}: incorporate valid findings during execution.`,
+      "<refine-feedback>",
+      refineFeedback,
+      "</refine-feedback>",
+    );
+  }
+  return base.join("\n");
 }
 
 async function deliverImplementation(
@@ -1452,72 +1449,210 @@ async function deliverImplementation(
 ): Promise<string | undefined> {
   if (!isCurrentPlanOperation(ctx, operation)) return undefined;
   if (executionMode === "compact") {
-    const lease = compactionArbiter?.request("plan-handoff", {
-      owner: "plan-handoff",
-      reason: "preserve-approved-plan",
-    });
-    if (compactionArbiter && !lease) {
-      ctx.ui.notify("Compaction is already in progress; executing with the current context.", "warning");
-      sendImplementationMessage(ctx, executionMessage);
-      await onDelivered?.();
-      if (!isCurrentPlanOperation(ctx, operation)) return undefined;
-      return;
-    }
-    const handoffRequest = beginPlanHandoff();
-    let delivered = false;
-    const deliver = () => {
-      if (delivered) return false;
-      delivered = true;
-      lease?.release();
-      const currentOperation = isCurrentPlanOperation(ctx, operation);
-      const currentHandoff = finishPlanHandoff(handoffRequest);
-      if (!currentOperation || !currentHandoff) return false;
-      sendImplementationMessage(ctx, executionMessage);
-      void onDelivered?.();
-      return true;
-    };
-    const compactionInstructions = [
-      "Treat the following approved Plan as the authoritative execution contract.",
-      `Preserve its source path, locked boundaries, risks, acceptance checks, and current execution position: ${planPath}`,
-      "",
+    const handoff: PlanCompactHandoff = {
+      request: beginPlanHandoff(),
+      operation,
+      planPath,
       markdown,
-    ].join("\n");
-    ctx.ui.notify("Compacting context with the approved Plan preserved…", "info");
-    try {
-      ctx.compact({
-        customInstructions: lease?.tagInstructions(compactionInstructions) ?? compactionInstructions,
-        onComplete() {
-          deliver();
-        },
-        onError(error) {
-          if (isCurrentPlanOperation(ctx, operation) && isCurrentPlanHandoff(handoffRequest)) {
-            ctx.ui.notify(`Compaction failed; executing with the current context: ${error.message}`, "warning");
-          }
-          deliver();
-        },
-      });
-    } catch (error) {
-      if (isCurrentPlanOperation(ctx, operation) && isCurrentPlanHandoff(handoffRequest)) {
-        ctx.ui.notify(`Compaction failed; executing with the current context: ${errorMessage(error)}`, "warning");
-      }
-      deliver();
+      executionMessage,
+      ...(onDelivered ? { onDelivered } : {}),
+    };
+    if (handoffDelivery === "tool-result") {
+      pendingPlanCompactHandoff = handoff;
+      ctx.ui.notify("Plan compaction queued for the end of the current turn…", "info");
+      return undefined;
     }
-    return;
+    startPlanCompaction(ctx, handoff);
+    return undefined;
   }
 
   if (handoffDelivery === "tool-result") {
     await onDelivered?.();
-    if (!isCurrentPlanOperation(ctx, operation)) return undefined;
-    return executionMessage;
+    return isCurrentPlanOperation(ctx, operation) ? executionMessage : undefined;
   }
   sendImplementationMessage(ctx, executionMessage);
   await onDelivered?.();
   if (!isCurrentPlanOperation(ctx, operation)) return undefined;
 }
 
+export function hasPendingPlanCompactHandoff(ctx: PlanContext): boolean {
+  const handoff = pendingPlanCompactHandoff ?? activePlanCompactHandoff;
+  return Boolean(handoff
+    && planOperationMatchesContext(ctx, handoff.operation)
+    && isCurrentPlanOperation(ctx, handoff.operation));
+}
+
+export function onAgentSettledPlan(ctx: PlanContext): void {
+  // A compaction handoff already owns the current host boundary. A second
+  // settlement must not start a duplicate compaction or execution message.
+  if (activePlanCompactHandoff
+    && planOperationMatchesContext(ctx, activePlanCompactHandoff.operation)) {
+    if (isCurrentPlanOperation(ctx, activePlanCompactHandoff.operation)) return;
+    const stale = activePlanCompactHandoff;
+    activePlanCompactHandoff = undefined;
+    if (isCurrentPlanHandoff(stale.request)) finishPlanHandoff(stale.request);
+  }
+  const handoff = pendingPlanCompactHandoff;
+  if (!handoff || !planOperationMatchesContext(ctx, handoff.operation)) return;
+  if (!isCurrentPlanOperation(ctx, handoff.operation)) {
+    pendingPlanCompactHandoff = undefined;
+    finishPlanHandoff(handoff.request);
+    return;
+  }
+  if (handoff.waitingForCompactionSettlement) {
+    // The host's next settled boundary is the first point at which a denied
+    // compaction can safely fall back to the current context. Keep waiting if
+    // an owner/tombstone still proves that compaction is unresolved.
+    if (compactionArbiter?.currentOwner() || compactionArbiter?.timeoutTombstone()) return;
+    handoff.waitingForCompactionSettlement = false;
+    pendingPlanCompactHandoff = undefined;
+    deliverPlanHandoff(ctx, handoff);
+    return;
+  }
+  startPlanCompaction(ctx, handoff);
+}
+
+/** Queue an approved Plan message only at a host boundary known to be safe. */
+function deliverPlanHandoff(ctx: PlanContext, handoff: PlanCompactHandoff): boolean {
+  if (!isCurrentPlanOperation(ctx, handoff.operation) || !isCurrentPlanHandoff(handoff.request)) return false;
+  try {
+    sendImplementationMessage(ctx, handoff.executionMessage);
+  } catch (error) {
+    // A synchronous rejection is not an acceptance signal. Preserve the
+    // request so a later settled boundary can retry it.
+    handoff.waitingForCompactionSettlement = true;
+    if (activePlanCompactHandoff === handoff) activePlanCompactHandoff = undefined;
+    pendingPlanCompactHandoff = handoff;
+    ctx.ui.notify(`Plan execution handoff could not be queued: ${errorMessage(error)}`, "error");
+    return false;
+  }
+  if (!finishPlanHandoff(handoff.request)) return false;
+  void handoff.onDelivered?.();
+  return true;
+}
+
+function startPlanCompaction(ctx: PlanContext, handoff: PlanCompactHandoff): void {
+  const { request, operation, planPath, markdown, executionMessage } = handoff;
+  if (schedulePlanNewContext) {
+    if (pendingPlanCompactHandoff === handoff) pendingPlanCompactHandoff = undefined;
+    activePlanCompactHandoff = handoff;
+    try {
+      const receipt = schedulePlanNewContext(ctx, {
+        executionMessage,
+        plan: {
+          status: "approved",
+          revision: latestRevision,
+          path: planPath,
+          ...(latestHandoffKey ? { handoffKey: latestHandoffKey } : {}),
+          ...(latestApprovedChecksum ? { checksum: latestApprovedChecksum } : {}),
+          markdown,
+        },
+        continueAfterReset: () => deliverPlanHandoff(ctx, handoff),
+        onCancelled(reason) {
+          if (activePlanCompactHandoff === handoff) activePlanCompactHandoff = undefined;
+          if (!isCurrentPlanOperation(ctx, operation) || !isCurrentPlanHandoff(request)) return;
+          finishPlanHandoff(request);
+          ctx.ui.notify(`Plan New Context handoff was cancelled; execution was not started: ${reason}`, "warning");
+        },
+      });
+      ctx.ui.notify(
+        receipt.coalesced
+          ? `Plan execution joined New Context request ${receipt.requestId}; the Plan conversation will be checkpointed before execution.`
+          : `Plan New Context request ${receipt.requestId} scheduled; the Plan conversation will be checkpointed before execution.`,
+        "info",
+      );
+    } catch (error) {
+      if (activePlanCompactHandoff === handoff) activePlanCompactHandoff = undefined;
+      if (isCurrentPlanOperation(ctx, operation) && isCurrentPlanHandoff(request)) {
+        ctx.ui.notify(`Plan New Context could not be scheduled; executing with the current context: ${errorMessage(error)}`, "warning");
+        deliverPlanHandoff(ctx, handoff);
+      }
+    }
+    return;
+  }
+
+  const lease = compactionArbiter?.request("plan-handoff", {
+    owner: "plan-handoff",
+    reason: "preserve-approved-plan",
+  });
+
+  if (compactionArbiter && !lease) {
+    // Never consume the handoff while another compaction (or its timeout
+    // tombstone) may still own the host controller. The next authoritative
+    // settlement retries the current-context delivery exactly once.
+    const firstDeferral = !handoff.waitingForCompactionSettlement;
+    handoff.waitingForCompactionSettlement = true;
+    pendingPlanCompactHandoff = handoff;
+    if (firstDeferral) {
+      ctx.ui.notify("Compaction is already in progress; Plan execution is deferred until it settles.", "warning");
+    }
+    return;
+  }
+
+  // Request ownership is now established; only this transition may consume a
+  // pending handoff and expose the active compaction to settlement guards.
+  if (pendingPlanCompactHandoff === handoff) pendingPlanCompactHandoff = undefined;
+  activePlanCompactHandoff = handoff;
+  let delivered = false;
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  const deliver = (releaseLease = true) => {
+    if (delivered) return false;
+    delivered = true;
+    if (watchdog) clearTimeout(watchdog);
+    if (releaseLease) lease?.release();
+    if (!isCurrentPlanOperation(ctx, operation) || !isCurrentPlanHandoff(request)) {
+      if (activePlanCompactHandoff === handoff) activePlanCompactHandoff = undefined;
+      if (isCurrentPlanHandoff(request)) finishPlanHandoff(request);
+      return false;
+    }
+    const queued = deliverPlanHandoff(ctx, handoff);
+    if (!queued) delivered = false;
+    return queued;
+  };
+
+  const compactionInstructions = [
+    "Treat the following approved Plan as the authoritative execution contract.",
+    `Preserve its source path, locked boundaries, risks, acceptance checks, and current execution position: ${planPath}`,
+    "",
+    markdown,
+  ].join("\n");
+  ctx.ui.notify("Compacting context with the approved Plan preserved…", "info");
+  watchdog = setTimeout(() => {
+    if (isCurrentPlanOperation(ctx, operation) && isCurrentPlanHandoff(request)) {
+      // Wall-clock expiry does not prove that the host compaction stopped. Keep
+      // the handoff and wait for onComplete/onError, both invoked after the
+      // host clears its compaction controller.
+      ctx.ui.notify("Plan compaction did not finish in time; waiting for the host to settle before execution.", "warning");
+    }
+  }, planCompactionHandoffTimeoutMs);
+  watchdog.unref?.();
+  try {
+    ctx.compact({
+      customInstructions: lease?.tagInstructions(compactionInstructions) ?? compactionInstructions,
+      onComplete() {
+        deliver();
+      },
+      onError(error) {
+        if (isCurrentPlanOperation(ctx, operation) && isCurrentPlanHandoff(request)) {
+          ctx.ui.notify(`Compaction failed; executing with the current context: ${error.message}`, "warning");
+        }
+        deliver();
+      },
+    });
+  } catch (error) {
+    if (isCurrentPlanOperation(ctx, operation) && isCurrentPlanHandoff(request)) {
+      ctx.ui.notify(`Compaction failed; executing with the current context: ${errorMessage(error)}`, "warning");
+    }
+    deliver();
+  }
+}
+
 function sendImplementationMessage(ctx: PlanContext, message: string): void {
-  const opts = ctx.isIdle?.() ? undefined : { deliverAs: "followUp" as const };
-  extensionApi?.sendUserMessage(message, opts);
+  if (!extensionApi) throw new Error("Plan extension API is not initialized");
+  const opts = ctx.isIdle?.() === false
+    ? { deliverAs: "followUp" as const }
+    : undefined;
+  extensionApi.sendUserMessage(message, opts);
 }
 
 function currentDetails(action: PlanToolDetails["action"]): PlanToolDetails {
@@ -1557,6 +1692,22 @@ export function getPlanCompactionSnapshot(): PlanCompactionSnapshot {
   };
 }
 
+/** Return the current Plan material for a deterministic context-reset handoff. */
+export function getPlanNewContextPayload(): PlanNewContextPayload | undefined {
+  if (!latestPlan || latestStatus === "empty" || !currentStore) return undefined;
+  const path = latestStatus === "approved" && latestApprovedPath
+    ? join(currentStore.plansDir, latestApprovedPath)
+    : currentStore.currentPath;
+  return {
+    status: latestStatus,
+    revision: latestRevision,
+    path,
+    ...(latestHandoffKey ? { handoffKey: latestHandoffKey } : {}),
+    ...(latestApprovedChecksum ? { checksum: latestApprovedChecksum } : {}),
+    markdown: latestPlan,
+  };
+}
+
 export function getPlanHandoffStatus(): PlanHandoffStatus {
   if (latestStatus !== "approved") return "none";
   if (!latestHandoffKey || !hasExecutableTodoForHandoff(latestHandoffKey)) return "todo-required";
@@ -1567,11 +1718,13 @@ function result(
   text: string,
   details: PlanToolDetails,
   isError = false,
+  terminate = false,
 ): AgentToolResult<PlanToolDetails> {
   return {
     content: [{ type: "text", text }],
     details,
     ...(isError ? { isError: true } : {}),
+    ...(terminate ? { terminate: true } : {}),
   } as unknown as AgentToolResult<PlanToolDetails>;
 }
 
@@ -1590,7 +1743,10 @@ function supersededResult(action: PlanToolDetails["action"]): AgentToolResult<Pl
   }, true);
 }
 
-export function registerPlanTools(pi: ExtensionAPI): void {
+export function registerPlanTools(
+  pi: ExtensionAPI,
+  options: { onUserAttention?: UserAttentionHandler } = {},
+): void {
   const enterTool: ToolDefinition<typeof EmptyPlanParams, PlanToolDetails> = {
     name: PLAN_ENTER_TOOL,
     label: "Plan Enter",
@@ -1652,14 +1808,15 @@ export function registerPlanTools(pi: ExtensionAPI): void {
 
   const reviewTool: ToolDefinition<typeof EmptyPlanParams, PlanToolDetails> = {
     name: "plan-review",
-    label: "Plan Review",
-    description: "Open the full-screen editable Markdown draft in an interactive UI. Save or cancel without entering Act mode.",
+    label: "Plan Draft Editor",
+    description: "Open the full-screen editable Markdown draft in an interactive UI. Save or cancel without entering Act mode. Use plan-confirm for Review & Refine (role-based AI review and refinement).",
     parameters: EmptyPlanParams,
-    async execute(_id, _params, _signal, _onUpdate, ctx) {
+    executionMode: "sequential",
+    async execute(_id, _params, signal, _onUpdate, ctx) {
       const operation = beginPlanOperation(ctx);
       const blocked = requirePlanMode("review");
       if (blocked) return blocked;
-      await reviewPlan(ctx, false, "message", operation);
+      await reviewPlan(ctx, false, "message", operation, signal, options.onUserAttention);
       if (!isCurrentPlanOperation(ctx, operation)) return supersededResult("review");
       return result("Plan review closed; Plan mode remains active.", currentDetails("review"));
     },
@@ -1680,30 +1837,43 @@ export function registerPlanTools(pi: ExtensionAPI): void {
   const confirmTool: ToolDefinition<typeof EmptyPlanParams, PlanToolDetails> = {
     name: "plan-confirm",
     label: "Plan Confirm",
-    description: "Present the Markdown Plan in an interactive UI with choices to execute, modify, discuss, review with an AI subagent, or exit. The user always decides. Call in the same turn as plan-update when the draft is decision-complete.",
-    promptSnippet: "Standard presentation step after plan-update. Renders the plan and gives the user full control over next steps, including an optional AI review subagent.",
+    description: "Present the Markdown Plan in an interactive UI with choices to execute, modify, discuss, run role-based Review & Refine, or exit. Current-context execution returns through the tool result; New Context execution settles the turn, saves the Plan conversation as a checkpoint, resets deterministically, then resumes automatically.",
+    promptSnippet: "Standard presentation step after plan-update. The user controls approval and may run role-based Review & Refine; choosing Execute authorizes immediate implementation, with New Context execution preserving a checkpoint and resuming automatically after turn settlement.",
     parameters: EmptyPlanParams,
+    executionMode: "sequential",
     async execute(_id, _params, signal, _onUpdate, ctx) {
       const operation = beginPlanOperation(ctx);
       const blocked = requirePlanMode("confirm");
       if (blocked) return blocked;
-      const outcome = await reviewPlan(ctx, true, "tool-result", operation, signal);
+      const outcome = await reviewPlan(ctx, true, "tool-result", operation, signal, options.onUserAttention);
       if (!isCurrentPlanOperation(ctx, operation)) return supersededResult("confirm");
       onPlanModeChanged?.(ctx);
+      if (outcome.compactDeferred) {
+        try {
+          ctx.abort?.();
+        } catch (error) {
+          ctx.ui.notify(`Plan could not stop the current tool batch before compaction: ${errorMessage(error)}`, "warning");
+        }
+      }
       const summary = outcome.approved
         ? outcome.executionChoice?.backend === "workflow" && latestWorkflowBinding?.status === "failed"
           ? "Plan approved; Workflow binding failed and execution was not started."
-          : `Plan approved; Act mode restored (${outcome.executionMode ?? "current"} context, ${outcome.executionChoice?.backend ?? "standalone"}).`
+          : outcome.compactDeferred
+            ? `Plan approved; Act mode restored (New Context, ${outcome.executionChoice?.backend ?? "standalone"}). The Plan conversation will be saved as a checkpoint after this turn settles, then execution resumes automatically.`
+            : `Plan approved; Act mode restored (${outcome.executionMode ?? "current"} context, ${outcome.executionChoice?.backend ?? "standalone"}).`
         : outcome.exited
           ? buildPlanExitMessage()
-        : "Plan not approved; Plan mode remains active.";
-      const text = outcome.executionMessage
-        ? `${summary}\n\n${outcome.executionMessage}`
+          : outcome.discussionMessage
+            ? "Plan feedback returned; Plan mode remains active."
+            : "Plan not approved; Plan mode remains active.";
+      const toolMessage = outcome.executionMessage ?? outcome.discussionMessage;
+      const text = toolMessage
+        ? `${summary}\n\n${toolMessage}`
         : summary;
       return result(text, {
         ...currentDetails("confirm"),
         approved: outcome.approved,
-      });
+      }, false, outcome.compactDeferred === true);
     },
     renderShell: "self",
     renderCall(_args, theme, ctx) {
@@ -1719,6 +1889,78 @@ export function registerPlanTools(pi: ExtensionAPI): void {
     },
   };
 
+  const decomposeTool: ToolDefinition<typeof PlanDecomposeParams, PlanToolDetails> = {
+    name: PLAN_DECOMPOSE_TOOL,
+    label: "Plan Decompose",
+    description: "Inject the main-flow decomposition prompt for the currently approved Plan. Requires Act mode and the exact approved handoff key; creates no files, Todos, messages, or agents.",
+    promptSnippet: "For complex approved work, call plan-decompose with the exact planHandoffKey, then let the current main flow build the complete Todo graph from its returned prompt.",
+    parameters: PlanDecomposeParams,
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const operation = beginPlanOperation(ctx);
+      if (mode !== "act") {
+        return result("plan-decompose requires Act mode after Plan approval.", {
+          ...currentDetails("decompose"),
+          error: "E_PLAN_ACT_MODE_REQUIRED",
+        }, true);
+      }
+      try {
+        const store = await ensureStore(ctx);
+        if (!bindPlanOperation(ctx, operation, store)) return supersededResult("decompose");
+        const loaded = await store.loadApprovedSnapshotReadOnly();
+        if (!isCurrentPlanOperation(ctx, operation)) return supersededResult("decompose");
+        const manifest = loaded.manifest;
+        if (
+          manifest.status !== "approved"
+          || !manifest.handoffKey
+          || !manifest.approvedPath
+          || !manifest.approvedChecksum
+        ) {
+          return result("plan-decompose requires a currently approved Plan with complete approval identity.", {
+            ...currentDetails("decompose"),
+            error: "E_PLAN_APPROVAL_REQUIRED",
+          }, true);
+        }
+        if (params.planHandoffKey !== manifest.handoffKey) {
+          return result("plan-decompose requires the exact handoff key of the currently approved Plan.", {
+            ...currentDetails("decompose"),
+            error: "E_PLAN_HANDOFF_KEY_MISMATCH",
+          }, true);
+        }
+        const contract = buildPlanDecomposeContract({
+          planHandoffKey: params.planHandoffKey,
+          approvedPlanPath: loaded.approvedPath,
+          approvedChecksum: manifest.approvedChecksum,
+        });
+        if (!isCurrentPlanOperation(ctx, operation)) return supersededResult("decompose");
+        return result(contract, currentDetails("decompose"));
+      } catch (error) {
+        if (!isCurrentPlanOperation(ctx, operation, operation.store !== undefined)) return supersededResult("decompose");
+        if (errorMessage(error) === "Plan has no complete approved snapshot") {
+          return result("plan-decompose requires a currently approved Plan with complete approval identity.", {
+            ...currentDetails("decompose"),
+            error: "E_PLAN_APPROVAL_REQUIRED",
+          }, true);
+        }
+        return result(errorMessage(error), {
+          ...currentDetails("decompose"),
+          error: "E_PLAN_DECOMPOSE_INVALID",
+        }, true);
+      }
+    },
+    renderShell: "self",
+    renderCall(_args, theme, ctx) {
+      if (ctx?.isPartial === false) return new Text("", 0, 0);
+      return toolCallLine(theme, "plan", "decompose");
+    },
+    renderResult(result, opts, theme) {
+      if (opts.isPartial) return new Text("", 0, 0);
+      const block = result.content.find((c) => c.type === "text");
+      const text = block && "text" in block ? block.text : "";
+      const isError = (result as { isError?: boolean }).isError === true;
+      return toolResultLine(theme, { name: "plan", ok: !isError, arg: "decompose", summary: resultSummary(result), expanded: opts.expanded, detail: text });
+    },
+  };
+
   const exitTool: ToolDefinition<typeof EmptyPlanParams, PlanToolDetails> = {
     name: "plan-exit",
     label: "Plan Exit",
@@ -1728,7 +1970,7 @@ export function registerPlanTools(pi: ExtensionAPI): void {
       const operation = beginPlanOperation(ctx);
       const blocked = requirePlanMode("exit");
       if (blocked) return blocked;
-      exitMode(ctx, operation);
+      await exitModeAndRestore(ctx, operation);
       return result(buildPlanExitMessage(), currentDetails("exit"));
     },
     renderShell: "self",
@@ -1771,7 +2013,7 @@ export function registerPlanTools(pi: ExtensionAPI): void {
     },
   };
 
-  for (const tool of [enterTool, updateTool, reviewTool, confirmTool, exitTool, statusTool]) {
+  for (const tool of [enterTool, updateTool, reviewTool, confirmTool, decomposeTool, exitTool, statusTool]) {
     pi.registerTool(tool as ToolDefinition);
   }
 }
@@ -1806,9 +2048,9 @@ function buildPlanEnterNote(): string {
     "<system-reminder>",
     "## Plan Mode Just Activated",
     "Plan mode was activated (via user toggle or plan-enter). The tool surface is UNCHANGED for prompt-cache stability,",
-    "but the tool-call hook enforces a read-only boundary until approval:",
-    "- Project edits, Workflow/Todo/Goal mutations, write teammates, and mutating shell/browser calls are blocked.",
-    "- Read, search, exploration, and canonical Workflow read actions remain available.",
+    "and the tool-call hook blocks only the built-in file-editing tools (Write/Edit) until approval.",
+    "Keep planning read-only by convention: research, search, and inspect freely, but do not mutate",
+    "project files, Workflow/Todo/Goal state, or external systems while shaping the draft.",
     "- Plan tools: plan-update, plan-review, plan-confirm, plan-exit, plan-status.",
     "",
     "Workflow: research → plan-update (persist draft) → plan-confirm (present to user) in the same turn.",
@@ -1824,8 +2066,14 @@ function buildPlanEnterNote(): string {
     "Planning quality:",
     "- Ground every decision in codebase evidence, not assumption.",
     "- Align every user requirement with a planned outcome and a verifiable acceptance check.",
+    "- Require every Plan to include an end-of-execution knowledge outcome: after implementation and",
+    "  verification, assess the task execution for a reusable pitfall, failure lesson, trade-off, or",
+    "  prescriptive constraint. Plan candidate staging only when the quality bar is met; otherwise require",
+    "  an explicit zero-candidate result. Actual knowledge writes happen after approval in Act/Run mode.",
     "",
-    "Agent boundary (the hook only lets you dispatch `explorer` and `planner`):",
+    "Agent boundary (Plan-mode work stays read-only — dispatch only read-only roles):",
+    "- Never use plan-exit to bypass Plan-mode boundaries. Stay in Plan mode and reshape the work",
+    "  to the read-only planning boundary; use plan-exit only when the user wants to abandon planning.",
     "- Standard flow (broad or uncertain scope): dispatch `explorer` ONCE with batched parallel",
     "  prompts; unless the cross-module escalation below applies, dispatch one `planner`, passing",
     "  each explorer result's exact `agent://` publication ID as an immutable briefing reference",
@@ -1834,6 +2082,11 @@ function buildPlanEnterNote(): string {
     "  compatibility rules) as a mandatory first-round checklist so the plan passes review in one",
     "  round. Never re-dispatch planning from scratch; send targeted revision instructions to the same",
     "  planner instead.",
+    "- Required-result barrier: if a required explorer/planner dispatch moves to background or a bounded",
+    "  wait times out, do not begin final synthesis or call plan-update / plan-confirm. Wait for automatic",
+    "  delivery or use one bounded observe wait until every required result is result-ready, then ensure",
+    "  each result's content is present in the current context (inline or loaded from its exact immutable",
+    "  publication ID) before composing or persisting the Plan.",
     "- Lightweight flow (small, well-understood task): skip agent exploration entirely — inspect the",
     "  code yourself with read/search tools, then either author the draft via plan-update directly or",
     "  make one `planner` call with that content injected. After spot-checking the result, go straight",
@@ -1861,8 +2114,11 @@ function buildPlanEnterNote(): string {
     "- Keep the final Markdown decision-complete and directly consumable by an execution agent. Omit",
     "  interview logs, delegate transcripts, and generic boilerplate. Validate the planner's draft",
     "  against the planner role contract before persisting it; return incomplete drafts for revision.",
-    "- Approval decomposes the locked Plan into an ordered Todo graph; attach Goals as",
-    "  quality gates to key Todos (overall acceptance Goal last) before implementation.",
+    "- Approval decomposes the locked Plan into an ordered Todo graph. Goal creation is optional:",
+    "  never create one solely because the Plan was approved; use one only when cross-turn persistence,",
+    "  a user-requested budget, or independent completion verification is genuinely needed and no active",
+    "  Workflow Session already owns execution. A Todo may carry a Goal as a key quality gate, but most",
+    "  Todos should complete without one.",
     "",
     // Injected as a one-time custom message (before_agent_start.message) so the
     // system prompt prefix stays stable for prompt-cache reuse.
@@ -1891,7 +2147,7 @@ export function registerPlanCommand(pi: ExtensionAPI): void {
       const command = trimmed.toLowerCase();
       if (command === "exit" || command === "off") {
         if (isPlanMode()) {
-          exitMode(ctx, operation);
+          await exitModeAndRestore(ctx, operation);
         } else if (isCurrentPlanOperation(ctx, operation, false)) {
           ctx.ui.notify("Act mode · draft preserved", "info");
         }

@@ -11,6 +11,8 @@ import {
   delegateTodoTaskToAgent,
   delegateTodoTasksToAgent,
   sealTodoTasksOnAgentComplete,
+  subscribeTodoStateChanges,
+  setTodoStateChangeListener,
   getTodoCompactionSnapshot,
   getVisibleTasks,
   initTodo,
@@ -20,10 +22,17 @@ import {
   onSessionShutdown,
   onSessionStart,
   registerTodoActor,
+  recordTodoActorCompletion,
   type TodoActorRef,
   type TodoContext,
 } from "../src/tools/todo.ts";
 import { TodoToolParams } from "../src/extension/schemas.ts";
+import { TODO_GET_FIELDS, TODO_GET_MAX_LIMIT, type TodoHandoffInput } from "../src/tools/todo-contract.ts";
+import {
+  TODO_CONTENT_ENTRY_TYPE,
+  TODO_STATE_ENTRY_TYPE,
+  TODO_STATE_VERSION,
+} from "../src/tools/todo-serialization.ts";
 import { renderTodoWidget } from "../src/extension/index.ts";
 import {
   addGoal,
@@ -58,6 +67,406 @@ function startTodo(cwd: string, loader: TodoSkillLoader, entries: unknown[] = []
   return context;
 }
 
+function todoText(result: Awaited<ReturnType<typeof executeTodo>>): string {
+  return (result.content[0] as { text: string }).text;
+}
+
+function todoPageBody(text: string): string {
+  return text.slice(text.indexOf("\n") + 1, text.lastIndexOf("\n"));
+}
+
+test("todo get provides bounded overviews and lossless Unicode field pages without mutating state", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-pages-"));
+  const todoContext = startTodo(root, new TodoSkillLoader({ cwd: root }));
+  const ctx = makeExtensionContext();
+  try {
+    await executeTodo({
+      action: "create",
+      subject: "题😀".repeat(1200),
+      description: "Description\n界😀".repeat(700),
+      context: "中文😀\n".repeat(6000),
+      resourceUris: Array.from({ length: 16 }, (_, i) => `agent://${i}-${"r".repeat(1900)}`),
+      handoff: { nextSteps: ["一".repeat(500), "二".repeat(500), "三".repeat(500)] },
+    }, ctx);
+    const task = getVisibleTasks()[0]!;
+    await executeTodo({ action: "update", id: task.id, summary: "结果😀".repeat(3000) }, ctx);
+    const before = getTodoCompactionSnapshot();
+    const overview = todoText(await executeTodo({ action: "get", id: task.id }, ctx));
+    assert.ok(Buffer.byteLength(overview, "utf8") < 8 * 1024);
+    assert.match(overview, /Resource URIs:.*agent:\/\//s);
+    for (const field of ["subject", "description", "context", "summary", "resourceUris", "handoff"]) {
+      assert.ok(overview.includes(`"field":"${field}"`), field);
+    }
+    for (const field of TODO_GET_FIELDS) {
+      let offset = 0;
+      let assembled = "";
+      for (;;) {
+        const response = await executeTodo({ action: "get", id: task.id, field, offset, limit: 1001 }, ctx);
+        assert.equal(response.isError, undefined);
+        const text = todoText(response);
+        assert.match(text, /Unicode code points \(0-based\)/);
+        const body = todoPageBody(text);
+        const count = Array.from(body).length;
+        assert.ok(count <= 1001);
+        assembled += body;
+        offset += count;
+        if (text.endsWith("End of field.")) break;
+        assert.ok(count > 0);
+        assert.ok(text.includes(`"offset":${offset}`));
+        assert.ok(text.includes('"limit":1001'));
+      }
+      const stored = getVisibleTasks()[0]!;
+      if (field === "all") {
+        const { blocks, ...decoded } = JSON.parse(assembled);
+        assert.deepEqual(decoded, JSON.parse(JSON.stringify(stored)));
+        assert.deepEqual(blocks, []);
+      } else {
+        const expected = stored[field];
+        assert.equal(assembled, typeof expected === "string" ? expected : JSON.stringify(expected ?? null, null, 2));
+      }
+    }
+    const defaultPage = todoText(await executeTodo({ action: "get", id: task.id, field: "context" }, ctx));
+    assert.equal(Array.from(todoPageBody(defaultPage)).length, 4096);
+    const maxPage = todoText(await executeTodo({ action: "get", id: task.id, field: "context", limit: TODO_GET_MAX_LIMIT }, ctx));
+    assert.equal(Array.from(todoPageBody(maxPage)).length, TODO_GET_MAX_LIMIT);
+    const implicitAll = todoText(await executeTodo({ action: "get", id: task.id, offset: 0, limit: 10 }, ctx));
+    assert.match(implicitAll, / all: offset=0, returned=10/);
+    const beyond = todoText(await executeTodo({ action: "get", id: task.id, field: "context", offset: 999999 }, ctx));
+    assert.match(beyond, /returned=0/);
+    assert.equal(todoPageBody(beyond), "");
+    assert.deepEqual(getTodoCompactionSnapshot(), before);
+  } finally {
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("todo read options validate get-only fields and get/list pagination at both boundaries", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-read-contract-"));
+  const todoContext = startTodo(root, new TodoSkillLoader({ cwd: root }));
+  const ctx = makeExtensionContext();
+  try {
+    await executeTodo({ action: "create", subject: "Small task" }, ctx);
+    const id = getVisibleTasks()[0]!.id;
+    const before = getTodoCompactionSnapshot();
+    for (const action of ["create", "update", "list", "delete", "clear", "next", "advance"]) {
+      for (const readOption of [{ field: "context" }, { offset: 0 }, { limit: 1 }]) {
+        if (action === "list" && !("field" in readOption)) continue;
+        const params = { action, id, ...readOption };
+        assert.equal(Check(TodoToolParams, params), false, JSON.stringify(params));
+        assert.match(todoText(await executeTodo(params as never, ctx)), /only valid for get/);
+      }
+    }
+    for (const invalid of [{ field: "unknown" }, { field: null }, { offset: null }, { limit: null }, { offset: -1 }, { offset: 1.5 }, { offset: Number.MAX_SAFE_INTEGER + 1 }, { limit: 0 }, { limit: 16385 }, { limit: 2.5 }]) {
+      const params = { action: "get", id, ...invalid };
+      assert.equal(Check(TodoToolParams, params), false, JSON.stringify(params));
+      assert.equal((await executeTodo(params as never, ctx)).isError, true);
+    }
+    for (const field of TODO_GET_FIELDS) assert.equal(Check(TodoToolParams, { action: "get", id, field, offset: 0, limit: 16384 }), true);
+    assert.equal(Check(TodoToolParams, { action: "get", id }), true);
+    for (const invalid of [{ field: "context" }, { offset: null }, { limit: null }, { offset: -1 }, { offset: 0.5 }, { limit: 0 }, { limit: 51 }, { limit: 4096 }]) {
+      const params = { action: "list", ...invalid };
+      assert.equal(Check(TodoToolParams, params), false, JSON.stringify(params));
+      assert.equal((await executeTodo(params as never, ctx)).isError, true);
+    }
+    assert.equal(Check(TodoToolParams, { action: "list", offset: 0, limit: 50 }), true);
+    assert.equal((await executeTodo({ action: "list", offset: 0, limit: 50 }, ctx)).isError, undefined);
+    const empty = todoText(await executeTodo({ action: "get", id, field: "context" }, ctx));
+    assert.equal(todoPageBody(empty), "null");
+    assert.deepEqual(getTodoCompactionSnapshot(), before);
+  } finally {
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("todo create/list return bounded indexes and every task remains discoverable across list pages", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-index-pages-"));
+  const todoContext = startTodo(root, new TodoSkillLoader({ cwd: root }));
+  const ctx = makeExtensionContext();
+  try {
+    const batch = await executeTodo({
+      action: "create",
+      tasks: Array.from({ length: 53 }, (_, index) => ({
+        subject: `Item ${index} ${"题😀".repeat(1500)}`,
+        description: "DETAIL_ONLY_ON_GET",
+        context: "CONTEXT_ONLY_ON_GET",
+        blockedBy: Array.from({ length: index }, (_, dep) => dep),
+        resourceUris: ["agent://RESOURCE_ONLY_ON_GET"],
+      })),
+    }, ctx);
+    assert.equal(batch.isError, undefined);
+    const createdText = todoText(batch);
+    assert.ok(Buffer.byteLength(createdText, "utf8") < 14 * 1024);
+    assert.match(createdText, /Created 53 tasks/);
+    assert.match(createdText, /More created tasks: IDs #21 through #53/);
+    assert.doesNotMatch(createdText, /DETAIL_ONLY_ON_GET|CONTEXT_ONLY_ON_GET|RESOURCE_ONLY_ON_GET/);
+    assert.equal((createdText.match(/^#\d+:/gm) ?? []).length, 20);
+    const allTasks = getVisibleTasks();
+    await executeTodo({ action: "update", id: allTasks[0]!.id, summary: "SUMMARY_ONLY_ON_GET" }, ctx);
+    const snapshot = getTodoCompactionSnapshot();
+    const firstPage = await executeTodo({ action: "list" }, ctx);
+    assert.match(todoText(firstPage), /offset=0, returned=20, total=53/);
+    assert.match(todoText(firstPage), /"offset":20,"limit":20/);
+    const seen: string[] = [];
+    let params = { action: "list", offset: 0, limit: 17 } as const;
+    for (;;) {
+      const response = await executeTodo(params, ctx);
+      const text = todoText(response);
+      assert.ok(Buffer.byteLength(text, "utf8") < 12 * 1024);
+      assert.doesNotMatch(text, /DETAIL_ONLY_ON_GET|CONTEXT_ONLY_ON_GET|RESOURCE_ONLY_ON_GET|SUMMARY_ONLY_ON_GET/);
+      const ids = Array.from(text.matchAll(/^\[[^\n]\] #(\d+):/gm), (match) => match[1]!);
+      assert.ok(ids.length <= 17);
+      assert.deepEqual((response.details as { displayTaskIds: string[] }).displayTaskIds, ids);
+      seen.push(...ids);
+      const continuation = text.match(/Continue: todo (\{[^\n]+\})$/);
+      if (!continuation) { assert.match(text, /End of list\.$/); break; }
+      params = JSON.parse(continuation[1]!);
+      assert.equal(Check(TodoToolParams, params), true);
+    }
+    assert.deepEqual(seen, allTasks.map((task) => task.id));
+    assert.equal(new Set(seen).size, 53);
+    const max = todoText(await executeTodo({ action: "list", limit: 50 }, ctx));
+    assert.match(max, /returned=50/);
+    assert.ok(Buffer.byteLength(max, "utf8") < 34 * 1024);
+    const beyond = todoText(await executeTodo({ action: "list", offset: 99 }, ctx));
+    assert.match(beyond, /returned=0, total=53/);
+    assert.match(beyond, /End of list/);
+    const fullSummary = todoText(await executeTodo({ action: "get", id: seen[0], field: "summary" }, ctx));
+    assert.equal(todoPageBody(fullSummary), "SUMMARY_ONLY_ON_GET");
+    const omittedTask = todoText(await executeTodo({ action: "get", id: "53", field: "description" }, ctx));
+    assert.equal(todoPageBody(omittedTask), "DETAIL_ONLY_ON_GET");
+    assert.deepEqual(getTodoCompactionSnapshot(), snapshot);
+  } finally {
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("todo list pagination preserves member/status filters and create indexes bound long actor labels", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-filter-pages-"));
+  const todoContext = startTodo(root, new TodoSkillLoader({ cwd: root }));
+  const ctx = makeExtensionContext();
+  const worker: TodoActorRef = { kind: "teammate", id: "paged-worker", label: "代理".repeat(1000) };
+  try {
+    const single = todoText(await executeTodo({ action: "create", subject: "Worker task", description: "private detail" }, ctx, worker));
+    assert.ok(Buffer.byteLength(single, "utf8") < 1024);
+    assert.match(single, /Created #1/);
+    assert.match(single, /Worker task/);
+    assert.match(single, /"field":"all"/);
+    assert.doesNotMatch(single, /private detail/);
+    await executeTodo({ action: "create", tasks: [{ subject: "Root one" }, { subject: "Root two" }] }, ctx);
+    await executeTodo({ action: "create", tasks: [{ subject: "Worker two" }, { subject: "Worker three" }] }, ctx, worker);
+    const filter = { memberId: "self", status: "pending" as const };
+    const first = todoText(await executeTodo({ action: "list", filter, limit: 2 }, ctx, worker));
+    assert.match(first, /returned=2, total=3/);
+    assert.doesNotMatch(first, /Root one|Root two/);
+    const nextParams = JSON.parse(first.match(/Continue: todo (\{[^\n]+\})$/)![1]!);
+    assert.deepEqual(nextParams.filter, filter);
+    assert.equal(nextParams.offset, 2);
+    assert.equal(nextParams.limit, 2);
+    const last = todoText(await executeTodo(nextParams, ctx, worker));
+    assert.match(last, /returned=1, total=3/);
+    assert.match(last, /#5:/);
+    assert.match(last, /Worker three/);
+    assert.match(last, /End of list/);
+    for (const match of last.matchAll(/todo (\{[^\n]+\})/g)) {
+      const response = await executeTodo(JSON.parse(match[1]!), ctx, worker);
+      assert.equal(response.isError, undefined);
+    }
+  } finally {
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("todo next and advance bound prompts, select related summaries, and expose usable continuation calls", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-progressive-next-"));
+  const todoContext = startTodo(root, new TodoSkillLoader({ cwd: root }));
+  const ctx = makeExtensionContext();
+  const worker: TodoActorRef = { kind: "teammate", id: "other-worker", label: "worker" };
+  try {
+    registerTodoActor(worker);
+    for (let i = 0; i < 7; i++) {
+      await executeTodo({ action: "create", subject: `Related ${i}`, assignee: worker.id, planHandoffKey: "plan-a" }, ctx);
+      await executeTodo({ action: "update", id: getVisibleTasks().at(-1)!.id, status: "completed", summary: `summary-${i}: ${"果".repeat(3000)}` }, ctx);
+    }
+    await executeTodo({ action: "create", subject: "Same owner other plan", planHandoffKey: "plan-b" }, ctx);
+    const ownId = getVisibleTasks().at(-1)!.id;
+    await executeTodo({ action: "update", id: ownId, status: "completed", summary: "OWNER FALLBACK" }, ctx);
+    await executeTodo({ action: "create", subject: "Unrelated", assignee: worker.id, planHandoffKey: "other-plan" }, ctx);
+    await executeTodo({ action: "update", id: getVisibleTasks().at(-1)!.id, status: "completed", summary: "UNRELATED SUMMARY" }, ctx);
+    await executeTodo({
+      action: "create", subject: "题".repeat(4000), planHandoffKey: "plan-a",
+      description: "详".repeat(4000), context: "境".repeat(8000),
+      resourceUris: [`agent://${"r".repeat(1800)}`],
+      handoff: { nextSteps: ["步".repeat(600)] },
+    }, ctx);
+    const currentId = getVisibleTasks().at(-1)!.id;
+    await executeTodo({ action: "create", subject: "Next small", description: "Small detail", context: "Small context", planHandoffKey: "no-matches" }, ctx);
+    const nextId = getVisibleTasks().at(-1)!.id;
+    await executeTodo({ action: "create", subject: "Unbound step" }, ctx);
+    const next = todoText(await executeTodo({ action: "next" }, ctx));
+    assert.ok(Buffer.byteLength(next, "utf8") < 20 * 1024);
+    assert.equal((next.match(/summary-\d:/g) ?? []).length, 5);
+    assert.doesNotMatch(next, /summary-[01]:|OWNER FALLBACK|UNRELATED SUMMARY/);
+    assert.match(next, /summary-6:/);
+    assert.match(next, /"field":"subject"/);
+    assert.match(next, /"field":"description","offset":682/);
+    assert.match(next, /"field":"context","offset":1365/);
+    assert.match(next, /"field":"summary"/);
+    assert.match(next, /"field":"handoff","offset":0/);
+    assert.match(next, /"field":"resourceUris","offset":0/);
+    for (const match of next.matchAll(/todo (\{[^\n]+\})/g)) {
+      const read = JSON.parse(match[1]!);
+      assert.equal(Check(TodoToolParams, read), true);
+      const response = await executeTodo(read, ctx);
+      assert.equal(response.isError, undefined);
+      assert.ok(todoPageBody(todoText(response)).length > 0);
+    }
+    const advanced = todoText(await executeTodo({ action: "advance", id: currentId, summary: "Current completion" }, ctx));
+    assert.ok(Buffer.byteLength(advanced, "utf8") < 4096);
+    assert.doesNotMatch(advanced, /OWNER FALLBACK|Current completion|UNRELATED SUMMARY|summary-\d:|<prev_steps>/);
+    assert.match(advanced, /Small detail\n/);
+    assert.match(advanced, /<context>\nSmall context\n<\/context>/);
+    const unbound = todoText(await executeTodo({ action: "advance", id: nextId, summary: "No-matches plan completed" }, ctx));
+    assert.match(unbound, /OWNER FALLBACK/);
+    assert.match(unbound, /Current completion/);
+    assert.match(unbound, /No-matches plan completed/);
+    assert.doesNotMatch(unbound, /UNRELATED SUMMARY|summary-\d:/);
+    assert.equal(getVisibleTasks().find((task) => task.id === currentId)!.context, "境".repeat(8000));
+  } finally {
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("todo next bounds a stopped Goal's text while preserving its instructions and goal get recovery", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-goal-preview-"));
+  const todoContext = startTodo(root, new TodoSkillLoader({ cwd: root }));
+  const ctx = makeExtensionContext();
+  initGoal({ appendEntry() {} } as never);
+  const goalCtx = { cwd: root, ui: { notify() {}, setStatus() {} }, abort() {} } as GoalContext;
+  goalSessionStart(goalCtx, { reason: "new" });
+  try {
+    const objective = "目标😀".repeat(3000);
+    const gate = addGoal(objective, goalCtx);
+    await executeGoalCommand({ action: "stop" }, goalCtx);
+    await executeTodo({ action: "create", subject: "Gated task", goalId: gate.id }, ctx);
+    const next = todoText(await executeTodo({ action: "next" }, ctx));
+    assert.ok(Buffer.byteLength(next, "utf8") < 4 * 1024);
+    assert.match(next, /goal \{"action":"get"\}/);
+    assert.match(next, /Do not resume the Goal yourself/);
+    assert.equal(getActiveGoal()?.pauseReason, "user");
+    const fullGoal = await executeGoal({ action: "get" }, goalCtx);
+    assert.ok(fullGoal.text.includes(objective));
+  } finally {
+    await executeGoalCommand({ action: "clear" }, goalCtx);
+    goalSessionShutdown(goalCtx);
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Todo v8 persistence deduplicates heavy content and restores references", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-content-ref-"));
+  const loader = new TodoSkillLoader({ cwd: root });
+  const journal: Array<{ type: "custom"; customType: string; data: unknown }> = [];
+  initTodo({
+    appendEntry(customType: string, data: unknown) {
+      journal.push({ type: "custom", customType, data: structuredClone(data) });
+    },
+  } as never);
+  let todoContext: TodoContext = {
+    cwd: root,
+    ui: { setStatus() {} },
+    skillLoader: loader,
+    sessionManager: { getEntries: () => [] },
+  };
+  onSessionStart(todoContext);
+  const ctx = makeExtensionContext();
+
+  try {
+    await executeTodo({
+      action: "create",
+      subject: "Referenced content",
+      description: "Detailed task description",
+      context: "long context ".repeat(400),
+      resourceUris: ["agent://publication-1"],
+      handoff: { nextSteps: ["Continue from the saved context"] },
+    }, ctx);
+    const id = getVisibleTasks()[0].id;
+    const firstState = journal.filter((entry) => entry.customType === TODO_STATE_ENTRY_TYPE).at(-1)?.data as {
+      version?: number;
+      tasks?: Record<string, Record<string, unknown>>;
+    };
+    const persistedTask = firstState.tasks?.[id];
+    assert.equal(firstState.version, TODO_STATE_VERSION);
+    assert.equal(typeof persistedTask?.contentRef, "string");
+    assert.equal(persistedTask?.description, undefined);
+    assert.equal(persistedTask?.context, undefined);
+    assert.deepEqual(persistedTask?.skills, []);
+    assert.equal(journal.filter((entry) => entry.customType === TODO_CONTENT_ENTRY_TYPE).length, 1);
+
+    await executeTodo({ action: "update", id, status: "in_progress" }, ctx);
+    assert.equal(journal.filter((entry) => entry.customType === TODO_STATE_ENTRY_TYPE).length, 2);
+    assert.equal(journal.filter((entry) => entry.customType === TODO_CONTENT_ENTRY_TYPE).length, 1);
+
+    const reloadEntries = structuredClone(journal);
+    onSessionShutdown(todoContext);
+    initTodo({ appendEntry() {} } as never);
+    todoContext = {
+      cwd: root,
+      ui: { setStatus() {} },
+      skillLoader: loader,
+      sessionManager: { getEntries: () => reloadEntries },
+    };
+    onSessionStart(todoContext);
+    const restored = getVisibleTasks()[0];
+    assert.equal(restored.description, "Detailed task description");
+    assert.equal(restored.context, "long context ".repeat(400));
+    assert.deepEqual(restored.resourceUris, ["agent://publication-1"]);
+    assert.deepEqual(restored.handoff?.nextSteps, ["Continue from the saved context"]);
+    assert.equal(restored.status, "in_progress");
+  } finally {
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Todo activation rejects terminal teammates and scopes error details", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-terminal-assignee-"));
+  const loader = new TodoSkillLoader({ cwd: root });
+  const todoContext = startTodo(root, loader);
+  const ctx = makeExtensionContext();
+  const worker: TodoActorRef = { kind: "teammate", id: "settled-worker", label: "settled" };
+
+  try {
+    registerTodoActor(worker);
+    await executeTodo({ action: "create", subject: "Worker task", assignee: worker.id }, ctx);
+    await executeTodo({ action: "create", subject: "Unrelated task" }, ctx);
+    const workerTask = getVisibleTasks()[0];
+    await executeTodo({ action: "update", id: workerTask.id, summary: "Do not repeat this summary" }, ctx);
+    recordTodoActorCompletion(worker, false);
+
+    const rejected = await executeTodo({ action: "update", id: workerTask.id, status: "in_progress" }, ctx);
+    assert.equal(rejected.isError, true);
+    assert.match((rejected.content[0] as { text: string }).text, /no longer running or restorable/);
+    assert.match((rejected.content[0] as { text: string }).text, /tasks\[\]\.briefing/);
+    const detailTasks = (rejected.details as { tasks: Array<{ id: string; summary?: string }> }).tasks;
+    assert.deepEqual(detailTasks.map((task) => task.id), [workerTask.id]);
+    assert.equal(detailTasks[0].summary, undefined);
+
+    registerTodoActor(worker);
+    const restarted = await executeTodo({ action: "update", id: workerTask.id, status: "in_progress" }, ctx);
+    assert.equal(restarted.isError, undefined);
+    assert.equal(getVisibleTasks()[0].status, "in_progress");
+  } finally {
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("todo schema uses non-negative integer indexes for batch dependencies", () => {
   assert.equal(Check(TodoToolParams, { action: "create", tasks: [] }), false);
   assert.equal(Check(TodoToolParams, {
@@ -76,6 +485,78 @@ test("todo schema uses non-negative integer indexes for batch dependencies", () 
     subject: "Legacy skill remains compatible",
     skill: { name: "demo" },
   }), true);
+  assert.equal(Check(TodoToolParams, {
+    action: "advance",
+    id: "0",
+    summary: "done",
+    resourceUris: ["agent://publication-1"],
+    transition: "new_context",
+  }), true);
+  assert.equal(Check(TodoToolParams, {
+    action: "update",
+    id: "0",
+    context: "Persist before reset",
+    transition: "new_context",
+  }), true);
+  assert.equal(Check(TodoToolParams, {
+    action: "update",
+    id: "0",
+    transition: "keep_context",
+  }), false);
+  assert.equal(Check(TodoToolParams, {
+    action: "update",
+    updates: [{ id: "0", context: "Batch update" }],
+    transition: "new_context",
+  }), false);
+  assert.equal(Check(TodoToolParams, {
+    action: "create",
+    subject: "Invalid transition owner",
+    transition: "new_context",
+  }), false);
+  assert.equal(Check(TodoToolParams, {
+    action: "advance",
+    id: "0",
+    summary: "done",
+    resourceUris: ["http://not-allowed"],
+    transition: "invalid",
+  }), false);
+  assert.equal(Check(TodoToolParams, {
+    action: "advance",
+    id: "0",
+    summary: "done",
+    handoff: {
+      nextSteps: ["Run the focused test"],
+      files: [{ path: "src/api.ts", value: "required", reason: "Next edit target" }],
+    },
+  }), true);
+  assert.equal(Check(TodoToolParams, {
+    action: "update",
+    id: "0",
+    handoff: { files: [{ path: "src/api.ts", value: "required", reason: "ok", extra: true }] },
+  }), false);
+});
+
+test("Todo revision subscribers receive mutations without replacing the root listener", async () => {
+  const root = await mkdtemp(join(tmpdir(), "todo-subscriber-"));
+  const loader = new TodoSkillLoader({ cwd: root });
+  const todoContext = startTodo(root, loader);
+  const ctx = makeExtensionContext();
+  let changes = 0;
+  const dispose = subscribeTodoStateChanges(() => {
+    changes += 1;
+  });
+  try {
+    await executeTodo({ action: "create", subject: "Projected" }, ctx);
+    assert.equal(changes, 1);
+    const id = getVisibleTasks()[0]!.id;
+    dispose();
+    await executeTodo({ action: "update", id, subject: "Updated" }, ctx);
+    assert.equal(changes, 1);
+  } finally {
+    dispose();
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("todo single create trims titles and rejects whitespace-only titles", async () => {
@@ -433,7 +914,7 @@ test("todo next switches to the task's quality-gate Goal but leaves a user-stopp
     assert.match((stoppedNext.content[0] as { text: string }).text, /\/goal resume/);
 
     // A system-internal pause carries no such intent, so it is still auto-resumed.
-    // Drive a real one: three inconclusive verdicts pause the Goal with no pauseReason.
+    // Drive a real one: three inconclusive verdicts pause the Goal with a verification reason.
     await executeGoalCommand({ action: "resume" }, goalCtx);
     setGoalVerifierRunnerForTest(async () => ({
       exitCode: 0,
@@ -443,7 +924,7 @@ test("todo next switches to the task's quality-gate Goal but leaves a user-stopp
       await executeGoal({ action: "complete", summary: `Attempt ${attempt + 1} at the gate.` }, goalCtx);
     }
     assert.equal(getActiveGoal()?.status, "paused");
-    assert.equal(getActiveGoal()?.pauseReason, undefined);
+    assert.equal(getActiveGoal()?.pauseReason, "verification");
 
     await executeTodo({ action: "update", id: getVisibleTasks()[0].id, status: "pending" }, ctx);
     switchCurrentGoal(goalA.id, goalCtx);
@@ -528,7 +1009,7 @@ test("reloading tasks drops bindings to Goals that no longer exist", async () =>
     const entry = {
       type: "custom",
       customType: "todo-state",
-      data: { version: 5, tasks: { [persisted.id]: persisted } },
+      data: { version: 6, tasks: { [persisted.id]: persisted } },
     };
     todoContext = startTodo(root, loader, [entry]);
 
@@ -581,14 +1062,66 @@ test("todo with a quality-gate Goal blocks completion until the Goal verifies", 
     assert.match((blocked.content[0] as { text: string }).text, /Quality gate Goal not verified/);
     assert.equal(getVisibleTasks()[0].status, "pending");
 
+    await executeTodo({ action: "advance" }, ctx);
+    const blockedAdvance = await executeTodo({ action: "advance", id, summary: "Guarded done" }, ctx);
+    assert.equal(blockedAdvance.isError, true);
+    assert.match((blockedAdvance.content[0] as { text: string }).text, /Quality gate Goal not verified/);
+    assert.equal(getVisibleTasks()[0].status, "in_progress");
+
     const completion = await executeGoal({ action: "complete", summary: "Gate satisfied" }, goalCtx);
     assert.match(completion.text, /done/i);
 
-    const done = await executeTodo({ action: "update", id, status: "completed" }, ctx);
+    const done = await executeTodo({ action: "advance", id, summary: "Guarded done" }, ctx);
     assert.notEqual((done as { isError?: boolean }).isError, true);
     assert.equal(getVisibleTasks()[0].status, "completed");
   } finally {
     setGoalVerifierRunnerForTest(undefined);
+    await executeGoalCommand({ action: "clear" }, goalCtx);
+    goalSessionShutdown(goalCtx);
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("todo advance rolls back next activation when Goal selection persistence fails", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-advance-goal-switch-"));
+  const loader = new TodoSkillLoader({ cwd: root });
+  const todoContext = startTodo(root, loader);
+  const ctx = makeExtensionContext();
+  const successfulGoalApi = { appendEntry() {} } as never;
+  initGoal(successfulGoalApi);
+  const goalCtx = {
+    cwd: root,
+    ui: { notify() {}, setStatus() {} },
+    abort() {},
+  } as GoalContext;
+  goalSessionStart(goalCtx, { reason: "new" });
+
+  try {
+    const originalGoal = addGoal("Original goal", goalCtx);
+    const nextGoal = addGoal("Next task goal", goalCtx);
+    switchCurrentGoal(originalGoal.id, goalCtx);
+    await executeTodo({ action: "create", subject: "Current" }, ctx);
+    await executeTodo({ action: "create", subject: "Next", goalId: nextGoal.id }, ctx);
+    const [current, next] = getVisibleTasks();
+    await executeTodo({ action: "advance" }, ctx);
+
+    setTodoStateChangeListener(() => { throw new Error("projection failed"); });
+    initGoal({ appendEntry() { throw new Error("goal persist failed"); } } as never);
+    const result = await executeTodo({
+      action: "advance",
+      id: current.id,
+      summary: "Current done",
+    }, ctx);
+
+    assert.equal(result.isError, true);
+    assert.match((result.content[0] as { text: string }).text, /activation was rolled back to pending.*goal persist failed/);
+    assert.equal(getVisibleTasks().find((task) => task.id === current.id)?.status, "completed");
+    assert.equal(getVisibleTasks().find((task) => task.id === next.id)?.status, "pending");
+    assert.equal(getActiveGoal()?.id, originalGoal.id);
+  } finally {
+    setTodoStateChangeListener(undefined);
+    initGoal(successfulGoalApi);
     await executeGoalCommand({ action: "clear" }, goalCtx);
     goalSessionShutdown(goalCtx);
     onSessionShutdown(todoContext);
@@ -737,7 +1270,7 @@ test("skill re-activation failure degrades the turn instead of throwing into the
     todoContext = startTodo(root, loader, [{
       type: "custom",
       customType: "todo-state",
-      data: { version: 5, tasks: { [persisted.id]: persisted } },
+      data: { version: 6, tasks: { [persisted.id]: persisted } },
     }]);
 
     const result = await onContextTodo([]);
@@ -996,7 +1529,7 @@ test("todo widget renders nothing when there are no tasks or runs", () => {
   assert.deepEqual(renderTodoWidget([], true, 120, []), []);
 });
 
-test("todo allocates 0-based ids and update resolves #0", async () => {
+test("todo allocates 1-based ids and update resolves #1", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-todo-zero-id-"));
   const loader = new TodoSkillLoader({
     cwd: root,
@@ -1007,19 +1540,19 @@ test("todo allocates 0-based ids and update resolves #0", async () => {
   const ctx = makeExtensionContext();
 
   try {
-    const first = await executeTodo({ action: "create", subject: "Zeroth task" }, ctx);
-    assert.match((first.content[0] as { text: string }).text, /Created #0/);
-    const second = await executeTodo({ action: "create", subject: "First task" }, ctx);
-    assert.match((second.content[0] as { text: string }).text, /Created #1/);
+    const first = await executeTodo({ action: "create", subject: "First task" }, ctx);
+    assert.match((first.content[0] as { text: string }).text, /Created #1/);
+    const second = await executeTodo({ action: "create", subject: "Second task" }, ctx);
+    assert.match((second.content[0] as { text: string }).text, /Created #2/);
 
-    const updated = await executeTodo({ action: "update", id: "#0", status: "completed" }, ctx);
+    const updated = await executeTodo({ action: "update", id: "#1", status: "completed" }, ctx);
     assert.equal((updated as { isError?: boolean }).isError, undefined);
-    assert.match((updated.content[0] as { text: string }).text, /Updated #0/);
+    assert.match((updated.content[0] as { text: string }).text, /Updated #1/);
 
     const tasks = getVisibleTasks();
-    assert.equal(tasks[0].id, "0");
+    assert.equal(tasks[0].id, "1");
     assert.equal(tasks[0].status, "completed");
-    assert.equal(tasks[1].id, "1");
+    assert.equal(tasks[1].id, "2");
   } finally {
     onSessionShutdown(todoContext);
     await rm(root, { recursive: true, force: true });
@@ -1060,7 +1593,7 @@ test("todo widget unifies root and teammate tasks sorted by status priority", as
     await executeTodo({ action: "create", subject: "Root done" }, ctx);
     await executeTodo({ action: "create", subject: "Root pending" }, ctx);
     await executeTodo({ action: "create", subject: "Worker active" }, ctx, worker);
-    await executeTodo({ action: "update", id: "0", status: "completed" }, ctx);
+    await executeTodo({ action: "update", id: "1", status: "completed" }, ctx);
     await executeTodo({ action: "next" }, ctx, worker);
 
     const visible = getVisibleTasks();
@@ -1087,8 +1620,351 @@ test("todo widget unifies root and teammate tasks sorted by status priority", as
   }
 });
 
-test("todo state version is 5", () => {
-  assert.equal(getTodoCompactionSnapshot().stateVersion, 5);
+test("todo state version remains 8 for content-reference persistence", () => {
+  assert.equal(getTodoCompactionSnapshot().stateVersion, 8);
+});
+
+test("todo handoff persists, merges partial annotations, clears explicitly, and reloads defensively", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-file-handoff-"));
+  const loader = new TodoSkillLoader({ cwd: root });
+  const persisted: unknown[] = [];
+  initTodo({ appendEntry(customType: string, data: unknown) {
+    persisted.push({ type: "custom", customType, data: structuredClone(data) });
+  } } as never);
+  let todoContext: TodoContext = {
+    cwd: root,
+    ui: { setStatus() {} },
+    skillLoader: loader,
+    sessionManager: { getEntries: () => [] },
+  };
+  onSessionStart(todoContext);
+  const ctx = makeExtensionContext();
+  const handoffInput = {
+    nextSteps: ["Run focused verification"],
+    files: [{ path: "src\\api.ts", value: "required" as const, reason: "Next edit target" }],
+  };
+
+  try {
+    const created = await executeTodo({
+      action: "create",
+      subject: "Annotated",
+      handoff: handoffInput as TodoHandoffInput,
+    }, ctx);
+    assert.equal(created.isError, undefined);
+    const id = getVisibleTasks()[0]!.id;
+    handoffInput.nextSteps[0] = "mutated caller value";
+    handoffInput.files[0]!.reason = "mutated caller reason";
+
+    let stored = getVisibleTasks()[0]!.handoff!;
+    assert.deepEqual(stored.nextSteps, ["Run focused verification"]);
+    assert.equal(stored.files[0]?.path, "src/api.ts");
+    assert.equal(stored.files[0]?.reason, "Next edit target");
+    const originalRevision = stored.files[0]!.annotationRevision;
+
+    await executeTodo({ action: "update", id, subject: "Renamed without handoff" }, ctx);
+    assert.equal(getVisibleTasks()[0]!.handoff!.files[0]!.annotationRevision, originalRevision);
+
+    const replaced = await executeTodo({
+      action: "update",
+      id,
+      updateFields: ["handoff"],
+      handoff: {
+        files: [
+          { path: "./src/api.ts", value: "skip", reason: "Conclusion is already preserved" },
+          { path: "agent://publication-1", value: "conditional", reason: "Only needed for review", when: "Review disputes the evidence" },
+        ],
+      },
+    }, ctx);
+    assert.equal(replaced.isError, undefined);
+    stored = getVisibleTasks()[0]!.handoff!;
+    assert.deepEqual(stored.nextSteps, ["Run focused verification"], "omitted child preserves its prior value");
+    assert.deepEqual(stored.files.map((file) => [file.path, file.value]), [
+      ["src/api.ts", "skip"],
+      ["agent://publication-1", "conditional"],
+    ]);
+    assert.ok(stored.files[0]!.annotationRevision > originalRevision);
+
+    await executeTodo({ action: "update", id, handoff: { nextSteps: [] } }, ctx);
+    assert.deepEqual(getVisibleTasks()[0]!.handoff!.nextSteps, []);
+    assert.equal(getVisibleTasks()[0]!.handoff!.files.length, 2);
+
+    const beforeInvalid = structuredClone(getVisibleTasks()[0]!.handoff);
+    const missingWhen = await executeTodo({
+      action: "update",
+      id,
+      handoff: { files: [{ path: "src/config.ts", value: "conditional", reason: "Failure-only input" }] },
+    }, ctx);
+    assert.equal(missingWhen.isError, true);
+    assert.deepEqual(getVisibleTasks()[0]!.handoff, beforeInvalid);
+    const oversized = await executeTodo({
+      action: "update",
+      id,
+      handoff: {
+        files: Array.from({ length: 4 }, (_, index) => ({
+          path: `src/large-${index}.ts`,
+          value: "required" as const,
+          reason: "x".repeat(2_040),
+        })),
+      },
+    }, ctx);
+    assert.equal(oversized.isError, true);
+    assert.deepEqual(getVisibleTasks()[0]!.handoff, beforeInvalid);
+
+    const getResult = await executeTodo({ action: "get", id }, ctx);
+    assert.match((getResult.content[0] as { text: string }).text, /Handoff files:/);
+    assert.match((getResult.content[0] as { text: string }).text, /src\/api\.ts \[skip\]/);
+
+    const saved = structuredClone(persisted);
+    onSessionShutdown(todoContext);
+    todoContext = startTodo(root, loader, saved);
+    assert.deepEqual(getVisibleTasks()[0]!.handoff, beforeInvalid);
+    const reloadedRevision = getVisibleTasks()[0]!.handoff!.files[0]!.annotationRevision;
+    await executeTodo({
+      action: "update",
+      id,
+      handoff: { files: [{ path: "src/api.ts", value: "skip", reason: "Updated after reload" }] },
+    }, ctx);
+    assert.ok(getVisibleTasks()[0]!.handoff!.files[0]!.annotationRevision > reloadedRevision);
+
+    await executeTodo({ action: "update", id, handoff: { files: [] } }, ctx);
+    assert.equal(getVisibleTasks()[0]!.handoff, undefined, "clearing the final child removes the empty handoff");
+
+    await executeTodo({
+      action: "create",
+      tasks: [
+        { subject: "Batch A", handoff: { files: [{ path: "src/a.ts", value: "required", reason: "A" }] } },
+        { subject: "Batch B", handoff: { nextSteps: ["B next"] } },
+      ],
+    }, ctx);
+    const batch = getVisibleTasks().slice(-2);
+    const beforeBatch = batch.map((task) => structuredClone(task.handoff));
+    const atomicFailure = await executeTodo({
+      action: "update",
+      updates: [
+        { id: batch[0]!.id, handoff: { nextSteps: ["Changed"] } },
+        { id: batch[1]!.id, handoff: { files: [{ path: "src/b.ts", value: "conditional", reason: "Missing trigger" }] } },
+      ],
+    }, ctx);
+    assert.equal(atomicFailure.isError, true);
+    assert.deepEqual(getVisibleTasks().slice(-2).map((task) => task.handoff), beforeBatch);
+  } finally {
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("todo handoff migrates to undefined for legacy and malformed persisted state", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-handoff-migration-"));
+  const loader = new TodoSkillLoader({ cwd: root });
+  const base = {
+    subject: "Legacy",
+    status: "pending",
+    blockedBy: [],
+    skills: [],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const todoContext = startTodo(root, loader, [{
+    type: "custom",
+    customType: "todo-state",
+    data: {
+      version: 6,
+      tasks: {
+        legacy: { id: "legacy", ...base },
+        malformed: {
+          id: "malformed",
+          ...base,
+          handoff: {
+            nextSteps: ["x".repeat(2_049)],
+            files: [{ path: "src/bad.ts", value: "conditional", reason: "No trigger" }],
+          },
+        },
+      },
+    },
+  }]);
+  try {
+    assert.equal(getVisibleTasks().find((task) => task.id === "legacy")?.handoff, undefined);
+    assert.equal(getVisibleTasks().find((task) => task.id === "malformed")?.handoff, undefined);
+  } finally {
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("todo resourceUris normalize across create, update, advance, and reload", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-resources-"));
+  await mkdir(join(root, ".pi"), { recursive: true });
+  await writeFile(join(root, ".pi", "settings.json"), JSON.stringify({
+    compaction: { newContext: { enabled: false } },
+  }));
+  const loader = new TodoSkillLoader({
+    cwd: root,
+    agentDir: join(root, "agent"),
+    resourceLoader: { async reload() {}, getSkills: () => ({ skills: [], diagnostics: [] }) },
+  });
+  const persisted: unknown[] = [];
+  initTodo({ appendEntry(_type: string, data: unknown) { persisted.push(data); } } as never);
+  const todoContext = {
+    cwd: root,
+    ui: { setStatus() {} },
+    skillLoader: loader,
+    sessionManager: { getEntries: () => [] },
+  } as TodoContext;
+  onSessionStart(todoContext);
+  const ctx = { ...makeExtensionContext(), cwd: root } as never;
+  try {
+    const created = await executeTodo({
+      action: "create",
+      subject: "Resource task",
+      resourceUris: [" agent://publication-1 ", "agent://publication-1", "session://s1/entry/e1"],
+    }, ctx);
+    assert.equal(created.isError, undefined);
+    const id = getVisibleTasks()[0]!.id;
+    assert.deepEqual(getVisibleTasks()[0]!.resourceUris, ["agent://publication-1", "session://s1/entry/e1"]);
+
+    await executeTodo({ action: "update", id, resourceUris: [" pr://owner/repo/1 ", "pr://owner/repo/1"] }, ctx);
+    assert.deepEqual(getVisibleTasks()[0]!.resourceUris, ["pr://owner/repo/1"]);
+    await executeTodo({ action: "update", id, subject: "Renamed" }, ctx);
+    assert.deepEqual(getVisibleTasks()[0]!.resourceUris, ["pr://owner/repo/1"]);
+    await executeTodo({ action: "update", id, resourceUris: [] }, ctx);
+    assert.deepEqual(getVisibleTasks()[0]!.resourceUris, []);
+
+    const rejected = await executeTodo({ action: "update", id, resourceUris: ["http://not-allowed"] }, ctx);
+    assert.equal(rejected.isError, true);
+    assert.deepEqual(getVisibleTasks()[0]!.resourceUris, []);
+    for (const malformed of [
+      "agent://",
+      "session://s1",
+      "session://s1/entry/..",
+      "pr://owner/repo/not-a-number",
+      "issue://owner/repo/1/files",
+      "skill://../secret",
+      "rule://",
+    ]) {
+      const malformedResult = await executeTodo({ action: "update", id, resourceUris: [malformed] }, ctx);
+      assert.equal(malformedResult.isError, true, `${malformed} must be rejected`);
+      assert.deepEqual(getVisibleTasks()[0]!.resourceUris, []);
+    }
+    const tooMany = await executeTodo({
+      action: "update",
+      id,
+      resourceUris: Array.from({ length: 17 }, (_, index) => `agent://publication-${index}`),
+    }, ctx);
+    assert.equal(tooMany.isError, true);
+    assert.deepEqual(getVisibleTasks()[0]!.resourceUris, []);
+    const tooLargeUtf8 = await executeTodo({
+      action: "update",
+      id,
+      resourceUris: [`agent://${"é".repeat(1024)}`],
+    }, ctx);
+    assert.equal(tooLargeUtf8.isError, true);
+    assert.deepEqual(getVisibleTasks()[0]!.resourceUris, []);
+    const gatedUpdate = await executeTodo({
+      action: "update",
+      id,
+      context: "Must not commit while disabled",
+      transition: "new_context",
+    }, ctx);
+    assert.equal(gatedUpdate.isError, true);
+    assert.equal(getVisibleTasks()[0]!.context, undefined);
+    const transitionWithoutActive = await executeTodo({ action: "advance", transition: "new_context" }, ctx);
+    assert.equal(transitionWithoutActive.isError, true);
+    assert.equal((transitionWithoutActive.details as { transition?: string }).transition, undefined);
+
+    await executeTodo({ action: "next" }, ctx);
+    const gated = await executeTodo({
+      action: "advance",
+      id,
+      summary: "Must not commit while disabled",
+      resourceUris: ["agent://must-not-commit"],
+      transition: "new_context",
+    }, ctx);
+    assert.equal(gated.isError, true);
+    assert.equal(getVisibleTasks()[0]!.status, "in_progress");
+    assert.deepEqual(getVisibleTasks()[0]!.resourceUris, []);
+
+    await mkdir(join(root, ".pi"), { recursive: true });
+    await writeFile(join(root, ".pi", "settings.json"), JSON.stringify({
+      compaction: { newContext: { enabled: true } },
+    }));
+    const keepContextUpdate = await executeTodo({ action: "update", id, transition: "keep_context" }, ctx);
+    assert.equal(keepContextUpdate.isError, true);
+    const terminalUpdate = await executeTodo({
+      action: "update",
+      id,
+      status: "completed",
+      summary: "Must remain active",
+      transition: "new_context",
+    }, ctx);
+    assert.equal(terminalUpdate.isError, true);
+    assert.equal(getVisibleTasks()[0]!.status, "in_progress");
+
+    const progress = await executeTodo({
+      action: "update",
+      id,
+      context: "Implementation complete; focused verification remains",
+      resourceUris: ["agent://progress-publication"],
+      handoff: {
+        nextSteps: ["Run the focused Todo tests"],
+        files: [{ path: "src/tools/todo.ts", value: "required", reason: "Verify the transition contract" }],
+      },
+      transition: "new_context",
+    }, ctx);
+    assert.equal(progress.isError, undefined);
+    assert.equal((progress.details as { transition?: string }).transition, "new_context");
+    assert.equal(getVisibleTasks()[0]!.status, "in_progress");
+    assert.equal(getVisibleTasks()[0]!.context, "Implementation complete; focused verification remains");
+    assert.deepEqual(getVisibleTasks()[0]!.resourceUris, ["agent://progress-publication"]);
+    assert.deepEqual(getVisibleTasks()[0]!.handoff?.nextSteps, ["Run the focused Todo tests"]);
+    assert.doesNotMatch(JSON.stringify(persisted), /new_context/, "update transition must not be persisted");
+
+    const noChange = await executeTodo({ action: "update", id, transition: "new_context" }, ctx);
+    assert.equal(noChange.isError, undefined);
+    assert.equal((noChange.details as { transition?: string }).transition, "new_context");
+
+    const completed = await executeTodo({
+      action: "advance",
+      id,
+      summary: "Finished with immutable evidence",
+      resourceUris: [" agent://publication-2 ", "agent://publication-2"],
+      transition: "new_context",
+    }, ctx);
+    assert.equal(completed.isError, undefined);
+    assert.equal((completed.details as { transition?: string }).transition, "new_context");
+    assert.deepEqual(getVisibleTasks()[0]!.resourceUris, ["agent://progress-publication", "agent://publication-2"]);
+    assert.doesNotMatch(JSON.stringify(persisted), /new_context/, "transition must not be persisted");
+    const updateWithoutActive = await executeTodo({ action: "update", id, transition: "new_context" }, ctx);
+    assert.equal(updateWithoutActive.isError, true);
+    assert.match(todoText(updateWithoutActive), /no in_progress task/);
+  } finally {
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("todo resourceUris migrate to an empty list for legacy state", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-resource-migration-"));
+  const loader = new TodoSkillLoader({ cwd: root });
+  const legacyTask = {
+    id: "legacy",
+    subject: "Legacy",
+    status: "pending",
+    blockedBy: [],
+    skills: [],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const todoContext = startTodo(root, loader, [{
+    type: "custom",
+    customType: "todo-state",
+    data: { version: 5, tasks: { legacy: legacyTask } },
+  }]);
+  try {
+    assert.deepEqual(getVisibleTasks()[0]?.resourceUris, []);
+  } finally {
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("todo next refuses to activate a second task", async () => {
@@ -1112,6 +1988,178 @@ test("todo next refuses to activate a second task", async () => {
     assert.match((second.content[0] as { text: string }).text, /already in progress/);
     assert.deepEqual(getVisibleTasks().map((task) => task.status), ["in_progress", "pending"]);
   } finally {
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("todo advance activates, completes, and promotes actor-owned tasks", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-advance-"));
+  const loader = new TodoSkillLoader({ cwd: root });
+  const todoContext = startTodo(root, loader);
+  const ctx = makeExtensionContext();
+
+  try {
+    assert.equal(Check(TodoToolParams, { action: "advance" }), true);
+    await executeTodo({
+      action: "create",
+      tasks: [
+        { subject: "First" },
+        { subject: "Second", blockedBy: [0] },
+      ],
+    }, ctx);
+    const [first, second] = getVisibleTasks();
+
+    const started = await executeTodo({ action: "advance" }, ctx);
+    assert.equal(started.isError, undefined);
+    const startedSnapshot = (started.details as { tasks: Array<{ id: string; assignee: TodoActorRef }> }).tasks
+      .find((task) => task.id === first.id);
+    assert.deepEqual(startedSnapshot?.assignee, { kind: "root", id: "root", label: "root" });
+    assert.deepEqual(getVisibleTasks().map((task) => task.status), ["in_progress", "blocked"]);
+
+    const mismatch = await executeTodo({ action: "advance", id: second.id, summary: "wrong" }, ctx);
+    assert.equal(mismatch.isError, true);
+    assert.match((mismatch.content[0] as { text: string }).text, /id mismatch/);
+    const emptySummary = await executeTodo({ action: "advance", id: first.id, summary: "   " }, ctx);
+    assert.equal(emptySummary.isError, true);
+    assert.match((emptySummary.content[0] as { text: string }).text, /summary is required/);
+
+    const promoted = await executeTodo({ action: "advance", id: first.id, summary: "First done" }, ctx);
+    assert.equal(promoted.isError, undefined);
+    assert.deepEqual(getVisibleTasks().map((task) => task.status), ["completed", "in_progress"]);
+    assert.equal(getVisibleTasks()[0].summary, "First done");
+    assert.match((promoted.content[0] as { text: string }).text, /Task #2/);
+
+    const finished = await executeTodo({ action: "advance", id: second.id, summary: "Second done" }, ctx);
+    assert.equal(finished.isError, undefined);
+    assert.deepEqual(getVisibleTasks().map((task) => task.status), ["completed", "completed"]);
+    assert.match((finished.content[0] as { text: string }).text, /All tasks completed/);
+
+    const stale = await executeTodo({ action: "advance", id: second.id, summary: "retry" }, ctx);
+    assert.equal(stale.isError, true);
+    assert.match((stale.content[0] as { text: string }).text, /no in_progress task/);
+  } finally {
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("todo advance isolates actor cursors while releasing cross-actor dependencies", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-advance-actors-"));
+  const loader = new TodoSkillLoader({ cwd: root });
+  const todoContext = startTodo(root, loader);
+  const ctx = makeExtensionContext();
+  const worker: TodoActorRef = { kind: "teammate", id: "advance-worker", label: "worker" };
+
+  try {
+    registerTodoActor(worker);
+    await executeTodo({ action: "create", subject: "Root upstream" }, ctx);
+    const upstream = getVisibleTasks()[0];
+    await executeTodo({ action: "create", subject: "Worker independent" }, ctx, worker);
+    await executeTodo({
+      action: "create",
+      subject: "Worker downstream",
+      blockedBy: [upstream.id],
+    }, ctx, worker);
+    const [, independent, downstream] = getVisibleTasks();
+
+    await executeTodo({ action: "advance" }, ctx);
+    const workerStarted = await executeTodo({ action: "advance" }, ctx, worker);
+    const workerSnapshot = (workerStarted.details as { tasks: Array<{ id: string; assignee: TodoActorRef }> }).tasks
+      .find((task) => task.id === independent.id);
+    assert.deepEqual(workerSnapshot?.assignee, worker);
+    assert.deepEqual(getVisibleTasks().map((task) => task.status), ["in_progress", "in_progress", "blocked"]);
+
+    const rootCannotCompleteWorker = await executeTodo({
+      action: "advance",
+      id: independent.id,
+      summary: "not root-owned",
+    }, ctx);
+    assert.equal(rootCannotCompleteWorker.isError, true);
+    assert.equal(getVisibleTasks().find((task) => task.id === independent.id)?.status, "in_progress");
+
+    const workerWaits = await executeTodo({
+      action: "advance",
+      id: independent.id,
+      summary: "Independent done",
+    }, ctx, worker);
+    assert.equal(workerWaits.isError, undefined);
+    assert.match((workerWaits.content[0] as { text: string }).text, /Waiting:/);
+    assert.equal(getVisibleTasks().find((task) => task.id === downstream.id)?.status, "blocked");
+
+    await executeTodo({ action: "advance", id: upstream.id, summary: "Upstream done" }, ctx);
+    assert.equal(getVisibleTasks().find((task) => task.id === downstream.id)?.status, "pending");
+    assert.equal(getVisibleTasks().some((task) => task.assignee.id === worker.id && task.status === "in_progress"), false);
+
+    await executeTodo({ action: "advance" }, ctx, worker);
+    assert.equal(getVisibleTasks().find((task) => task.id === downstream.id)?.status, "in_progress");
+  } finally {
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("todo advance preserves completion when the next task skill cannot activate", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-advance-skill-error-"));
+  const loader = new TodoSkillLoader({
+    cwd: root,
+    agentDir: join(root, "agent"),
+    resourceLoader: { async reload() {}, getSkills: () => ({ skills: [], diagnostics: [] }) },
+  });
+  const todoContext = startTodo(root, loader);
+  const ctx = makeExtensionContext();
+
+  try {
+    await executeTodo({ action: "create", subject: "Current" }, ctx);
+    await executeTodo({
+      action: "create",
+      subject: "Missing skill next",
+      skills: [{ name: "missing", role: "primary" }],
+    }, ctx);
+    const [current, next] = getVisibleTasks();
+    await executeTodo({ action: "advance" }, ctx);
+
+    const result = await executeTodo({
+      action: "advance",
+      id: current.id,
+      summary: "Current done",
+      handoff: {
+        nextSteps: ["Resolve the missing skill"],
+        files: [{ path: "src/current.ts", value: "required", reason: "Completed task output" }],
+      },
+    }, ctx);
+    assert.equal(result.isError, true);
+    assert.match((result.content[0] as { text: string }).text, /Completed #.*next task was not activated.*E_SKILL_NOT_FOUND/);
+    const completed = getVisibleTasks().find((task) => task.id === current.id);
+    assert.equal(completed?.status, "completed");
+    assert.deepEqual(completed?.handoff?.nextSteps, ["Resolve the missing skill"]);
+    assert.equal(completed?.handoff?.files[0]?.path, "src/current.ts");
+    assert.equal(getVisibleTasks().find((task) => task.id === next.id)?.status, "pending");
+  } finally {
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("todo advance does not publish completion when completion persistence fails", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-advance-persist-error-"));
+  const loader = new TodoSkillLoader({ cwd: root });
+  const todoContext = startTodo(root, loader);
+  const ctx = makeExtensionContext();
+
+  try {
+    await executeTodo({ action: "create", subject: "Persisted current" }, ctx);
+    const current = getVisibleTasks()[0];
+    await executeTodo({ action: "advance" }, ctx);
+    const before = getTodoCompactionSnapshot();
+    initTodo({ appendEntry() { throw new Error("advance persist failed"); } } as never);
+
+    const result = await executeTodo({ action: "advance", id: current.id, summary: "Must not commit" }, ctx);
+    assert.equal(result.isError, true);
+    assert.match((result.content[0] as { text: string }).text, /advance persist failed/);
+    assert.deepEqual(getTodoCompactionSnapshot(), before);
+  } finally {
+    initTodo({ appendEntry() {} } as never);
     onSessionShutdown(todoContext);
     await rm(root, { recursive: true, force: true });
   }
@@ -1575,8 +2623,7 @@ test("active skill metadata follows a path-only move by skill identity", async (
     agentDir: join(root, "agent"),
     resourceLoader: { async reload() {}, getSkills: () => ({ skills: [discovered], diagnostics: [] }) },
   });
-  let persisted: unknown;
-  initTodo({ appendEntry(_type: string, data: unknown) { persisted = structuredClone(data); } } as never);
+  initTodo({ appendEntry() {} } as never);
   const context = (entries: unknown[] = []): TodoContext => ({
     cwd: root,
     ui: { setStatus() {} },
@@ -1594,10 +2641,11 @@ test("active skill metadata follows a path-only move by skill identity", async (
     }, ctx);
     await executeTodo({ action: "next" }, ctx);
     const original = structuredClone(getVisibleTasks()[0].skillActivation);
-    const restoredState = structuredClone(persisted) as {
-      tasks?: Record<string, { skillActivation?: { bindings?: Array<{ requiredReadingContentHashes?: string[] }> } }>;
+    const restoredState = {
+      version: 7,
+      tasks: Object.fromEntries(getVisibleTasks().map((task) => [task.id, structuredClone(task)])),
     };
-    // Simulate metadata written before per-required-file content hashes existed.
+    // Simulate legacy inline metadata before per-required-file content hashes existed.
     for (const task of Object.values(restoredState.tasks ?? {})) {
       for (const binding of task.skillActivation?.bindings ?? []) {
         delete binding.requiredReadingContentHashes;
@@ -1647,8 +2695,10 @@ test("active skill metadata resumes and marks changed skill content stale", asyn
     agentDir: join(root, "agent"),
     resourceLoader: { async reload() {}, getSkills: () => ({ skills: [skill], diagnostics: [] }) },
   });
-  let persisted: unknown;
-  initTodo({ appendEntry(_type: string, data: unknown) { persisted = structuredClone(data); } } as never);
+  const persisted: unknown[] = [];
+  initTodo({ appendEntry(customType: string, data: unknown) {
+    persisted.push({ type: "custom", customType, data: structuredClone(data) });
+  } } as never);
   const context = (entries: unknown[] = []): TodoContext => ({
     cwd: root,
     ui: { setStatus() {} },
@@ -1670,7 +2720,7 @@ test("active skill metadata resumes and marks changed skill content stale", asyn
     assert.doesNotMatch(persistedText, /# Original/);
     assert.doesNotMatch(persistedText, /active_skill_stack/);
     assert.doesNotMatch(persistedText, /"prompt"\s*:/);
-    const entries = [{ type: "custom", customType: "todo-state", data: persisted }];
+    const entries = structuredClone(persisted);
 
     onSessionShutdown(context());
     onSessionStart(context(entries));
@@ -2044,17 +3094,39 @@ test("todo batch create lays out a whole plan with integer index dependencies", 
     const visible = getVisibleTasks();
     assert.deepEqual(visible.map((t) => t.subject), ["Design schema", "Implement handler", "Write tests"]);
     assert.deepEqual(visible.map((t) => t.status), ["pending", "blocked", "blocked"]);
+    assert.deepEqual(
+      (created.details as { displayTaskIds?: string[] }).displayTaskIds,
+      visible.map((task) => task.id),
+      "create details identify only the tasks created by this action",
+    );
 
     const [first, second, third] = visible;
+    const detailTasks = (created.details as { tasks: Array<{ id: string; blockedBy?: string[] }> }).tasks;
+    assert.deepEqual(detailTasks.find((task) => task.id === first.id)?.blockedBy, undefined);
+    assert.deepEqual(detailTasks.find((task) => task.id === second.id)?.blockedBy, [first.id]);
+    assert.deepEqual(detailTasks.find((task) => task.id === third.id)?.blockedBy, [second.id]);
     assert.deepEqual(second.blockedBy, [first.id]);
     assert.deepEqual(third.blockedBy, [second.id]);
+
+    const pendingList = await executeTodo({ action: "list", filter: { status: "pending" } }, ctx);
+    assert.deepEqual((pendingList.details as { displayTaskIds?: string[] }).displayTaskIds, [first.id]);
+    const emptyList = await executeTodo({ action: "list", filter: { status: "completed" } }, ctx);
+    assert.deepEqual((emptyList.details as { displayTaskIds?: string[] }).displayTaskIds, []);
+    assert.match((emptyList.content[0] as { text: string }).text, /No tasks found/);
 
     const next = await executeTodo({ action: "next" }, ctx);
     assert.match((next.content[0] as { text: string }).text, /Design schema/);
     assert.deepEqual(getVisibleTasks().map((t) => t.status), ["in_progress", "blocked", "blocked"]);
+    assert.equal(typeof getVisibleTasks()[0].activeStartedAt, "number");
 
-    await executeTodo({ action: "update", id: first.id, status: "completed", summary: "done" }, ctx);
+    const completedResult = await executeTodo({ action: "update", id: first.id, status: "completed", summary: "done" }, ctx);
+    const completedSnapshot = (completedResult.details as { tasks: Array<{ id: string; durationMs?: number }> }).tasks
+      .find((task) => task.id === first.id);
+    assert.equal(typeof completedSnapshot?.durationMs, "number", "completed task snapshots always carry chartable timing data");
     const after = getVisibleTasks();
+    assert.equal(typeof after[0].completedAt, "number");
+    assert.equal(typeof after[0].activeDurationMs, "number");
+    assert.equal(after[0].activeStartedAt, undefined);
     assert.equal(after[1].status, "pending");
     assert.deepEqual(after[1].blockedBy, []);
     assert.equal(after[2].status, "blocked");
@@ -2105,6 +3177,107 @@ test("todo batch create is atomic — an invalid spec aborts without creating an
     assert.equal((missingSubject as { isError?: boolean }).isError, true);
     assert.match((missingSubject.content[0] as { text: string }).text, /tasks\[1\]\.subject is required/);
     assert.equal(getVisibleTasks().length, 0);
+  } finally {
+    onSessionShutdown(todoContext);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("todo batch update and delete validate fully before one atomic commit", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-todo-batch-mutations-"));
+  const loader = new TodoSkillLoader({
+    cwd: root,
+    agentDir: join(root, "agent"),
+    resourceLoader: { async reload() {}, getSkills: () => ({ skills: [], diagnostics: [] }) },
+  });
+  const todoContext = startTodo(root, loader);
+  const ctx = makeExtensionContext();
+
+  try {
+    await executeTodo({
+      action: "create",
+      tasks: [
+        { subject: "A" },
+        { subject: "B", blockedBy: [0] },
+        { subject: "C", blockedBy: [1] },
+      ],
+    }, ctx);
+    const [a, b, c] = getVisibleTasks();
+
+    const invalidUpdate = await executeTodo({
+      action: "update",
+      updates: [
+        { id: a.id, subject: "A changed" },
+        { id: "missing", subject: "missing" },
+      ],
+    }, ctx);
+    assert.equal((invalidUpdate as { isError?: boolean }).isError, true);
+    assert.match((invalidUpdate.content[0] as { text: string }).text, /updates\[1\]: Task not found/);
+    assert.equal(getVisibleTasks()[0].subject, "A", "an invalid later update leaves the whole batch untouched");
+
+    const conflictingUpdate = await executeTodo({
+      action: "update",
+      id: a.id,
+      updates: [{ id: b.id, subject: "B changed" }],
+    }, ctx);
+    assert.equal((conflictingUpdate as { isError?: boolean }).isError, true);
+    assert.match((conflictingUpdate.content[0] as { text: string }).text, /either id with top-level fields or updates/);
+
+    const updated = await executeTodo({
+      action: "update",
+      updates: [
+        { id: a.id, status: "completed", summary: "A done" },
+        { id: b.id, status: "in_progress", subject: "B active" },
+      ],
+    }, ctx);
+    assert.equal((updated as { isError?: boolean }).isError, undefined);
+    assert.match((updated.content[0] as { text: string }).text, /Updated 2 tasks/);
+    assert.deepEqual((updated.details as { displayTaskIds?: string[] }).displayTaskIds, [a.id, b.id]);
+    const afterUpdate = getVisibleTasks();
+    assert.equal(afterUpdate.find((task) => task.id === a.id)?.status, "completed");
+    assert.equal(afterUpdate.find((task) => task.id === b.id)?.status, "in_progress");
+    assert.equal(afterUpdate.find((task) => task.id === b.id)?.subject, "B active");
+    assert.deepEqual(afterUpdate.find((task) => task.id === b.id)?.blockedBy, []);
+    assert.equal(afterUpdate.find((task) => task.id === c.id)?.status, "blocked");
+
+    const invalidDelete = await executeTodo({ action: "delete", ids: [a.id, "missing"] }, ctx);
+    assert.equal((invalidDelete as { isError?: boolean }).isError, true);
+    assert.match((invalidDelete.content[0] as { text: string }).text, /Task not found: missing/);
+    assert.ok(getVisibleTasks().some((task) => task.id === a.id), "an invalid later id leaves the whole delete batch untouched");
+
+    const conflictingDelete = await executeTodo({ action: "delete", id: a.id, ids: [b.id] }, ctx);
+    assert.equal((conflictingDelete as { isError?: boolean }).isError, true);
+    assert.match((conflictingDelete.content[0] as { text: string }).text, /either id or ids/);
+
+    const deleted = await executeTodo({ action: "delete", ids: [a.id, b.id] }, ctx);
+    assert.equal((deleted as { isError?: boolean }).isError, undefined);
+    assert.match((deleted.content[0] as { text: string }).text, /Deleted 2 tasks/);
+    assert.deepEqual((deleted.details as { displayTaskIds?: string[] }).displayTaskIds, [a.id, b.id]);
+    const afterDelete = getVisibleTasks();
+    assert.deepEqual(afterDelete.map((task) => task.id), [c.id]);
+    assert.equal(afterDelete[0].status, "pending");
+    assert.deepEqual(afterDelete[0].blockedBy, []);
+
+    const singleDelete = await executeTodo({ action: "delete", id: c.id }, ctx);
+    assert.match((singleDelete.content[0] as { text: string }).text, new RegExp(`Deleted #${c.id}: C`));
+
+    await executeTodo({
+      action: "create",
+      tasks: [{ subject: "D" }, { subject: "E", blockedBy: [0] }],
+    }, ctx);
+    const [d, e] = getVisibleTasks();
+    const reverseOrdered = await executeTodo({
+      action: "update",
+      updates: [
+        { id: e.id, subject: "E updated before unblock" },
+        { id: d.id, status: "completed", summary: "D done" },
+      ],
+    }, ctx);
+    assert.equal((reverseOrdered as { isError?: boolean }).isError, undefined);
+    const afterReverseOrdered = getVisibleTasks();
+    assert.equal(afterReverseOrdered.find((task) => task.id === e.id)?.subject, "E updated before unblock");
+    assert.equal(afterReverseOrdered.find((task) => task.id === e.id)?.status, "pending");
+    assert.deepEqual(afterReverseOrdered.find((task) => task.id === e.id)?.blockedBy, []);
   } finally {
     onSessionShutdown(todoContext);
     await rm(root, { recursive: true, force: true });
@@ -2450,7 +3623,7 @@ test("todo delegation is DAG-aware: blocked tasks delegate with dependency info 
     // Delegating a blocked task still moves the assignee and names the deps.
     const delegated = await delegateTodoTaskToAgent(downstream.id, antDown, ctx);
     assert.equal((delegated as { isError?: boolean }).isError, undefined);
-    assert.match((delegated.content[0] as { text: string }).text, /blocked by #0/);
+    assert.match((delegated.content[0] as { text: string }).text, /blocked by #1/);
     assert.equal(getVisibleTasks()[1].assignee.id, "ant-down");
     assert.equal(getVisibleTasks()[1].status, "blocked");
 

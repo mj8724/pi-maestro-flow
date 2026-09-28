@@ -8,6 +8,11 @@ import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { getObservationProvider } from "../src/public/v1/observation.ts";
+import {
+  getCompletionDurabilityRegistry,
+  type CompletionDurabilityProvider,
+} from "../src/public/v1/completion-durability.ts";
 import type { CompletionDeliveryEnvelope } from "../src/completion-outbox/coordinator.ts";
 import registerStructuredOutput from "../src/extension/structured-output.ts";
 import registerTeammateExtension, {
@@ -106,6 +111,7 @@ function createScriptedSpawn(
   return (() => {
     const child = new EventEmitter() as ChildProcess;
     const stdout = new PassThrough();
+    let terminated = false;
     Object.assign(child, {
       stdin: new PassThrough(),
       stdout,
@@ -114,7 +120,17 @@ function createScriptedSpawn(
       exitCode: null,
       signalCode: null,
       pid: undefined,
-      kill() { return true; },
+      kill(signal: NodeJS.Signals = "SIGTERM") {
+        if (terminated) return false;
+        terminated = true;
+        queueMicrotask(() => {
+          Object.assign(child, { signalCode: signal });
+          child.emit("exit", null, signal);
+          stdout.end();
+          child.emit("close", null, signal);
+        });
+        return true;
+      },
     });
     queueMicrotask(() => {
       stdout.write(`${JSON.stringify({ type: "error", error: providerCause })}\n`);
@@ -248,12 +264,13 @@ function createAbortAwareStructuredSpawn(
 function createRootTool(
   runtimeOptions: TeammateRuntimeOptions,
   sentMessages?: Array<{ customType?: string; content?: string }>,
+  eventsOverride?: ExtensionAPI["events"],
 ): RegisteredTeammateTool {
   delete (globalThis as typeof globalThis & Record<symbol, unknown>)[
     Symbol.for("pi-maestro-teammate.root-registry")
   ];
   let teammateTool: RegisteredTeammateTool | undefined;
-  const events = { on: () => () => {}, emit() {} };
+  const events = eventsOverride ?? ({ on: () => () => {}, emit() {} } as unknown as ExtensionAPI["events"]);
   const pi = new Proxy({
     events,
     registerTool(tool: RegisteredTeammateTool & { name: string }) {
@@ -364,6 +381,9 @@ test("root and proxy single/graph paths preserve provider cause before every sch
         const runtimeOptions = {
           spawnChildProcess: createScriptedSpawn(diagnostic, providerCause),
           resultReadyGraceMs: 1,
+          onRunOptionsCreated(options: Parameters<NonNullable<TeammateRuntimeOptions["onRunOptionsCreated"]>>[0]) {
+            options.modelCapabilities = [];
+          },
         };
         const params = mode === "single"
           ? { tasks: [{ agent: "general", prompt: "diagnose", outputSchema: schema }], background: false }
@@ -422,7 +442,7 @@ test("root and proxy single/graph paths preserve provider cause before every sch
         assert.equal(result.isError, true, `${publicPath}/${mode}/${diagnostic} must fail closed`);
         assert.ok(
           text.indexOf(providerCause) >= 0 && text.indexOf(providerCause) < text.indexOf("Structured output:"),
-          `${publicPath}/${mode}/${diagnostic} must show the provider cause first`,
+          `${publicPath}/${mode}/${diagnostic} must show the provider cause first; text=${JSON.stringify(text)}`,
         );
         assert.match(
           text,
@@ -518,8 +538,7 @@ test("runGraph rejects a dependent prompt that resolves to empty text", async ()
   assert.equal(results[0].exitCode, 0);
   assert.equal(results[1].exitCode, 1);
   assert.match(results[1].messages[0].content, /Resolved task prompt requires non-empty text/);
-  // Regression: synthetic failures bypass publishResult, so durable completion
-  // delivery would throw "has no immutable publicationId" without the fallback.
+  // Synthetic failures establish the same immutable identity as executed turns.
   assert.ok(results[1].publicationId, "synthetic failure must carry a publicationId");
 });
 
@@ -559,11 +578,46 @@ test("direct failed runs retain the resolved task cwd without a completion obser
 
   assert.equal(result.exitCode, 1);
   assert.equal(result.originCwd, taskCwd);
-  // Regression: pre-launch rejections (rejectAndPublish) and cancellations
-  // (cancelAtBoundary) bypass publishResult, so durable completion delivery
-  // would throw "has no immutable publicationId" without the fallback in
-  // publishTurnComplete.
+  // Rejected runs retain an immutable identity even without a publication observer.
   assert.ok(result.publicationId, "rejected run must carry a publicationId");
+});
+
+test("direct failed runs publish before terminal completion", async () => {
+  const taskCwd = path.join(process.cwd(), "packages", "pi-maestro-teammate");
+  const order: string[] = [];
+  let publishedResult: SingleResult | undefined;
+  let terminalResult: SingleResult | undefined;
+  const result = await runSingleTeammate({
+    agent: "general",
+    task: "fail after publication",
+    cwd: taskCwd,
+    outputSchema: {
+      type: "object",
+      properties: { value: { type: "integer" } },
+      required: ["value"],
+      additionalProperties: false,
+    },
+  }, {
+    baseCwd: process.cwd(),
+    spawnChildProcess: createScriptedSpawn("agentEnd", "provider failed"),
+    async onResultPublished(published, originCwd) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(originCwd, taskCwd);
+      publishedResult = published;
+      order.push("published");
+    },
+    onTurnComplete(terminal) {
+      terminalResult = terminal;
+      order.push("terminal");
+    },
+  });
+
+  assert.equal(result.exitCode, 1);
+  assert.deepEqual(order, ["published", "terminal"]);
+  assert.equal(publishedResult, result);
+  assert.equal(terminalResult, result);
+  assert.ok(result.publicationId);
+  assert.equal(result.originCwd, taskCwd);
 });
 
 test("runGraph awaits result publication before releasing a dependent", async () => {
@@ -708,11 +762,203 @@ test("result publication drains claimed work when an event listener throws", asy
     durationMs: 1,
   };
 
-  await assert.rejects(
-    () => emitTeammateResultPublished(pi, result, process.cwd()),
-    /listener failed/,
-  );
+  const publication = await emitTeammateResultPublished(pi, result, process.cwd());
+  assert.equal(publication.resourceAcknowledged, false);
+  assert.equal(publication.observerErrors.length, 1);
+  assert.match(String(publication.observerErrors[0]), /listener failed/);
   assert.equal(durable, true);
+});
+
+test("canonical publication acknowledgement survives unrelated listener failures", async () => {
+  const pi = {
+    events: {
+      emit(_name: string, event: {
+        waitUntil(promise: Promise<unknown>, options?: { kind?: "canonical" | "observer" }): void;
+        acknowledgeResource?(uri: string): void;
+      }) {
+        event.waitUntil(Promise.resolve().then(() => {
+          event.acknowledgeResource?.("agent://publication-acknowledged");
+        }), { kind: "canonical" });
+        event.waitUntil(Promise.reject(new Error("async observer failed")));
+        throw new Error("sync observer failed");
+      },
+    },
+  } as unknown as ExtensionAPI;
+  const result: SingleResult = {
+    agent: "general",
+    task: "produce",
+    exitCode: 0,
+    messages: [{ role: "assistant", content: "done" }],
+    usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0, turns: 1 },
+    model: "test/model",
+    correlationId: "published-acknowledged",
+    publicationId: "publication-acknowledged",
+    durationMs: 1,
+  };
+
+  const publication = await emitTeammateResultPublished(pi, result, process.cwd());
+  assert.equal(publication.resourceAcknowledged, true);
+  assert.equal(publication.captureError, undefined);
+  assert.equal(publication.observerErrors.length, 2);
+  assert.ok(publication.observerErrors.some((error) => String(error).includes("sync observer failed")));
+  assert.ok(publication.observerErrors.some((error) => String(error).includes("async observer failed")));
+
+  const acknowledgementOnly = await emitTeammateResultPublished({
+    events: {
+      emit(_name: string, event: { acknowledgeResource?(uri: string): void }) {
+        event.acknowledgeResource?.("agent://publication-acknowledged");
+      },
+    },
+  } as unknown as ExtensionAPI, result, process.cwd());
+  assert.equal(acknowledgementOnly.resourceAcknowledged, false, "ack without canonical work is not durable");
+});
+
+test("root graph synthetic recovery retries the original canonical dispatch", async () => {
+  const outboxRoot = fs.mkdtempSync(path.join(os.tmpdir(), "teammate-canonical-retry-"));
+  const previousOutboxRoot = process.env.PI_TEAMMATE_COMPLETION_OUTBOX_ROOT;
+  process.env.PI_TEAMMATE_COMPLETION_OUTBOX_ROOT = outboxRoot;
+  const registry = getCompletionDurabilityRegistry();
+  const provider: CompletionDurabilityProvider = {
+    async beginDispatch(seed) {
+      return {
+        dispatchId: seed.dispatchId,
+        reservationId: seed.reservationId,
+        deliveryGroupId: seed.deliveryGroupId,
+      };
+    },
+    async requireNotification() {},
+    async stagePublication() {},
+    async commitPublication() {},
+    async finalizeDelivery() { throw new Error("foreground test must not finalize"); },
+    async listRecoverable() { return []; },
+    async acknowledgeApplied() {},
+    async abandonDispatch() {},
+    async prune() {},
+  };
+  const disposeProvider = registry.register(provider);
+  const retryPublications: Array<{
+    dispatchId?: string;
+    reservationId?: string;
+    publicationId?: string;
+  }> = [];
+  let retryCorrelationId: string | undefined;
+  let rejectedRetry = false;
+  const events = {
+    on() { return () => undefined; },
+    emit(name: string, event: {
+      result?: {
+        correlationId?: string;
+        completionDispatchId?: string;
+        completionReservationId?: string;
+        publicationId?: string;
+      };
+      waitUntil?(promise: Promise<unknown>, options?: { kind?: "canonical" | "observer" }): void;
+      acknowledgeResource?(uri: string): void;
+    }) {
+      if (name !== "teammate:result-published" || !event.result || !event.waitUntil) return;
+      retryCorrelationId ??= event.result.correlationId;
+      if (event.result.correlationId === retryCorrelationId) retryPublications.push({
+        dispatchId: event.result.completionDispatchId,
+        reservationId: event.result.completionReservationId,
+        publicationId: event.result.publicationId,
+      });
+      if (event.result.correlationId === retryCorrelationId && !rejectedRetry) {
+        rejectedRetry = true;
+        event.waitUntil(Promise.reject(new Error("injected canonical rejection")), { kind: "canonical" });
+        return;
+      }
+      const uri = `agent://${event.result.publicationId}`;
+      event.waitUntil(Promise.resolve().then(() => event.acknowledgeResource?.(uri)), { kind: "canonical" });
+    },
+  } as unknown as ExtensionAPI["events"];
+
+  try {
+    const tool = createRootTool(
+      { spawnChildProcess: createStructuredSpawn([{ value: 1 }, { value: 2 }]) },
+      undefined,
+      events,
+    );
+    const result = await tool.execute(
+      "canonical-retry",
+      {
+        tasks: [
+          {
+            agent: "general",
+            name: "retry",
+            prompt: "retry capture",
+            outputSchema: {
+              type: "object",
+              properties: { value: { type: "integer" } },
+              required: ["value"],
+              additionalProperties: false,
+            },
+          },
+          {
+            agent: "general",
+            name: "stable",
+            prompt: "complete normally",
+            outputSchema: {
+              type: "object",
+              properties: { value: { type: "integer" } },
+              required: ["value"],
+              additionalProperties: false,
+            },
+          },
+        ],
+        concurrency: 1,
+        background: false,
+      },
+      new AbortController().signal,
+      undefined,
+      {
+        ...rootToolContext(),
+        sessionManager: {
+          getSessionId: () => "canonical-retry-session",
+          getSessionFile: () => undefined,
+        },
+      } as never,
+    );
+
+    assert.equal(result.isError, true, "the recovered task remains a synthetic failure");
+    assert.equal(retryPublications.length, 2);
+    assert.ok(retryPublications[0]?.dispatchId);
+    assert.equal(retryPublications[1]?.dispatchId, retryPublications[0]?.dispatchId);
+    assert.equal(retryPublications[1]?.reservationId, retryPublications[0]?.reservationId);
+    assert.notEqual(retryPublications[1]?.publicationId, retryPublications[0]?.publicationId);
+  } finally {
+    disposeProvider();
+    if (previousOutboxRoot === undefined) delete process.env.PI_TEAMMATE_COMPLETION_OUTBOX_ROOT;
+    else process.env.PI_TEAMMATE_COMPLETION_OUTBOX_ROOT = previousOutboxRoot;
+    fs.rmSync(outboxRoot, { recursive: true, force: true });
+  }
+});
+
+test("canonical capture rejection prevents terminal publication", async () => {
+  let terminalCalls = 0;
+  await assert.rejects(() => runSingleTeammate({
+    agent: "general",
+    task: "capture must succeed",
+    outputSchema: {
+      type: "object",
+      properties: { value: { type: "integer" } },
+      required: ["value"],
+      additionalProperties: false,
+    },
+  }, {
+    baseCwd: process.cwd(),
+    spawnChildProcess: createStructuredSpawn([{ value: 1 }]),
+    onResultPublished() {
+      return {
+        resourceAcknowledged: false,
+        observerErrors: [],
+        captureError: new Error("canonical store unavailable"),
+      };
+    },
+    onTurnComplete() {
+      terminalCalls += 1;
+    },
+  }), /canonical store unavailable/);
+  assert.equal(terminalCalls, 0);
 });
 
 test("root and proxy expose identical validated structuredOutput projections", async () => {
@@ -1945,8 +2191,32 @@ test("native teammate status widget yields while another surface owns agent disp
   assert.match(source, /pi\.events\.on\(COCKPIT_UI_OWNERSHIP_EVENT[\s\S]*?cockpitOwnsAgents = .*?\.agents === true/);
   assert.match(source, /const foregroundToolRuns = new Set<string>\(\)/);
   assert.match(source, /if \(params\.background === false\) \{[\s\S]*?foregroundToolRuns\.add\(correlationId\)[\s\S]*?updateAgentWidget\(\)/);
-  assert.match(source, /if \(foregroundToolRuns\.delete\(correlationId\)\) updateAgentWidget\(\)/);
-  assert.match(source, /if \(cockpitOwnsAgents \|\| interactivePanelActive \|\| foregroundToolRuns\.size > 0\) \{[\s\S]*?setWidget\("teammate-agents", undefined\)/);
+  assert.match(source, /if \(foregroundToolRuns\.delete\(correlationId\)\) scheduleAgentWidgetUpdate\(\)/);
+  assert.match(source, /function clearAgentWidget\(\): void \{[\s\S]*?if \(!agentWidgetInstalled\) return;[\s\S]*?setWidget\("teammate-agents", undefined\)[\s\S]*?agentWidgetInstalled = false/);
+  assert.match(source, /if \(cockpitOwnsAgents \|\| interactivePanelActive \|\| foregroundToolRuns\.size > 0\) \{[\s\S]*?clearAgentWidget\(\)/);
+});
+
+test("native teammate status widget is stable-mounted and renderKey-gated", () => {
+  const source = fs.readFileSync(new URL("../src/extension/index.ts", import.meta.url), "utf-8");
+  // The widget factory is installed once; the render closure reads the mutable
+  // holder instead of capturing a per-update snapshot.
+  assert.match(source, /let widgetAgents: ActiveAgent\[\] = \[\];/);
+  assert.match(source, /render\(width: number, height\?: number\): string\[\] \{\s*\n\s*return renderAgentStatusWidget\(widgetAgents, width, theme, height\);/);
+  // RPC hosts drop component factories — the roster degrades to pre-rendered lines.
+  assert.match(source, /widgetCtx\.mode === "rpc"[\s\S]*?setWidget\(\s*"teammate-agents",\s*renderAgentStatusWidget\(widgetAgents, RPC_WIDGET_WIDTH, PLAIN_WIDGET_THEME\)/);
+  // Render-key gating: identical visual state never re-installs or repaints.
+  assert.match(source, /function agentWidgetRenderKey\(agents: ActiveAgent\[\]\): string/);
+  assert.match(source, /if \(agentWidgetInstalled && key === lastWidgetRenderKey\) return;/);
+  assert.match(source, /if \(!agentWidgetInstalled\) \{[\s\S]*?setWidget\("teammate-agents"/);
+  assert.match(source, /widgetTui\?\.requestRender\?\.\(\);/);
+  // Event bursts coalesce through a single trailing debounce.
+  assert.match(source, /function scheduleAgentWidgetUpdate\(\): void \{\s*\n\s*if \(!widgetCtx \|\| cockpitOwnsAgents \|\| interactivePanelActive \|\| foregroundToolRuns\.size > 0\) return;/);
+  assert.match(source, /pi\.events\.on\(TEAMMATE_STARTED_EVENT, \(\) => \{[\s\S]*?scheduleAgentWidgetUpdate\(\);/);
+  // Locale changes bypass the key cache because labels are not key inputs.
+  assert.match(source, /function invalidateAgentWidget\(\): void \{\s*\n\s*lastWidgetRenderKey = undefined;/);
+  assert.match(source, /SETTINGS_LOCALE_EVENT, \(payload\) => \{[\s\S]*?invalidateAgentWidget\(\);/);
+  // Session teardown resets every piece of widget state.
+  assert.match(source, /widgetCtx = null;\s*\n\s*widgetAgents = \[\];\s*\n\s*widgetTui = null;\s*\n\s*lastWidgetRenderKey = undefined;/);
 });
 
 test("Alt+R delegates the active Agent or Window session list to Cockpit ownership", () => {
@@ -2269,6 +2539,8 @@ test("nested teammate-send republishes a running lifecycle when it wakes an agen
     1,
     "messages to an already-running agent must not republish started",
   );
+  const latestMessageEvent = emitted.filter(({ event }) => event === "teammate:message").at(-1);
+  assert.equal(latestMessageEvent?.payload.mode, "steer");
 });
 
 test("session ownership handoff fences stale writers and requires reload before child resumes", () => {
@@ -2629,6 +2901,66 @@ test("teammate-list expands colliding short IDs until watch targets are unambigu
   assert.equal(resolveWatchTarget(state, "aaaaaaaa-1").match?.kind, "agent");
 });
 
+test("observe full and expanded turns retain task and multiline conversation", async () => {
+  createRootTool({});
+  const state = (globalThis as typeof globalThis & Record<symbol, unknown>)[
+    Symbol.for("pi-maestro-teammate.root-registry")
+  ] as TeammateState;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "teammate-observe-rich-"));
+  const sessionFile = path.join(dir, "session.jsonl");
+  fs.writeFileSync(sessionFile, [
+    JSON.stringify({ type: "session", version: 3, id: "session", timestamp: "2026-08-01T00:00:00.000Z", cwd: dir }),
+    JSON.stringify({
+      type: "message", id: "u1", parentId: null, timestamp: "2026-08-01T00:00:01.000Z",
+      message: { role: "user", content: "Inspect the observe pipeline", timestamp: 1 },
+    }),
+    JSON.stringify({
+      type: "message", id: "a1", parentId: "u1", timestamp: "2026-08-01T00:00:02.000Z",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "line one\nline two\nline three\nline four\nline five" }],
+        timestamp: 2,
+      },
+    }),
+  ].join("\n"));
+  const correlationId = "observe-rich-agent";
+  state.activeRuns.set(correlationId, {
+    agent: "explorer",
+    name: "observe-rich",
+    task: "Trace observe without flattening dialogue.",
+    correlationId,
+    startedAt: Date.now(),
+    abortController: new AbortController(),
+    inbox: [],
+    outputLog: [],
+    lastActivityAt: Date.now(),
+    sessionFile,
+    status: "running",
+    depth: 0,
+    sleepMs: 0,
+  });
+
+  const provider = getObservationProvider("teammate");
+  assert.ok(provider);
+  const full = await provider.snapshot(correlationId, { detail: "full", lines: 20 });
+  const fullText = full.detail?.join("\n") ?? "";
+  assert.match(fullText, /--- task ---\nTrace observe without flattening dialogue\./);
+  assert.match(fullText, /--- recent conversation ---/);
+  assert.match(fullText, /\[user\] Inspect the observe pipeline/);
+  assert.match(fullText, /\[assistant\] line one\n  line two/);
+
+  const turn = await provider.snapshot(correlationId, { detail: "summary", lines: 4, view: "turns", turn: 1 });
+  assert.equal(turn.detail?.length, 4);
+  assert.match(turn.detail?.[0] ?? "", /\[user\] Inspect the observe pipeline/);
+  assert.match(turn.detail?.join("\n") ?? "", /conversation line\(s\) omitted/);
+  assert.match(turn.detail?.at(-1) ?? "", /line five/);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+  delete (globalThis as typeof globalThis & Record<symbol, unknown>)[
+    Symbol.for("pi-maestro-teammate.root-registry")
+  ];
+});
+
 test("teammate-watch explains provider queueing before first activity", () => {
   const now = Date.now();
   const correlationId = "waiting-model-agent";
@@ -2792,7 +3124,13 @@ test("retrying agents remain distinct from sleeping and expose retry metadata", 
 
 test("nested proxy preserves parentage, graph children, and explicit background semantics", () => {
   const source = fs.readFileSync(new URL("../src/extension/teammate-core.ts", import.meta.url), "utf-8") + fs.readFileSync(new URL("../src/extension/index.ts", import.meta.url), "utf-8") + fs.readFileSync(new URL("../src/extension/teammate-helpers.ts", import.meta.url), "utf-8") + fs.readFileSync(new URL("../src/extension/teammate-proxy.ts", import.meta.url), "utf-8");
-  assert.equal(source.match(/emitTeammateStarted\(pi, childAgent\)/g)?.length, 2);
+  // The root and proxy graph paths each emit exactly one started event per
+  // graph child. The root path now routes through the emitCurrentTeammateStarted
+  // wrapper (which folds in the root-session projection), while the proxy path
+  // calls emitTeammateStarted directly with the dispatch projection; both forms
+  // were refactored to carry projection metadata, so count the current forms.
+  assert.equal(source.match(/emitCurrentTeammateStarted\(childAgent\)/g)?.length, 1);
+  assert.equal(source.match(/emitTeammateStarted\(pi, childAgent, dispatchProjection \? \{ projection: dispatchProjection \} : \{\}\)/g)?.length, 1);
   // A graph task child names itself so its siblings stay distinguishable, and
   // that claim is honoured because it resolves inside the spawner's subtree.
   const graphState: TeammateState = {
@@ -3405,8 +3743,12 @@ test("background completion renderer stays compact but expands to the full resul
   const message = { content, details: { mode: "single" as const, results: [result] } };
   const theme = { fg: (_name: string, text: string) => text, bold: (text: string) => text };
 
-  const collapsed = renderer(message, { expanded: false }, theme).render(80);
-  assert.equal(collapsed.length, 1);
+  const collapsedComponent = renderer(message, { expanded: false }, theme);
+  const collapsed = collapsedComponent.render(80);
+  assert.match(collapsed[0]!, /^╭ ✓ teammate-complete · 1 result · completed.*╮$/);
+  assert.ok(collapsed.length <= 10);
+  assert.ok(collapsed.every((line) => visibleWidth(line) === 79));
+  assert.deepEqual(collapsedComponent.render(1), []);
   const expanded = renderer(message, { expanded: true }, theme).render(80).join("\n");
   assert.match(expanded, /background line 30/);
   assert.equal(message.content, content);
@@ -3449,15 +3791,21 @@ test("durable completion renderer handles outbox envelopes without raw fallback"
   };
   const theme = { fg: (_name: string, text: string) => text, bold: (text: string) => text };
 
-  const collapsed = renderer(message, { expanded: false }, theme).render(80);
-  assert.equal(collapsed.length, 1);
-  assert.match(collapsed[0]!, /teammate-complete replayed · 1 publication/);
+  const collapsedComponent = renderer(message, { expanded: false }, theme);
+  const collapsed = collapsedComponent.render(80);
+  assert.match(collapsed[0]!, /^╭ ✓ teammate-complete · replayed · 1 publication.*╮$/);
+  assert.ok(collapsed.length <= 10);
+  assert.ok(collapsed.every((line) => visibleWidth(line) === 79));
+  assert.deepEqual(collapsedComponent.render(1), []);
   const expanded = renderer(message, { expanded: true }, theme).render(80).join("\n");
   assert.match(expanded, /agent:\/\/publication/);
 });
 
 test("Alt+R opens the native agent view without injecting a slash command", async () => {
-  const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+  const commands = new Map<string, {
+    handler: (args: string, ctx: unknown) => Promise<void>;
+    getArgumentCompletions?: (prefix: string) => unknown;
+  }>();
   const eventHandlers = new Map<string, Set<(payload: unknown) => void>>();
   const emittedEvents: Array<{ event: string; payload: unknown }> = [];
   const events = {
@@ -3499,7 +3847,11 @@ test("Alt+R opens the native agent view without injecting a slash command", asyn
   // /teammate-session was removed: the session view is now driven by the
   // cockpit session bar (TEAMMATE_OPEN_AGENT_EVENT), not a slash command.
   assert.ok(!commands.has("teammate-session"));
-  assert.ok(commands.has("teammate-models"));
+  const modelCommand = commands.get("teammate-models");
+  assert.ok(modelCommand);
+  assert.equal(typeof modelCommand.getArgumentCompletions, "function");
+  assert.ok(!commands.has("teammate-model"));
+  assert.ok(commands.has("advisor"), "the shared broker registers one Advisor command");
   assert.ok(shortcut);
   assert.ok(modelShortcut);
   await shortcut({
@@ -3574,4 +3926,74 @@ test("P0a: foreground wait window always resolves to a bounded deadline", () => 
     3,
     "every foreground path must construct its deadline from the resolved waitMs",
   );
+});
+
+test("foreground timeout-detach unbinds the caller signal so the background run survives its teardown", async () => {
+  // Regression: on timeout-detach the extension returned to the caller but left
+  // abortForward bound to the tool-call signal. When the framework tore that
+  // signal down, the abort forwarded into the now-background run and cancelled
+  // an in-flight model candidate (settled `unknown`/externalReplayRisk,
+  // frozen by the replay fence). The fix removes the abortForward listener at
+  // detach, so a background run that has not yet settled keeps running.
+  const stdouts: PassThrough[] = [];
+  let killed = 0;
+  const sentMessages: Array<{ customType?: string; content?: string }> = [];
+  const spawnChildProcess = (() => {
+    const child = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    stdouts.push(stdout);
+    Object.assign(child, {
+      stdin: new PassThrough(),
+      stdout,
+      stderr: new PassThrough(),
+      connected: false,
+      exitCode: null,
+      signalCode: null,
+      pid: undefined,
+      kill() { killed += 1; return true; },
+    });
+    // The child stays silent past the 30ms deadline so the dispatch detaches.
+    return child;
+  }) as unknown as NonNullable<TeammateRuntimeOptions["spawnChildProcess"]>;
+
+  const caller = new AbortController();
+  const tasks = [{ agent: "general", name: "long-runner", prompt: "work" }];
+  const result = await createRootTool({ spawnChildProcess }, sentMessages).execute(
+    "detach-abort-isolation",
+    { tasks, background: false, timeoutMs: 30 },
+    caller.signal,
+    undefined,
+    {
+      ...rootToolContext(),
+      hasUI: true,
+      ui: { onTerminalInput() { return () => {}; } },
+    },
+  );
+
+  assert.match(result.content[0]?.text ?? "", /moved to background after 30ms/);
+  assert.equal(result.isError, false);
+  assert.equal(killed, 0, "detach must not terminate the child");
+
+  // The tool call has returned; the framework now tears down its per-call
+  // AbortController. Before the fix this forwarded into the background run.
+  caller.abort();
+
+  // Let the background run finish cleanly on its own. The child must NOT be
+  // killed by the signal teardown, and the completion notification must still
+  // fire from a normally-settled run.
+  for (const stdout of stdouts) {
+    stdout.write(`${JSON.stringify({ type: "agent_end" })}\n`);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(killed, 0, "caller signal teardown after detach must not kill the background child");
+  assert.equal(
+    sentMessages.filter((message) => message.customType === "teammate-complete").length,
+    1,
+    "background run must settle normally after the caller signal teardown",
+  );
+
+  setPersistentUi(undefined);
+  delete (globalThis as typeof globalThis & Record<symbol, unknown>)[
+    Symbol.for("pi-maestro-teammate.root-registry")
+  ];
 });

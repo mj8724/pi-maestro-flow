@@ -3,16 +3,19 @@ import type { SupportedSettingsLocale } from "pi-maestro-settings-core/v1";
 import { getTuiLocale } from "../tui/locale.ts";
 import type { McpExtensionState } from "./state.ts";
 import { Type } from "typebox";
-import { showStatus, showTools, reconnectServers, authenticateServer, logoutServer, openMcpAuthPanel, openMcpManager, openMcpPanel, openMcpSetup } from "./commands.ts";
+import { showStatus, showTools, reconnectServers, authenticateServer, logoutServer, openMcpAuthPanel, openMcpManager, openMcpPanel, openMcpSetup, runMcpHeadless } from "./commands.ts";
+import { extractHeadlessArgs, splitCommandArgs } from "../tui/headless-args.ts";
+import { supportsCustomOverlay } from "pi-maestro-settings-core/ui";
 import { loadMcpConfig } from "./config.ts";
 import { buildProxyDescription, createDirectToolExecutor, getMissingConfiguredDirectToolServers, resolveDirectTools } from "./direct-tools.ts";
 import { flushMetadataCache, initializeMcp, updateStatusBar } from "./init.ts";
 import { loadMetadataCache } from "./metadata-cache.ts";
-import { executeAuthComplete, executeAuthStart, executeCall, executeConnect, executeDescribe, executeList, executeSearch, executeStatus, executeUiMessages } from "./proxy-modes.ts";
+import { executeAuthComplete, executeAuthStart, executeCall, executeConnect, executeDescribe, executeFabricMount, executeFabricUnmount, executeFabricValidate, executeList, executeSearch, executeStatus, executeUiMessages } from "./proxy-modes.ts";
 import { getConfigPathFromArgv, normalizeDirectToolInputSchema, truncateAtWord } from "./utils.ts";
 import { initializeOAuth, shutdownOAuth } from "./mcp-auth-flow.ts";
 import { createMcpDirectToolCallRenderer, createMcpDirectToolResultRenderer, renderMcpProxyToolCall, renderMcpProxyToolResult } from "./tool-result-renderer.ts";
 import { toolErrorOverride } from "./error-signal.ts";
+import type { FabricMcpMountRegistryOptions } from "./fabric-mount-registry.ts";
 
 export interface McpAdapterHandle {
   openManager(ctx: ExtensionContext): Promise<void>;
@@ -21,6 +24,10 @@ export interface McpAdapterHandle {
 export interface McpAdapterOptions {
   /** Explicit UI language; otherwise follows the shared runtime TUI locale. */
   locale?: SupportedSettingsLocale;
+  /** Optional host adapter for session-scoped, route-bound Fabric MCP mounts. */
+  createFabricMounts?: (
+    session: { sessionId: string; cwd: string },
+  ) => Omit<FabricMcpMountRegistryOptions, "manager" | "onHidden"> | undefined | Promise<Omit<FabricMcpMountRegistryOptions, "manager" | "onHidden"> | undefined>;
 }
 
 const MCP_UI = {
@@ -260,26 +267,26 @@ export default function mcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions 
       currentState.uiServer = null;
     }
 
-    let flushError: unknown;
+    const failures: unknown[] = [];
+    try {
+      await currentState.fabricMounts?.closeAll();
+    } catch (error) {
+      failures.push(error);
+    }
     try {
       flushMetadataCache(currentState);
     } catch (error) {
-      flushError = error;
+      failures.push(error);
     }
-
     try {
       await currentState.lifecycle.gracefulShutdown();
     } catch (error) {
-      if (flushError) {
-        console.error("MCP: graceful shutdown failed after metadata flush error", error);
-      } else {
-        throw error;
-      }
+      failures.push(error);
     }
-
-    if (flushError) {
-      throw flushError;
+    if (failures.length > 1) {
+      for (const error of failures.slice(1)) console.error("MCP: additional shutdown cleanup failed", error);
     }
+    if (failures.length > 0) throw failures[0];
   }
 
   const sessionLifecycle = new McpSessionLifecycle<McpExtensionState>(
@@ -347,7 +354,7 @@ export default function mcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions 
             console.error("MCP OAuth initialization failed:", err);
           });
         },
-        (lifecycleSignal) => {
+        async (lifecycleSignal) => {
           const signal = ctx.signal
             ? AbortSignal.any([ctx.signal, lifecycleSignal])
             : lifecycleSignal;
@@ -358,7 +365,14 @@ export default function mcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions 
               return typeof value === "function" ? value.bind(target) : value;
             },
           });
-          return initializeMcp(pi, initContext);
+          const sessionId = (ctx.sessionManager as { getSessionId?: () => string }).getSessionId?.();
+          if (options.createFabricMounts !== undefined && !sessionId) {
+            throw new Error("Fabric MCP mounts require a concrete Pi session identity.");
+          }
+          const fabricMounts = options.createFabricMounts === undefined
+            ? undefined
+            : await options.createFabricMounts({ sessionId: sessionId!, cwd: ctx.cwd });
+          return initializeMcp(pi, initContext, { fabricMounts });
         },
       );
     } catch (error) {
@@ -394,7 +408,7 @@ export default function mcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions 
         return;
       }
 
-      const parts = args?.trim()?.split(/\s+/) ?? [];
+      const { positionals: parts, fields } = extractHeadlessArgs(splitCommandArgs(args ?? ""));
       const subcommand = parts[0] ?? "";
       const targetServer = parts[1];
       const rest = parts.slice(1).join(" ");
@@ -406,7 +420,27 @@ export default function mcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions 
         case "tools":
           await showTools(state, ctx);
           break;
+        // headless 配置变更：写文件 + 提示 reload。
+        case "list":
+        case "add":
+        case "set":
+        case "edit":
+        case "delete":
+        case "remove":
+        case "enable":
+        case "disable": {
+          const outcome = await runMcpHeadless(state, pi, ctx, earlyConfigPath, subcommand, parts.slice(1), fields, options.locale);
+          if (outcome.configChanged) {
+            await ctx.reload();
+            return;
+          }
+          break;
+        }
         case "direct": {
+          if (!supportsCustomOverlay(ctx)) {
+            ctx.ui.notify("/mcp direct 面板需要 TUI overlay。Headless：/mcp edit <name> --direct-tools=on|off|a,b --exclude-tools=a,b", "warning");
+            return;
+          }
           const result = await openMcpPanel(state, pi, ctx, earlyConfigPath, options.locale);
           if (result?.configChanged) {
             await ctx.reload();
@@ -415,6 +449,10 @@ export default function mcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions 
           break;
         }
         case "setup": {
+          if (!supportsCustomOverlay(ctx)) {
+            ctx.ui.notify("/mcp setup 面板需要 TUI overlay。Headless：/mcp add --name=.. --command=..|--url=.. [--scope=user|project]", "warning");
+            return;
+          }
           const result = await openMcpSetup(state, pi, ctx, earlyConfigPath, "setup", options.locale);
           if (result?.configChanged) {
             await ctx.reload();
@@ -423,16 +461,13 @@ export default function mcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions 
           break;
         }
         case "manage":
-        case "manager": {
-          const result = await openMcpManager(state, pi, ctx, earlyConfigPath, options.locale);
-          if (result.configChanged) {
-            await ctx.reload();
-            return;
-          }
-          break;
-        }
+        case "manager":
         case "config":
         case "配置": {
+          if (!supportsCustomOverlay(ctx)) {
+            ctx.ui.notify("MCP manager 面板需要 TUI overlay。Headless：/mcp list|add|edit|delete|enable|disable（--field=value）", "warning");
+            return;
+          }
           const result = await openMcpManager(state, pi, ctx, earlyConfigPath, options.locale);
           if (result.configChanged) {
             await ctx.reload();
@@ -443,7 +478,8 @@ export default function mcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions 
         case "auth":
         case "login": {
           const serverName = targetServer;
-          if (!serverName && !ctx.hasUI) {
+          if (!serverName && !supportsCustomOverlay(ctx)) {
+            ctx.ui.notify("用法：/mcp auth <server>", "warning");
             return;
           }
           if (!serverName) {
@@ -465,7 +501,7 @@ export default function mcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions 
         case "status":
         case "":
         default:
-          if (ctx.hasUI) {
+          if (supportsCustomOverlay(ctx)) {
             const result = await openMcpManager(state, pi, ctx, earlyConfigPath, options.locale);
             if (result?.configChanged) {
               await ctx.reload();
@@ -496,7 +532,7 @@ export default function mcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions 
         regex: Type.Optional(Type.Boolean({ description: "Treat search as regex (default: substring match)" })),
         includeSchemas: Type.Optional(Type.Boolean({ description: "Include parameter schemas in search results (default: true)" })),
         server: Type.Optional(Type.String({ description: "Filter to specific server (also disambiguates tool calls)" })),
-        action: Type.Optional(Type.String({ description: "Action: 'ui-messages', 'auth-start', or 'auth-complete'" })),
+        action: Type.Optional(Type.String({ description: "Action: 'ui-messages', 'auth-start', 'auth-complete', 'mount', 'validate', or 'unmount'" })),
       }),
       renderResult: renderMcpProxyToolResult,
       async execute(_toolCallId: string, params: {
@@ -544,6 +580,15 @@ export default function mcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions 
           };
         }
 
+        if (params.action === "mount") {
+          return executeFabricMount(state, parsedArgs?.route ?? parsedArgs, signal);
+        }
+        if (params.action === "validate") {
+          return executeFabricValidate(state, parsedArgs?.mountId, parsedArgs?.routeRevision);
+        }
+        if (params.action === "unmount") {
+          return executeFabricUnmount(state, parsedArgs?.mountId);
+        }
         if (params.action === "ui-messages") {
           return executeUiMessages(state);
         }

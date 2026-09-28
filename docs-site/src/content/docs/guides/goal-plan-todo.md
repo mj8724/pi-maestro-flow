@@ -59,7 +59,7 @@ Goal 存在时，输入编辑器上方渲染 `goal-panel`：状态（ACTIVE / WA
 
 ### 切换方式
 
-`Alt+Shift+P` 或 `/plan` 切换 Plan/Act 模式。
+`Alt+Shift+P` 或 `/plan` 切换 Plan/Act 模式。`ask` / `plan-confirm` / `plan-editor` / `plan-review` 等交互工具支持取消透传：中止信号会沿权限提示与 teammate 交互中继向前传递，ask 按顺序执行。
 
 ```javascript
 plan-enter()                 // 进入计划模式，加载 current.md 草稿
@@ -68,11 +68,26 @@ plan-confirm()               // 提交，用户批准后恢复编辑
 plan-exit()                  // 放弃并返回
 ```
 
-> Plan 模式支持独立 Plan 模型：规划与执行可分别使用不同模型，见[模型路由与思考深度](/guides/model-routing)。
+> Plan 模式支持独立 Plan 模型：规划与执行可分别使用不同模型；Execute 或 Exit 会恢复进入 Plan 前的 Act 模型，并在确认界面显示模型切换。见[模型路由与思考深度](/guides/model-routing)。
+
+### plan-decompose — 批准后的分解（v0.22+）
+
+批准后对复杂工作，调用 `plan-decompose` 把已批准 Plan 转成执行计划。给定批准时的 handoff key，它返回一份自包含分解 prompt，由**当前主流程**（不委托子智能体）转成一份完整、拓扑有序的 Todo batch——这份 batch 本身就是执行计划与权威持久记录（简化版的 Maestro `decomposition.goals`，不另写 plan.json）。
+
+```javascript
+plan-decompose({ planHandoffKey: "<approved-handoff-key>" })
+// 返回分解 prompt → 主流程据此调用 todo({ action: "create", tasks: [...] }) 铺开 DAG
+```
+
+要点：
+
+- `planHandoffKey` 必须是批准时返回的精确 key；
+- 分解步骤不委托给 planner/decomposer/teammate，只由主流程自己产出；
+- 每条 task 的 `subject` 是结果标题（动词+对象），`blockedBy` 用同批下标表达依赖、形成 DAG。
 
 ## 3. todo — 任务管理
 
-7 个操作，支持纯文本上下文和可选的 Pi Skill 执行。
+8 个操作，支持纯文本上下文和可选的 Pi Skill 执行。
 
 ```javascript
 // 创建任务
@@ -85,25 +100,73 @@ todo({
   skills: [{ name: "quality-review", role: "primary", args: "--level deep" }]
 })
 
-// 更新状态
+// 首次激活调用者自己的下一个可运行任务
+todo({ action: "advance" })
+
+// 当前任务完成后立即完成并推进调用者自己的下一任务
+todo({ action: "advance", id: "abc123", summary: "已完成认证模块" })
+
+// 只完成当前任务，不激活下一项
 todo({ action: "update", id: "abc123", status: "completed", summary: "已完成认证模块" })
 
 // 列出任务
 todo({ action: "list", filter: { status: "pending" } })
 
-// 激活下一个待办任务，返回解析后的上下文
+// 兼容入口：仅激活下一个待办任务
 todo({ action: "next" })
 ```
 
 | 操作 | 说明 |
 |------|------|
-| `create` | 创建任务（subject 必填；支持 batch 一次性铺开整个计划） |
-| `update` | 更新状态/摘要/上下文/技能 |
+| `create` | 创建任务（subject 必填；支持 batch 一次性铺开整个计划，原子提交） |
+| `update` | 更新状态/摘要/上下文/技能；可只完成而不继续；`updates[]` 支持一次原子批量更新多项 |
+| `delete` | 删除单个任务（`id`）或原子批量删除（`ids[]`，不可与 `id` 同用） |
+| `advance` | 无活动任务时激活下一项；有活动任务时完成当前项并推进下一项 |
 | `list` | 按状态/成员过滤列出 |
 | `get` | 获取单个任务详情 |
 | `delete` | 删除任务 |
 | `clear` | 清除所有任务 |
-| `next` | 激活下一个可运行任务，返回解析后的上下文 |
+| `next` | 兼容操作：只激活下一个可运行任务，返回解析后的上下文 |
+
+`advance` 按调用 actor 隔离：它只能完成或激活分配给调用者的任务，但完成仍会全局解除跨角色依赖。一个逻辑目标需要多个角色时，使用一个父任务和多个分别分配的角色子任务，不让多个角色共同写一个 Todo 的终态。Canonical Workflow Session/Run 的镜像 Todo 仍由 Run lifecycle 驱动；同 generation mirror 对账会保留本地计时元数据与 skill 激活状态。
+
+任务携带 `resourceUris` 持久化资源引用（如 `agent://<publication-id>`）与计时元数据（开始/完成时间、耗时）；todo 结果渲染为任务卡片并附耗时图，可在 Cockpit 状态堆栈中查看。
+
+`handoff` 可持久化最多 3 条有序 `nextSteps`，并为后续阶段标注文件加载价值：`required`、`conditional`（必须带 `when`）、`skip` 或 `unknown`。它属于任务状态，不是临时聊天摘要：
+
+```javascript
+todo({
+  action: "advance",
+  id: "abc123",
+  summary: "实现阶段完成并通过聚焦测试",
+  handoff: {
+    nextSteps: ["运行集成测试并核对输出"],
+    files: [{
+      path: "src/auth.ts",
+      value: "conditional",
+      reason: "仅在集成测试失败时排查认证边界",
+      when: "测试报告认证失败"
+    }]
+  }
+})
+```
+
+### Todo 阶段切换到 New Context
+
+启用 `compaction.newContext.enabled` 后，completion-form `advance` 可通过 `transition: "new_context"` 在任务提交后调度确定性上下文重置：
+
+```javascript
+todo({
+  action: "advance",
+  id: "abc123",
+  summary: "实现阶段完成并通过聚焦测试",
+  resourceUris: ["agent://<publication-id>"],
+  handoff: { nextSteps: ["加载集成证据并继续下一阶段"] },
+  transition: "new_context"
+})
+```
+
+只在当前阶段已经完整持久化、下一阶段弱耦合时使用；普通 token 压力仍由 automatic compact 处理。完整决策表、recovery capsule 和失败语义见 [New Context 确定性上下文重置](/guides/new-context)。
 
 ### 批量创建（DAG 依赖）
 
@@ -122,7 +185,7 @@ todo({
 
 ### 绑定给 Teammate 执行（v0.16.0+）
 
-todo 任务可通过 `tasks[].todo` 绑定给被派发的 Agent（`teammate` 工具）：Agent 接管归属并自动激活首个可运行任务，完成后自动推进队列（详见 [并行多智能体调度](/guides/teammate-dispatch)）。
+todo 任务可通过 `tasks[].todo` 绑定给被派发的 Agent（`teammate` 工具）：Agent 接管归属并自动激活首个可运行任务；每项完成时由该 Agent 立即调用 actor-scoped `advance` 推进自己的队列（详见 [并行多智能体调度](/guides/teammate-dispatch)）。
 
 ## 4. run-control — Maestro CLI 透传壳
 
@@ -145,6 +208,7 @@ run-control({ argv: ["run", "edit", "quality-review", "--after", "current"] })
 
 ## 下一步
 
+- [New Context 确定性上下文重置](/guides/new-context) — Todo 阶段边界的确定性 reset
 - [并行多智能体调度](/guides/teammate-dispatch) — 与 todo 配合的执行引擎
 - [权限系统](/guides/permissions) — Plan 模式与权限的关系
 - [知识系统](/guides/knowledge) — 目标驱动的知识沉淀

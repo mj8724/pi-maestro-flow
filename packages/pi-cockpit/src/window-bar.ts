@@ -3,24 +3,23 @@ import { truncateToWidth, type TUI } from "@earendil-works/pi-tui";
 import type { CockpitEndpoint } from "./endpoint-store.ts";
 import { isMonitorControlEndpoint } from "./endpoint-store.ts";
 import type { SessionUiState } from "./session-ui-state.ts";
-import { assignedAgentColor, renderSessionBarLine } from "./agent-bar.ts";
+import { assignedAgentColor, renderSessionBarLine, type SessionBarHintValue } from "./agent-bar.ts";
 import { tuiT } from "./tui-i18n.ts";
 import { formatUnreadCount, renderSessionTabLine, type SessionTab } from "./session-tabs.ts";
+import { ownerDisplayToken } from "./window-autocomplete.ts";
 
 export interface WindowBarDeps {
 	getWindows: () => readonly CockpitEndpoint[];
 	getState: () => SessionUiState;
-	getMonitoredEndpointIds: () => readonly string[];
-	getShortcutHint?: () => string | undefined;
+	getShortcutHint?: () => SessionBarHintValue | undefined;
 }
 
 export interface WindowBarRenderOptions {
-	shortcutHint?: string;
+	shortcutHint?: SessionBarHintValue;
 }
 
 interface WindowTab extends SessionTab {
 	endpoint: CockpitEndpoint;
-	monitored: boolean;
 }
 
 export function windowSessionColor(endpoint: CockpitEndpoint): ThemeColor {
@@ -36,9 +35,10 @@ function renderTab(tab: WindowTab, selected: boolean, theme: Theme): string {
 	const color = selected ? "accent" : windowSessionColor(tab.endpoint);
 	const marker = isMonitorControlEndpoint(tab.endpoint)
 		? theme.fg("accent", "◆")
-		: tab.monitored ? theme.fg("success", "●") : theme.fg("muted", "○");
+		: theme.fg("muted", "○");
 	const unread = (tab.unread ?? 0) > 0 ? theme.fg("warning", ` ${formatUnreadCount(tab.unread ?? 0)}`) : "";
-	const label = `#${tab.label}`;
+	const ownerId = tab.endpoint.registryEndpoint?.ownerId;
+	const label = `#${ownerId ? ownerDisplayToken(tab.label, ownerId) : tab.label}`;
 	return selected
 		? `${marker} ${theme.fg(color, theme.bold(`▸ ${label}`))}${unread}`
 		: `${marker} ${theme.fg(color, label)}${unread}`;
@@ -47,22 +47,19 @@ function renderTab(tab: WindowTab, selected: boolean, theme: Theme): string {
 export function renderWindowBar(
 	windows: readonly CockpitEndpoint[],
 	state: SessionUiState,
-	monitoredEndpointIds: readonly string[],
 	width: number,
 	theme: Theme,
 	options: WindowBarRenderOptions = {},
 ): string[] {
-	const monitored = new Set(monitoredEndpointIds);
 	const tabs: WindowTab[] = windows.map((endpoint) => ({
 		id: endpoint.id,
 		label: endpoint.label,
 		ordinal: endpoint.ordinal,
 		unread: state.endpoint(endpoint.id).unread,
 		endpoint,
-		monitored: monitored.has(endpoint.id),
 	}));
 	if (tabs.length === 0) {
-		return [truncateToWidth(theme.fg("muted", tuiT("window.empty")), Math.max(1, width), "…")];
+		return [truncateToWidth(theme.fg("muted", tuiT("window.empty")), Math.max(1, width - 1), "…")];
 	}
 	return [renderSessionBarLine(
 		(availableWidth) => renderSessionTabLine(tabs, availableWidth, {
@@ -78,11 +75,10 @@ export function renderWindowBar(
 
 export function makeWindowBarWidget(deps: WindowBarDeps) {
 	return (_tui: TUI, theme: Theme) => ({
-		render(width: number): string[] {
+			render(width: number): string[] {
 			return renderWindowBar(
 				deps.getWindows(),
 				deps.getState(),
-				deps.getMonitoredEndpointIds(),
 				width,
 				theme,
 				{ shortcutHint: deps.getShortcutHint?.() },

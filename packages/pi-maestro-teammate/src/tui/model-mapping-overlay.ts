@@ -42,6 +42,7 @@ import {
   saveProjectFallbackMapping,
   setDefaultGlobalModelRoutingProfile,
   setGlobalAskBeforeDispatch,
+  setGlobalSmartMode,
   setProjectActiveModelRoutingProfile,
   setProjectModelRoutingOverridesEnabled,
   type ModelRoutingConfig,
@@ -50,6 +51,7 @@ import {
   type ModelRoutingRules,
   type ModelRoutingState,
   type ModelRoutingTypeMeta,
+  type TeammateSmartMode,
   type TeammateTaskType,
 } from "../models/model-routing.ts";
 import { TEAMMATE_THINKING_LEVELS, type TeammateThinkingLevel } from "../shared/thinking.ts";
@@ -78,6 +80,7 @@ import {
   wizardLegacyUpgrade,
   wizardRemoteHost,
   wizardRemoteTarget,
+  wizardRemoteWorkspace,
   type WizardUi,
 } from "./connection-wizards.ts";
 import {
@@ -115,6 +118,8 @@ export interface TeammateControlCenterOptions {
   agents?: readonly AgentConfig[];
   activeAgents?: readonly ControlCenterActiveAgent[];
   modelHealth?: readonly ModelCircuitSnapshot[];
+  /** Tab shown when the Control Center first opens. */
+  initialTab?: ControlCenterTab;
   onOpenAgent?: (correlationId: string) => Promise<void>;
   /** Remote configuration state for the Connections tab. */
   remoteState?: RemoteConfigState;
@@ -324,6 +329,7 @@ function stateFromLegacyConfig(config?: LegacyControlCenterConfig): ModelRouting
       projectOverridesEnabled: config?.projectOverridesEnabled ?? false,
       ...rulesFromProfile(profile),
     },
+    smartMode: "off",
     askBeforeDispatch: false,
     requestedProfile: profileId,
   };
@@ -425,7 +431,6 @@ export class TeammateControlCenter implements Component, Focusable {
       ...Object.keys(activeProfile.fallbackMappings ?? {}),
       ...Object.keys(activeProfile.thinkingLevels),
       ...Object.keys(activeProfile.typeMeta ?? {}),
-      ...Object.values(activeProfile.roleMappings ?? {}).flatMap((rules) => rules?.taskType ? [rules.taskType] : []),
     ];
     this.taskTypes = [...new Set([...discoveredTaskTypes, ...profileTaskTypes])];
     this.activeAgents = [...params.activeAgents].sort((left, right) =>
@@ -594,10 +599,6 @@ export class TeammateControlCenter implements Component, Focusable {
       this.activateRoleCircuitSelection();
       return;
     }
-    if (matchesKey(data, Key.ctrl("t")) && this.tab === "roles") {
-      this.activateRoleTypeSelection();
-      return;
-    }
     if (matchesKey(data, Key.ctrl("n")) && this.tab === "routing") {
       this.startCustomTypeInput();
       return;
@@ -612,6 +613,10 @@ export class TeammateControlCenter implements Component, Focusable {
     }
     if (matchesKey(data, Key.ctrl("a")) && this.tab === "routing") {
       this.toggleAskBeforeDispatch();
+      return;
+    }
+    if (matchesKey(data, Key.ctrl("s")) && this.tab === "routing") {
+      this.toggleSmartMode();
       return;
     }
     const input = printableInput(data);
@@ -804,42 +809,18 @@ export class TeammateControlCenter implements Component, Focusable {
     const taskType = this.modelTaskType;
     if (role) {
       const rules = this.roleRules(role);
-      const agent = this.agents.find((candidate) => candidate.name === role);
-      const assignedType = rules?.taskType ?? agent?.taskType;
-      const typeModel = assignedType ? this.config.mappings[assignedType] : undefined;
       return [
-        {
-          value: "type",
-          label: this.t("model.setting.type"),
-          detail: assignedType
-            ? `${assignedType}${typeModel
-                ? ` · ${this.t("model.route.routesTo", { model: typeModel })}`
-                : ` · ${this.t("model.route.notPinned")}`}`
-            : this.t("model.route.frontmatter"),
-          active: Boolean(rules?.taskType),
-          unavailable: false,
-        },
         {
           value: "model",
           label: this.t("model.setting.modelOverride"),
-          detail: rules?.model
-            ? `${rules.model}${assignedType && typeModel ? ` · ${this.t("model.route.behindType", { type: assignedType })}` : ""}`
-            : assignedType && typeModel
-              ? this.t("model.route.inheritType", { value: typeModel })
-              : this.t("model.route.inheritModel"),
+          detail: rules?.model ?? this.t("model.route.inheritModel"),
           active: Boolean(rules?.model),
           unavailable: false,
         },
         {
           value: "thinking",
           label: this.t("model.setting.thinkingOverride"),
-          detail: rules?.thinking
-            ? `${rules.thinking}${assignedType && this.config.thinkingLevels[assignedType]
-                ? ` · ${this.t("model.route.behindType", { type: assignedType })}`
-                : ""}`
-            : assignedType && this.config.thinkingLevels[assignedType]
-              ? this.t("model.route.inheritType", { value: this.config.thinkingLevels[assignedType]! })
-              : this.t("model.route.inheritThinking"),
+          detail: rules?.thinking ?? this.t("model.route.inheritThinking"),
           active: Boolean(rules?.thinking),
           unavailable: false,
         },
@@ -847,12 +828,8 @@ export class TeammateControlCenter implements Component, Focusable {
           value: "fallback",
           label: this.t("model.setting.fallbackOverride"),
           detail: rules?.fallbackModels?.length
-            ? `${rules.fallbackModels.join(" → ")}${assignedType && this.config.fallbackMappings?.[assignedType]?.length
-                ? ` · ${this.t("model.route.behindType", { type: assignedType })}`
-                : ""}`
-            : assignedType && this.config.fallbackMappings?.[assignedType]?.length
-              ? this.t("model.route.inheritType", { value: this.config.fallbackMappings[assignedType]!.join(" → ") })
-              : this.t("common.none"),
+            ? rules.fallbackModels.join(" → ")
+            : this.t("common.none"),
           active: Boolean(rules?.fallbackModels?.length),
           unavailable: false,
         },
@@ -866,7 +843,6 @@ export class TeammateControlCenter implements Component, Focusable {
       ];
     }
     if (!taskType) return [];
-    const assignedRoles = this.assignedRoles(taskType);
     const keywords = this.config.typeMeta?.[taskType]?.keywords ?? [];
     return [
       {
@@ -890,15 +866,6 @@ export class TeammateControlCenter implements Component, Focusable {
           ? this.config.fallbackMappings[taskType]!.join(" → ")
           : this.t("common.none"),
         active: Boolean(this.config.fallbackMappings?.[taskType]?.length),
-        unavailable: false,
-      },
-      {
-        value: "roles",
-        label: this.t("model.setting.roles"),
-        detail: assignedRoles.length > 0
-          ? assignedRoles.map((name) => `@${name}`).join(", ")
-          : this.t("model.route.noneAssigned"),
-        active: assignedRoles.length > 0,
         unavailable: false,
       },
       {
@@ -1538,19 +1505,11 @@ export class TeammateControlCenter implements Component, Focusable {
         if (this.config.fallbackMappings) delete this.config.fallbackMappings[taskType];
         if (this.config.thinkingLevels) delete this.config.thinkingLevels[taskType];
         if (this.config.typeMeta) delete this.config.typeMeta[taskType];
-        if (this.config.roleMappings) {
-          for (const [role, rules] of Object.entries(this.config.roleMappings)) {
-            if (rules?.taskType === taskType) this.config.roleMappings[role] = { ...rules, taskType: null };
-          }
-        }
-        const declaredByAgent = this.agents.some((agent) => agent.taskType === taskType);
         this.refreshTaskTypes();
         this.selected.routing = clampIndex(this.selected.routing, this.filteredTaskTypes().length);
         this.saving = false;
         this.statusTone = "success";
-        this.statusText = declaredByAgent
-          ? this.t("model.resetType", { type: taskType })
-          : this.t("model.deletedType", { type: taskType });
+        this.statusText = this.t("model.deletedType", { type: taskType });
         this.params.requestRender();
       } catch (error) {
         this.saving = false;
@@ -1819,7 +1778,7 @@ export class TeammateControlCenter implements Component, Focusable {
     return this.agents.filter((agent) => {
       const rules = this.roleRules(agent.name);
       const circuit = rules?.circuit;
-      return `${agent.name} ${agent.description} ${agent.source} ${agent.taskType ?? ""} ${agent.model ?? ""} ${rules?.taskType ?? ""} ${rules?.model ?? ""} ${(rules?.fallbackModels ?? []).join(" ")} ${rules?.thinking ?? ""} ${circuit ? `${circuit.threshold ?? CIRCUIT_DEFAULT_THRESHOLD} ${Math.round((circuit.cooldownMs ?? CIRCUIT_DEFAULT_COOLDOWN_MS) / 1000)}` : ""} ${(agent.tools ?? []).join(" ")}`
+      return `${agent.name} ${agent.description} ${agent.source} ${agent.model ?? ""} ${rules?.model ?? ""} ${(rules?.fallbackModels ?? []).join(" ")} ${rules?.thinking ?? ""} ${circuit ? `${circuit.threshold ?? CIRCUIT_DEFAULT_THRESHOLD} ${Math.round((circuit.cooldownMs ?? CIRCUIT_DEFAULT_COOLDOWN_MS) / 1000)}` : ""} ${(agent.tools ?? []).join(" ")}`
         .toLowerCase()
         .includes(query);
     });
@@ -2053,12 +2012,13 @@ export class TeammateControlCenter implements Component, Focusable {
     rows.push(this.filterLine(inner, this.queries[this.tab], items.length));
     rows.push(this.params.theme.fg("dim", "─".repeat(inner)));
     if (this.tab === "routing") {
+      rows.push(this.smartToggleLine(inner));
       rows.push(this.askToggleLine(inner));
       rows.push(this.params.theme.fg("dim", "─".repeat(inner)));
     }
 
     const terminalRows = Math.max(14, process.stdout?.rows ?? 30);
-    const listRows = Math.max(4, Math.min(10, terminalRows - 12));
+    const listRows = Math.max(4, Math.min(10, terminalRows - 12 - (this.tab === "routing" ? 1 : 0)));
     const list = this.renderListRows(items, listRows, width >= 76 ? Math.max(28, Math.floor(inner * 0.43)) : inner);
     const detail = this.detailLines(width >= 76 ? inner - Math.max(28, Math.floor(inner * 0.43)) - 1 : inner);
 
@@ -2212,11 +2172,8 @@ export class TeammateControlCenter implements Component, Focusable {
     if (this.tab === "roles") {
       const agent = item as AgentConfig;
       const roleRules = this.roleRules(agent.name);
-      const taskType = roleRules?.taskType ?? agent.taskType;
-      const typeModel = taskType ? this.config.mappings[taskType] : undefined;
-      const model = typeModel ?? roleRules?.model ?? agent.model;
-      const route = [taskType, model].filter(Boolean).map(displayText).join(" → ");
-      const suffix = route ? ` · ${route}` : "";
+      const model = roleRules?.model ?? agent.model;
+      const suffix = model ? ` · ${displayText(model)}` : "";
       return truncateToWidth(`${prefix} @${this.params.theme.bold(displayText(agent.name))} ${this.params.theme.fg("dim", `[${displayText(agent.source)}]${suffix}`)}`, width, "…");
     }
     const agent = item as ControlCenterActiveAgent;
@@ -2282,15 +2239,9 @@ export class TeammateControlCenter implements Component, Focusable {
       }
       const meta = this.taskTypeMeta(taskType);
       const mapping = this.config.mappings[taskType] ?? this.t("model.route.autoMain");
-      const assignedRoles = this.assignedRoles(taskType);
       lines.push(this.params.theme.bold(displayText(meta.label)));
       lines.push(this.params.theme.fg("muted", this.t("model.suggestedRoles", {
         roles: displayText(meta.roles),
-      })));
-      lines.push(this.params.theme.fg("dim", this.t("model.assignedRoles", {
-        roles: assignedRoles.length > 0
-          ? assignedRoles.map((name) => `@${displayText(name)}`).join(", ")
-          : this.t("common.none"),
       })));
       lines.push(...wrapTextWithAnsi(displayText(meta.description), Math.max(1, width)).slice(0, 3));
       lines.push(this.params.theme.fg("dim", this.t("model.modelValue", { model: displayText(mapping) })));
@@ -2319,10 +2270,7 @@ export class TeammateControlCenter implements Component, Focusable {
         profile: displayText(this.config.profileName),
       })));
       if (!(TEAMMATE_TASK_TYPES as readonly string[]).includes(taskType)) {
-        const declaredByAgent = this.agents.some((agent) => agent.taskType === taskType);
-        lines.push(this.params.theme.fg("dim", declaredByAgent
-          ? this.t("model.agentDeclared")
-          : this.t("model.customTypeDelete")));
+        lines.push(this.params.theme.fg("dim", this.t("model.customTypeDelete")));
       }
       lines.push(this.params.theme.fg("dim", this.t("model.editKeywords")));
       if (this.state.project.applyOverrides) {
@@ -2334,36 +2282,25 @@ export class TeammateControlCenter implements Component, Focusable {
       lines.push(`@${this.params.theme.bold(displayText(agent.name))} ${this.params.theme.fg("dim", `[${displayText(agent.source)}]`)}`);
       lines.push(...wrapTextWithAnsi(normalizedText(displayText(agent.description)), Math.max(1, width)).slice(0, 3));
       const roleRules = this.roleRules(agent.name);
-      const assignedType = roleRules?.taskType ?? agent.taskType;
-      const typeModel = assignedType ? this.config.mappings[assignedType] : undefined;
-      const typeFallbacks = assignedType ? this.config.fallbackMappings?.[assignedType] : undefined;
-      const typeThinking = assignedType ? this.config.thinkingLevels[assignedType] : undefined;
-      const effectiveModel = typeModel ?? roleRules?.model ?? agent.model;
-      const effectiveFallbacks = typeFallbacks ?? roleRules?.fallbackModels;
-      const effectiveThinking = typeThinking ?? roleRules?.thinking ?? agent.thinking;
-      const modelSource = typeModel
-        ? this.t("model.source.type", { type: assignedType! })
-        : roleRules?.model
-          ? this.t("model.source.roleOverride")
-          : agent.model
-            ? this.t("model.source.frontmatter")
-            : this.t("model.source.runtime");
-      const fallbackSource = typeFallbacks
-        ? this.t("model.source.type", { type: assignedType! })
-        : roleRules?.fallbackModels
-          ? this.t("model.source.roleOverride")
+      const effectiveModel = roleRules?.model ?? agent.model;
+      const effectiveFallbacks = roleRules?.fallbackModels ?? agent.fallbackModels;
+      const effectiveThinking = roleRules?.thinking ?? agent.thinking;
+      const modelSource = roleRules?.model
+        ? this.t("model.source.roleOverride")
+        : agent.model
+          ? this.t("model.source.frontmatter")
+          : this.t("model.source.runtime");
+      const fallbackSource = roleRules?.fallbackModels
+        ? this.t("model.source.roleOverride")
+        : agent.fallbackModels
+          ? this.t("model.source.frontmatter")
           : this.t("common.none");
-      const thinkingSource = typeThinking
-        ? this.t("model.source.type", { type: assignedType! })
-        : roleRules?.thinking
-          ? this.t("model.source.roleOverride")
-          : agent.thinking
-            ? this.t("model.source.frontmatter")
-            : this.t("model.source.piDefault");
+      const thinkingSource = roleRules?.thinking
+        ? this.t("model.source.roleOverride")
+        : agent.thinking
+          ? this.t("model.source.frontmatter")
+          : this.t("model.source.piDefault");
       const modelForCircuit = effectiveModel;
-      lines.push(this.params.theme.fg("dim", this.t("model.typeValue", {
-        type: displayText(assignedType ?? this.t("model.unassignedInferred")),
-      })));
       lines.push(this.params.theme.fg("dim", this.t("model.effectiveModel", {
         model: displayText(effectiveModel ?? this.t("model.autoRouted")),
         source: displayText(modelSource),
@@ -2478,6 +2415,41 @@ export class TeammateControlCenter implements Component, Focusable {
 
   private statusLine(width: number): string {
     return truncateToWidth(this.params.theme.fg(this.statusTone, displayText(this.statusText)), width, "…");
+  }
+
+  /** Routing tab toggle row: require the root agent to consult model-availability. */
+  private smartToggleLine(width: number): string {
+    const mode = this.state.smartMode;
+    const check = mode === "off"
+      ? this.params.theme.fg("dim", " ")
+      : this.params.theme.fg("success", "✓");
+    const label = this.t(`model.smartMode.${mode}` as TuiTranslationKey);
+    const hint = this.params.theme.fg("dim", this.t("model.smartToggleHint"));
+    return truncateToWidth(`${check} ${label} ${hint}`, width, "…");
+  }
+
+  private toggleSmartMode(): void {
+    if (this.params.readOnly) {
+      this.params.close({ kind: "reload", tab: this.tab });
+      return;
+    }
+    const modes: readonly TeammateSmartMode[] = ["off", "economy", "balanced", "sota"];
+    const current = modes.indexOf(this.state.smartMode);
+    const mode = modes[(current + 1) % modes.length] ?? "off";
+    try {
+      setGlobalSmartMode(mode, this.params.globalFilePath);
+      this.state.smartMode = mode;
+      this.statusTone = "success";
+      this.statusText = this.t("model.smartModeChanged", {
+        mode: this.t(`model.smartModeName.${mode}` as TuiTranslationKey),
+      });
+    } catch (error) {
+      this.statusTone = "error";
+      this.statusText = this.t("model.saveFailed", {
+        message: displayText(error instanceof Error ? error.message : String(error)),
+      });
+    }
+    this.params.requestRender();
   }
 
   /** Routing tab toggle row: ask the user to pick model provider before dispatch. */
@@ -2726,7 +2698,7 @@ export async function showModelMappingOverlay(
       message: displayText(error instanceof Error ? error.message : String(error)),
     }), "error");
   }
-  let initialTab: ControlCenterTab = "routing";
+  let initialTab: ControlCenterTab = options.initialTab ?? "routing";
   let initialProfileId: string | undefined;
   let initialProfileQuery = "";
   let initialStatusText = "";
@@ -3049,8 +3021,11 @@ const REMOTE_ACTION_KINDS = new Set([
   "remote-edit-host",
   "remote-new-target",
   "remote-edit-target",
+  "remote-new-workspace",
+  "remote-edit-workspace",
   "remote-delete-host",
   "remote-delete-target",
+  "remote-delete-workspace",
 ]);
 
 function isRemotePaneAction(action: ControlCenterAction): action is RemotePaneAction {
@@ -3064,6 +3039,7 @@ function remoteScopeStores(state: RemoteConfigState, scope: RemotePaneScope) {
         version: state.global.version,
         hosts: { ...state.global.hosts },
         targets: { ...state.global.targets },
+        workspaces: { ...state.global.workspaces },
       },
       project: state.project,
     };
@@ -3074,6 +3050,7 @@ function remoteScopeStores(state: RemoteConfigState, scope: RemotePaneScope) {
       version: state.project.version,
       hosts: { ...state.project.hosts },
       targets: { ...state.project.targets },
+      workspaces: { ...state.project.workspaces },
     },
   };
 }
@@ -3084,6 +3061,10 @@ function findHostInState(state: RemoteConfigState, hostId: string) {
 
 function findTargetInState(state: RemoteConfigState, targetId: string) {
   return state.global.targets[targetId] ?? (state.project.targets[targetId] ?? undefined);
+}
+
+function findWorkspaceInState(state: RemoteConfigState, workspaceRef: string) {
+  return state.global.workspaces[workspaceRef] ?? (state.project.workspaces[workspaceRef] ?? undefined);
 }
 
 function wizardUi(ctx: ExtensionContext, t: TuiTranslator): WizardUi {
@@ -3184,6 +3165,24 @@ async function handleConnectionPaneAction(
         });
         return { ...outcome, reloadCatalog: false };
       }
+      case "remote-new-workspace":
+      case "remote-edit-workspace": {
+        if (!state) return unavailableRemoteState(t);
+        const workspaceRef = action.kind === "remote-edit-workspace" ? action.workspaceRef : undefined;
+        const outcome = await wizardRemoteWorkspace(ui, {
+          state,
+          scope: action.scope,
+          cwd: ctx.cwd,
+          globalFilePath: options.globalFilePath,
+          ...(workspaceRef === undefined
+            ? {}
+            : { workspaceRef, current: findWorkspaceInState(state, workspaceRef) }),
+          persist: (cwd, expected, next, globalFilePath) => {
+            replaceRemoteConfigStores(cwd, expected, next, globalFilePath);
+          },
+        });
+        return { ...outcome, reloadCatalog: false };
+      }
       case "remote-delete-host": {
         if (!state) return unavailableRemoteState(t);
         const confirmed = await ctx.ui.confirm(t("remote.deleteHostTitle", { id: displayText(action.hostId) }), "");
@@ -3210,6 +3209,23 @@ async function handleConnectionPaneAction(
         return {
           ok: true,
           message: t("remote.targetDeleted", { id: displayText(action.targetId) }),
+          reloadRemote: true,
+          reloadCatalog: false,
+        };
+      }
+      case "remote-delete-workspace": {
+        if (!state) return unavailableRemoteState(t);
+        const confirmed = await ctx.ui.confirm(t("remote.deleteWorkspaceTitle", {
+          workspace: displayText(action.workspaceRef),
+        }), "");
+        if (!confirmed) return { ok: true, message: "", reloadRemote: false, reloadCatalog: false };
+        const stores = remoteScopeStores(state, action.scope);
+        if (action.scope === "project") stores.project.workspaces[action.workspaceRef] = null;
+        else delete stores.global.workspaces[action.workspaceRef];
+        await persistRemoteStores(ctx, options, state, stores);
+        return {
+          ok: true,
+          message: t("remote.workspaceDeleted", { workspace: displayText(action.workspaceRef) }),
           reloadRemote: true,
           reloadCatalog: false,
         };
@@ -3250,8 +3266,18 @@ async function persistRemoteStores(
   stores: { global: RemoteConfigState["global"]; project: RemoteConfigState["project"] },
 ): Promise<void> {
   const expected = {
-    global: { ...state.global, hosts: { ...state.global.hosts }, targets: { ...state.global.targets } },
-    project: { ...state.project, hosts: { ...state.project.hosts }, targets: { ...state.project.targets } },
+    global: {
+      ...state.global,
+      hosts: { ...state.global.hosts },
+      targets: { ...state.global.targets },
+      workspaces: { ...state.global.workspaces },
+    },
+    project: {
+      ...state.project,
+      hosts: { ...state.project.hosts },
+      targets: { ...state.project.targets },
+      workspaces: { ...state.project.workspaces },
+    },
   };
   replaceRemoteConfigStores(ctx.cwd, expected, stores, options?.globalFilePath);
 }

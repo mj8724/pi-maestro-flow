@@ -5,6 +5,10 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import {
+  isNewContextCompactionEnabled,
+  NEW_CONTEXT_DISABLED_MESSAGE,
+} from "../compaction/compaction-settings.ts";
 import { getActiveGoal, getGoalById, switchCurrentGoal } from "./goal.ts";
 import { TodoSkillLoader } from "../skills/skill-loader.ts";
 import type { TodoSkillBinding } from "../skills/skill-composer.ts";
@@ -19,7 +23,22 @@ import {
   type TodoMirrorTaskSpec,
   type TodoTaskOrigin,
 } from "../session/types.ts";
-import type { TodoUpdateField } from "./todo-contract.ts";
+import {
+  appendTodoResourceUris,
+  cloneTodoHandoff,
+  normalizeTodoHandoff,
+  normalizeTodoResourceUris,
+  TODO_GET_FIELDS,
+  TODO_GET_DEFAULT_LIMIT,
+  TODO_GET_MAX_LIMIT,
+  TODO_LIST_DEFAULT_LIMIT,
+  TODO_LIST_MAX_LIMIT,
+  type TodoGetField,
+  type TodoAdvanceTransition,
+  type TodoHandoff,
+  type TodoHandoffInput,
+  type TodoUpdateField,
+} from "./todo-contract.ts";
 import {
   TODO_STATE_VERSION,
   assertTodoGeneration,
@@ -76,6 +95,8 @@ export interface TodoTask {
   blockedBy: string[];
   context?: string;
   skills: TodoSkillBinding[];
+  resourceUris: string[];
+  handoff?: TodoHandoff;
   skillActivation?: SkillActivationMetadata;
   summary?: string;
   origin?: TodoTaskOrigin;
@@ -85,6 +106,9 @@ export interface TodoTask {
   assignee: TodoActorRef;
   createdAt: number;
   updatedAt: number;
+  activeStartedAt?: number;
+  activeDurationMs?: number;
+  completedAt?: number;
 }
 
 export interface TodoBatchSpec {
@@ -92,13 +116,15 @@ export interface TodoBatchSpec {
   description?: string;
   context?: string;
   skills?: TodoSkillBinding[];
+  resourceUris?: string[];
+  handoff?: TodoHandoffInput;
   assignee?: string;
   blockedBy?: number[];
   goalId?: string;
 }
 
-export interface TodoParams {
-  action: "create" | "update" | "list" | "get" | "delete" | "clear" | "next";
+export interface TodoUpdateSpec {
+  id: string;
   subject?: string;
   description?: string;
   status?: TaskStatus;
@@ -106,8 +132,32 @@ export interface TodoParams {
   context?: string;
   skills?: TodoSkillBinding[] | null;
   summary?: string;
+  resourceUris?: string[];
+  handoff?: TodoHandoffInput;
+  updateFields?: TodoUpdateField[];
+  assignee?: string;
+  goalId?: string;
+}
+
+export interface TodoParams {
+  action: "create" | "update" | "list" | "get" | "delete" | "clear" | "next" | "advance";
+  subject?: string;
+  description?: string;
+  status?: TaskStatus;
+  blockedBy?: string[];
+  context?: string;
+  skills?: TodoSkillBinding[] | null;
+  summary?: string;
+  resourceUris?: string[];
+  handoff?: TodoHandoffInput;
+  transition?: TodoAdvanceTransition;
   updateFields?: TodoUpdateField[];
   id?: string;
+  field?: TodoGetField;
+  offset?: number;
+  limit?: number;
+  ids?: string[];
+  updates?: TodoUpdateSpec[];
   assignee?: string;
   tasks?: TodoBatchSpec[];
   filter?: { status?: TaskStatus; memberId?: string };
@@ -126,11 +176,23 @@ export interface TodoTaskSnapshot {
   id: string;
   subject: string;
   status: TaskStatus;
+  assignee: TodoActorRef;
+  blockedBy?: string[];
+  summary?: string;
+  durationMs?: number;
+  completedAt?: number;
 }
 
 export interface TodoResultDetails {
   action: string;
   tasks: TodoTaskSnapshot[];
+  displayTaskIds?: string[];
+  /** Request-only transition receipt emitted after a successful completion-form advance or active update. */
+  transition?: TodoAdvanceTransition;
+  /** Extension scheduler outcome; never persisted in Todo state. */
+  contextTransition?: "scheduled" | "coalesced" | "failed";
+  contextTransitionRequestId?: number;
+  contextTransitionError?: string;
   error?: string;
 }
 
@@ -162,10 +224,13 @@ export interface TodoContext {
 // ---------------------------------------------------------------------------
 
 let tasks: Map<string, TodoTask> = new Map();
-let nextTaskId = 0;
+// Task ids are user-facing sequence numbers, so they start at 1 ("#1" is the first task).
+let nextTaskId = 1;
 let knownActors: Map<string, TodoActorRef> = new Map([[ROOT_TODO_ACTOR.id, ROOT_TODO_ACTOR]]);
+let unavailableTodoActorIds = new Set<string>();
 let extensionApi: ExtensionAPI | undefined;
 let onTodoStateChanged: (() => void) | undefined;
+const todoStateChangeSubscribers = new Set<() => void>();
 let skillLoader: TodoSkillLoader | undefined;
 let skillRuntime: SkillRuntime | undefined;
 let activeSkillSnapshots: Map<string, SkillActivation> = new Map();
@@ -207,8 +272,10 @@ export function onSessionStart(ctx: TodoContext): void {
   activeSkillSnapshots = new Map();
   runSkillInjection = undefined;
   tasks = loadTasksFromSession(ctx);
+  syncTodoRevision();
   syncTaskIdCounter();
   knownActors = new Map([[ROOT_TODO_ACTOR.id, cloneActor(ROOT_TODO_ACTOR)]]);
+  unavailableTodoActorIds = new Set<string>();
   for (const task of tasks.values()) {
     rememberActor(task.createdBy);
     rememberActor(task.assignee);
@@ -223,8 +290,9 @@ export function onSessionShutdown(ctx: TodoContext): void {
   todoSessionLoaded = false;
   todoMutationQueue = Promise.resolve();
   tasks.clear();
-  nextTaskId = 0;
+  nextTaskId = 1;
   knownActors = new Map([[ROOT_TODO_ACTOR.id, cloneActor(ROOT_TODO_ACTOR)]]);
+  unavailableTodoActorIds = new Set<string>();
   skillLoader = undefined;
   skillRuntime = undefined;
   activeSkillSnapshots.clear();
@@ -268,6 +336,13 @@ export function getTodoActors(): TodoActorRef[] {
 
 export function registerTodoActor(actor: TodoActorRef): void {
   rememberActor(actor);
+  unavailableTodoActorIds.delete(actor.id);
+}
+
+export function recordTodoActorCompletion(actor: TodoActorRef, wakeable: boolean): void {
+  rememberActor(actor);
+  if (wakeable) unavailableTodoActorIds.delete(actor.id);
+  else unavailableTodoActorIds.add(actor.id);
 }
 
 export function formatTodoActorSelector(
@@ -351,6 +426,10 @@ export function reconcileMirrorTasks(
       status: blockedBy.length > 0 && spec.status === "pending" ? "blocked" : spec.status,
       blockedBy,
       ...(spec.context ? { context: spec.context } : {}),
+      // Workflow mirrors do not own completion resources or handoff annotations;
+      // preserve local values already attached to an existing mirror task.
+      resourceUris: existing?.resourceUris ? [...existing.resourceUris] : [],
+      ...(existing?.handoff ? { handoff: cloneTodoHandoff(existing.handoff) } : {}),
       skills: spec.skills.map((skill) => ({ ...skill })),
       ...(spec.summary ? { summary: spec.summary } : {}),
       origin,
@@ -358,6 +437,15 @@ export function reconcileMirrorTasks(
       assignee: cloneActor(ROOT_TODO_ACTOR),
       createdAt: existing?.createdAt ?? now,
       updatedAt: existing?.updatedAt ?? now,
+      ...(existing?.activeStartedAt !== undefined && spec.status === "in_progress"
+        ? { activeStartedAt: existing.activeStartedAt }
+        : {}),
+      ...(existing?.activeDurationMs !== undefined
+        ? { activeDurationMs: existing.activeDurationMs }
+        : {}),
+      ...(existing?.completedAt !== undefined && spec.status === "completed"
+        ? { completedAt: existing.completedAt }
+        : {}),
     };
     if (existing?.skillActivation && mirrorActivationStillValid(existing, next)) {
       next.skillActivation = cloneSkillActivation(existing.skillActivation);
@@ -454,6 +542,14 @@ export async function executeTodo(
   ctx: ExtensionContext,
   actor: TodoActorRef = ROOT_TODO_ACTOR,
 ): Promise<FlowToolResult> {
+  // Gate the explicit transition before entering the serialized mutation
+  // queue. A disabled request must not mutate Todo state or schedule any
+  // future context reset.
+  if ((input.action === "advance" || input.action === "update")
+    && input.transition === "new_context"
+    && !isNewContextCompactionEnabled(ctx.cwd)) {
+    return err(NEW_CONTEXT_DISABLED_MESSAGE, input.action);
+  }
   const generation = todoGeneration;
   const execute = () => executeTodoAction(input, ctx, actor, generation);
   if (!isTodoMutation(input.action)) return execute();
@@ -647,6 +743,20 @@ async function executeTodoAction(
     assertTodoGeneration(generation);
     rememberActor(actor);
     const params = normalizeTodoParams(input);
+    if (action !== "get" && params.field !== undefined) {
+      return err("field is only valid for get", action);
+    }
+    if (action !== "get" && action !== "list" && (params.offset !== undefined || params.limit !== undefined)) {
+      return err("offset and limit are only valid for get or list", action);
+    }
+    if (params.transition !== undefined && action !== "advance" && action !== "update") {
+      return err("transition is only valid for active completion-form advance or an active single-task update", action);
+    }
+    if (params.transition !== undefined
+      && params.transition !== "keep_context"
+      && params.transition !== "new_context") {
+      return err(`Invalid Todo transition: ${String(params.transition)}`, action);
+    }
     switch (action) {
       case "create":
         return handleCreate(params, ctx, actor);
@@ -662,8 +772,10 @@ async function executeTodoAction(
         return handleClear(ctx, actor);
       case "next":
         return await handleNext(ctx, actor, generation);
+      case "advance":
+        return await handleAdvance(params, ctx, actor, generation);
       default:
-        return err(`Unknown action "${action}". Valid: create, update, list, get, delete, clear, next`);
+        return err(`Unknown action "${action}". Valid: create, update, list, get, delete, clear, next, advance`);
     }
   } catch (e) {
     return err(`Error in todo ${action}: ${e instanceof Error ? e.message : String(e)}`);
@@ -692,6 +804,8 @@ function handleCreate(params: TodoParams, ctx: ExtensionContext, actor: TodoActo
     if (params.assignee !== undefined) conflicting.push("assignee");
     if (params.context !== undefined) conflicting.push("context");
     if (params.skills !== undefined) conflicting.push("skills");
+    if (params.resourceUris !== undefined) conflicting.push("resourceUris");
+    if (params.handoff !== undefined) conflicting.push("handoff");
     if (params.goalId !== undefined) conflicting.push("goalId");
     if (conflicting.length > 0) {
       return err(`create accepts either a single task (subject) or a batch (tasks), not both; ${conflicting.join(", ")} cannot accompany tasks.`, "create");
@@ -709,6 +823,9 @@ function handleCreate(params: TodoParams, ctx: ExtensionContext, actor: TodoActo
   const blockedBy = blockerResolution.blockedBy;
   const assignee = resolveAssignee(params.assignee, actor);
   if ("error" in assignee) return err(assignee.error, "create");
+  const handoff = params.handoff === undefined
+    ? undefined
+    : normalizeTodoHandoff(params.handoff, undefined, todoRevision + 1);
 
   const task: TodoTask = {
     id,
@@ -717,6 +834,8 @@ function handleCreate(params: TodoParams, ctx: ExtensionContext, actor: TodoActo
     status: blockedBy.length > 0 ? "blocked" : "pending",
     blockedBy,
     skills: params.skills ?? [],
+    resourceUris: normalizeTodoResourceUris(params.resourceUris),
+    ...(handoff ? { handoff } : {}),
     ...(params.context ? { context: params.context } : {}),
     ...(params.planHandoffKey ? { planHandoffKey: params.planHandoffKey } : {}),
     ...(params.goalId ? { goalId: params.goalId } : {}),
@@ -733,7 +852,7 @@ function handleCreate(params: TodoParams, ctx: ExtensionContext, actor: TodoActo
   nextTasks.set(id, task);
   commitTodoState(nextTasks);
 
-  return ok(`Created #${id}: ${task.subject} (${task.status})`, "create");
+  return ok(`Created ${todoIndexEntry(task)}`, "create", [id]);
 }
 
 /**
@@ -786,8 +905,12 @@ function handleBatchCreate(specs: TodoBatchSpec[], actor: TodoActorRef, planHand
     if ("error" in assignee) return err(`tasks[${i}]: ${assignee.error}`, "create");
 
     let skills: TodoSkillBinding[];
+    let handoff: TodoHandoff | undefined;
     try {
       skills = spec.skills ? normalizeSkillBindings(spec.skills) : [];
+      handoff = spec.handoff === undefined
+        ? undefined
+        : normalizeTodoHandoff(spec.handoff, undefined, todoRevision + 1);
     } catch (e) {
       return err(`tasks[${i}]: ${e instanceof Error ? e.message : String(e)}`, "create");
     }
@@ -800,6 +923,8 @@ function handleBatchCreate(specs: TodoBatchSpec[], actor: TodoActorRef, planHand
       status: blockedBy.length > 0 ? "blocked" : "pending",
       blockedBy,
       skills,
+      resourceUris: normalizeTodoResourceUris(spec.resourceUris),
+      ...(handoff ? { handoff } : {}),
       ...(spec.context ? { context: spec.context } : {}),
       ...(planHandoffKey ? { planHandoffKey } : {}),
       ...(spec.goalId ? { goalId: spec.goalId } : {}),
@@ -815,21 +940,31 @@ function handleBatchCreate(specs: TodoBatchSpec[], actor: TodoActorRef, planHand
   commitTaskIds(specs.length);
   commitTodoState(nextTasks);
 
-  const lines = created.map((t) => `#${t.id} ${t.subject} (${t.status})`);
-  return ok(`Created ${created.length} tasks:\n${lines.join("\n")}`, "create");
+  const shown = created.slice(0, TODO_LIST_DEFAULT_LIMIT);
+  const lines = shown.map((task) => todoIndexEntry(task));
+  if (shown.length < created.length) {
+    lines.push(`More created tasks: IDs #${created[shown.length]!.id} through #${created.at(-1)!.id}. Browse with todo {"action":"list"}, or get a task by id.`);
+  }
+  return ok(`Created ${created.length} tasks:\n${lines.join("\n")}`, "create", created.map((task) => task.id));
 }
 
-async function handleUpdate(
+interface PreparedTodoUpdate {
+  before: TodoTask;
+  draft: TodoTask;
+  activationInputsChanged: boolean;
+  shouldActivate: boolean;
+}
+
+function prepareTodoUpdate(
   params: TodoParams,
-  ctx: ExtensionContext,
   actor: TodoActorRef,
-  generation: number,
-): Promise<FlowToolResult> {
-  if (!params.id) return err("id is required for update", "update");
-  const task = tasks.get(params.id);
-  if (!task) return err(`Task not found: ${params.id}`, "update");
-  if (task.status === "deleted") return err(`Cannot update deleted task: ${params.id}`, "update");
-  if (!canEditTask(actor, task)) return err(`@${actor.label} cannot update task #${params.id}`, "update");
+  state: Map<string, TodoTask>,
+): PreparedTodoUpdate | { error: string } {
+  if (!params.id) return { error: "id is required for update" };
+  const task = state.get(params.id);
+  if (!task) return { error: `Task not found: ${params.id}` };
+  if (task.status === "deleted") return { error: `Cannot update deleted task: ${params.id}` };
+  if (!canEditTask(actor, task)) return { error: `@${actor.label} cannot update task #${params.id}` };
 
   const before = cloneTodoTask(task);
   const draft = cloneTodoTask(task);
@@ -839,13 +974,13 @@ async function handleUpdate(
 
   if (updateFields) {
     for (const field of updateFields) {
-      if (params[field] === undefined) return err(`${field} is required when listed in updateFields`, "update");
+      if (params[field] === undefined) return { error: `${field} is required when listed in updateFields` };
     }
   }
 
   if (updates("subject")) {
     const subject = params.subject!;
-    if (!subject.trim()) return err("subject cannot be empty", "update");
+    if (!subject.trim()) return { error: "subject cannot be empty" };
     draft.subject = subject;
   }
   if (updates("description")) {
@@ -856,6 +991,14 @@ async function handleUpdate(
     if (params.summary === "") delete draft.summary;
     else draft.summary = params.summary;
   }
+  if (updates("resourceUris")) {
+    draft.resourceUris = normalizeTodoResourceUris(params.resourceUris);
+  }
+  if (updates("handoff")) {
+    const handoff = normalizeTodoHandoff(params.handoff!, draft.handoff, todoRevision + 1);
+    if (handoff) draft.handoff = handoff;
+    else delete draft.handoff;
+  }
   if (updates("goalId")) {
     if (params.goalId === "") delete draft.goalId;
     else draft.goalId = params.goalId;
@@ -863,7 +1006,7 @@ async function handleUpdate(
 
   if (updates("assignee")) {
     const assignee = resolveAssignee(params.assignee!, actor);
-    if ("error" in assignee) return err(assignee.error, "update");
+    if ("error" in assignee) return { error: assignee.error };
     draft.assignee = assignee.actor;
   }
 
@@ -879,8 +1022,8 @@ async function handleUpdate(
   }
 
   if (updates("blockedBy")) {
-    const blockerResolution = resolveBlockedBy(draft.id, params.blockedBy!);
-    if (blockerResolution.error) return err(blockerResolution.error, "update");
+    const blockerResolution = resolveBlockedBy(draft.id, params.blockedBy!, state);
+    if (blockerResolution.error) return { error: blockerResolution.error };
     draft.blockedBy = blockerResolution.blockedBy;
   }
 
@@ -891,64 +1034,175 @@ async function handleUpdate(
   ) {
     draft.status = deriveDependencyStatus(draft.blockedBy);
   }
+  applyTaskStatusTiming(before, draft);
 
   if (draft.status === "in_progress" && draft.blockedBy.length > 0) {
-    return err(`Task #${draft.id} is blocked by: ${draft.blockedBy.join(", ")}`, "update");
+    return { error: `Task #${draft.id} is blocked by: ${draft.blockedBy.join(", ")}` };
+  }
+  if (
+    draft.status === "in_progress"
+    && draft.assignee.kind === "teammate"
+    && unavailableTodoActorIds.has(draft.assignee.id)
+  ) {
+    return {
+      error: `Teammate @${draft.assignee.label} is no longer running or restorable. Dispatch a new teammate bound to task #${draft.id} and pass the previous agent:// publication via tasks[].briefing.`,
+    };
   }
   if (
     draft.status === "in_progress"
     && (before.status !== "in_progress" || before.assignee.id !== draft.assignee.id)
   ) {
-    const active = findActiveTask(draft.assignee.id, draft.id);
+    const active = findActiveTask(draft.assignee.id, draft.id, state);
     if (active) {
-      return err(`Task #${active.id} is already in progress for @${draft.assignee.label} (one in_progress per actor). For parallel work, dispatch teammates without changing todo status; update each task when its agent completes.`, "update");
+      return { error: `Task #${active.id} is already in progress for @${draft.assignee.label} (one in_progress per actor). For parallel work, dispatch teammates without changing todo status; update each task when its agent completes.` };
     }
   }
 
   if (draft.status !== before.status && !isValidTransition(before.status, draft.status)) {
-    return err(`Invalid status transition: ${before.status} → ${draft.status}`, "update");
+    return { error: `Invalid status transition: ${before.status} → ${draft.status}` };
   }
 
   if (draft.status === "completed" && before.status !== "completed" && draft.goalId) {
     const gate = getGoalById(draft.goalId);
     if (!gate) {
-      return err(`Quality gate Goal ${draft.goalId} for task #${draft.id} was not found; cannot verify completion.`, "update");
+      return { error: `Quality gate Goal ${draft.goalId} for task #${draft.id} was not found; cannot verify completion.` };
     }
     if (gate.status !== "done") {
-      // A paused Goal cannot be driven to done by `goal complete` — it has to be
-      // resumed first. Pointing at the wrong command is worst exactly when the
-      // Goal paused because its verifier kept erroring out.
       const how = gate.status === "paused"
         ? "Resume the Goal (/goal resume) and let it verify before completing this task."
         : "Complete the Goal (goal complete) to verify it before completing this task.";
-      return err(`Quality gate Goal not verified for task #${draft.id}: "${gate.text}" (${gate.status}). ${how}`, "update");
+      return { error: `Quality gate Goal not verified for task #${draft.id}: "${gate.text}" (${gate.status}). ${how}` };
     }
   }
 
   const activationInputsChanged = before.context !== draft.context
     || JSON.stringify(before.skills) !== JSON.stringify(draft.skills);
   const assigneeChanged = before.assignee.id !== draft.assignee.id;
-  // A task without skills has nothing to activate: skipping avoids the async
-  // round-trip and the concurrency window it opens, and keeps skill-less tasks
-  // free of meaningless skillActivation metadata.
   const shouldActivate = draft.status === "in_progress"
     && draft.skills.length > 0
     && (before.status !== "in_progress" || activationInputsChanged || assigneeChanged || !draft.skillActivation);
+  return { before, draft, activationInputsChanged, shouldActivate };
+}
+
+async function handleBatchUpdate(
+  updates: TodoUpdateSpec[],
+  actor: TodoActorRef,
+  generation: number,
+): Promise<FlowToolResult> {
+  if (updates.length === 0) return err("updates must be a non-empty array", "update");
+  const ids = updates.map((update) => update.id);
+  if (new Set(ids).size !== ids.length) return err("update ids must be unique", "update");
+
+  const baseline = cloneTaskMap();
+  const candidate = cloneTaskMap();
+  const preparedUpdates: PreparedTodoUpdate[] = [];
+  for (const [index, update] of updates.entries()) {
+    const prepared = prepareTodoUpdate({ action: "update", ...update }, actor, candidate);
+    if ("error" in prepared) return err(`updates[${index}]: ${prepared.error}`, "update", [update.id]);
+    candidate.set(prepared.draft.id, prepared.draft);
+    if (prepared.draft.status === "completed" && prepared.before.status !== "completed") {
+      autoUnblock(candidate, prepared.draft.id);
+    }
+    preparedUpdates.push(prepared);
+  }
+
+  const activations = new Map<string, SkillActivation>();
+  for (const prepared of preparedUpdates) {
+    prepared.draft = candidate.get(prepared.draft.id)!;
+    const activation = prepared.shouldActivate ? await activateTask(prepared.draft) : undefined;
+    if (activation) {
+      prepared.draft.skillActivation = activationMetadata(activation);
+      candidate.set(prepared.draft.id, prepared.draft);
+      activations.set(prepared.draft.id, activation);
+    }
+    if (prepared.draft.status === "pending" || prepared.draft.skills.length === 0) {
+      prepared.draft.skillActivation = undefined;
+      candidate.set(prepared.draft.id, prepared.draft);
+    }
+  }
+
+  if (activations.size > 0) {
+    assertTodoGeneration(generation);
+    if (JSON.stringify([...tasks]) !== JSON.stringify([...baseline])) {
+      throw new Error("Todo state changed while batch skills were activating; retry the mutation.");
+    }
+  }
+
+  const changed = preparedUpdates.filter((prepared) => taskChanged(prepared.before, prepared.draft)
+    || JSON.stringify(prepared.before.skillActivation) !== JSON.stringify(prepared.draft.skillActivation));
+  if (changed.length === 0) return ok(`No changes: ${updates.length} tasks`, "update", ids);
+  const updatedAt = Date.now();
+  for (const prepared of changed) {
+    prepared.draft.updatedAt = updatedAt;
+    candidate.set(prepared.draft.id, prepared.draft);
+  }
+
+  commitTodoState(candidate);
+  for (const prepared of preparedUpdates) {
+    const activation = activations.get(prepared.draft.id);
+    if (activation) {
+      activeSkillSnapshots.set(prepared.draft.id, activation);
+      runSkillInjection = undefined;
+    } else if (prepared.activationInputsChanged || prepared.draft.status !== "in_progress") {
+      clearSkillSnapshot(prepared.draft.id);
+    }
+  }
+
+  const lines = preparedUpdates.map(({ before, draft }) => {
+    const statusNote = before.status !== draft.status ? ` (${before.status} → ${draft.status})` : "";
+    return `#${draft.id} ${draft.subject}${statusNote}`;
+  });
+  return ok(`Updated ${preparedUpdates.length} tasks:\n${lines.join("\n")}`, "update", ids);
+}
+
+async function handleUpdate(
+  params: TodoParams,
+  ctx: ExtensionContext,
+  actor: TodoActorRef,
+  generation: number,
+): Promise<FlowToolResult> {
+  if (params.updates !== undefined) {
+    const conflicting = ["id", "subject", "description", "status", "blockedBy", "context", "skills", "summary", "resourceUris", "handoff", "transition", "updateFields", "assignee", "goalId"]
+      .filter((field) => params[field as keyof TodoParams] !== undefined);
+    if (conflicting.length > 0) {
+      return err(`update accepts either id with top-level fields or updates, not both; ${conflicting.join(", ")} cannot accompany updates`, "update");
+    }
+    return handleBatchUpdate(params.updates, actor, generation);
+  }
+
+  if (params.transition !== undefined) {
+    if (params.transition !== "new_context") {
+      return err("transition=keep_context is only valid for completion-form advance; active update supports only new_context", "update", params.id ? [params.id] : undefined);
+    }
+    const active = findActiveTask(actor.id);
+    if (!active) {
+      return err(`@${actor.label} has no in_progress task to update before new_context`, "update", params.id ? [params.id] : undefined);
+    }
+    if (!params.id) {
+      return err(`id is required to update active task #${active.id} before new_context`, "update");
+    }
+    if (params.id !== active.id) {
+      return err(`Update id mismatch for @${actor.label}: active task is #${active.id}, not #${params.id}`, "update", [params.id]);
+    }
+  }
+
+  const prepared = prepareTodoUpdate(params, actor, tasks);
+  if ("error" in prepared) return err(prepared.error, "update", params.id ? [params.id] : undefined);
+  const { before, draft, activationInputsChanged, shouldActivate } = prepared;
+  if (params.transition === "new_context"
+    && (draft.status !== "in_progress" || draft.assignee.id !== actor.id)) {
+    return err("update with transition=new_context must leave the caller's active task in_progress", "update", [draft.id]);
+  }
   const activation = shouldActivate ? await activateTask(draft) : undefined;
   if (shouldActivate) {
-    revalidateAsyncTodoMutation({
-      generation,
-      before,
-      draft,
-      actor,
-    });
+    revalidateAsyncTodoMutation({ generation, before, draft, actor });
   }
   if (activation) draft.skillActivation = activationMetadata(activation);
   if (draft.status === "pending" || draft.skills.length === 0) draft.skillActivation = undefined;
 
   const changed = taskChanged(before, draft)
     || JSON.stringify(before.skillActivation) !== JSON.stringify(draft.skillActivation);
-  if (!changed) return ok(`No change: #${draft.id}`, "update");
+  if (!changed) return ok(`No change: #${draft.id}`, "update", [draft.id], params.transition);
 
   draft.updatedAt = Date.now();
   const nextTasks = new Map(tasks);
@@ -957,8 +1211,6 @@ async function handleUpdate(
     autoUnblock(nextTasks, draft.id);
   }
 
-  // Persist and update the UI against the detached candidate state. Only after
-  // every fallible operation succeeds do we publish the task and skill snapshot.
   commitTodoState(nextTasks);
   if (activation) {
     activeSkillSnapshots.set(draft.id, activation);
@@ -968,10 +1220,11 @@ async function handleUpdate(
   }
 
   const statusNote = before.status !== draft.status ? ` (${before.status} → ${draft.status})` : "";
-  return ok(`Updated #${draft.id}: ${draft.subject}${statusNote}`, "update");
+  return ok(`Updated #${draft.id}: ${draft.subject}${statusNote}`, "update", [draft.id], params.transition);
 }
 
 function handleList(params: TodoParams, actor: TodoActorRef): FlowToolResult {
+  const { offset, limit } = todoPageOptions(params, "list");
   const visible = getVisibleTasks();
   let filtered = visible;
 
@@ -991,7 +1244,7 @@ function handleList(params: TodoParams, actor: TodoActorRef): FlowToolResult {
   }
 
   if (filtered.length === 0) {
-    return ok("No tasks found.", "list");
+    return ok("No tasks found.", "list", []);
   }
 
   // Pre-compute reverse dependency map: taskId -> list of task IDs it blocks
@@ -1004,83 +1257,184 @@ function handleList(params: TodoParams, actor: TodoActorRef): FlowToolResult {
     }
   }
 
-  const lines = filtered.map((t) => {
-    const tags: string[] = [];
-    if (t.blockedBy.length > 0) tags.push(`blocked by: ${t.blockedBy.join(", ")}`);
-    const blocks = blocksMap.get(t.id);
-    if (blocks && blocks.length > 0) tags.push(`blocks: ${blocks.join(", ")}`);
-    if (t.goalId) {
-      const gate = getGoalById(t.goalId);
-      const goalLabel = t.goalId.length > 8 ? t.goalId.slice(0, 8) : t.goalId;
-      tags.push(gate ? `goal: ${goalLabel} (${gate.status})` : `goal: ${goalLabel} (missing)`);
-    }
-    if (t.skills.length > 0) tags.push(`skills: ${t.skills.map((s) => s.name).join(", ")}`);
-    const tagStr = tags.length > 0 ? ` [${tags.join("] [")}]` : "";
-    return `${statusIcon(t.status)} ${actorTag(t)} #${t.id} ${t.subject}${tagStr}`;
-  });
+  const page = filtered.slice(offset, offset + limit);
+  const end = offset + page.length;
+  const lines = page.map((task) => `${statusIcon(task.status)} ${todoIndexEntry(task, blocksMap.get(task.id))}`);
+  const footer = end < filtered.length
+    ? `Continue: todo ${JSON.stringify({ action: "list", ...(params.filter ? { filter: params.filter } : {}), offset: end, limit })}`
+    : "End of list.";
+  return ok(
+    `Tasks: offset=${offset}, returned=${page.length}, total=${filtered.length} (task entries, creation order).\n${lines.join("\n")}\n${footer}`,
+    "list",
+    page.map((task) => task.id),
+  );
+}
 
-  return ok(lines.join("\n"), "list");
+/** Minimal shared create/list projection; full fields remain available via get. */
+function todoIndexEntry(task: TodoTask, blocks?: readonly string[]): string {
+  const tags: string[] = [];
+  if (task.blockedBy.length > 0) tags.push(`blocked by: ${task.blockedBy.join(", ")}`);
+  if (blocks?.length) tags.push(`blocks: ${blocks.join(", ")}`);
+  const metadata = `(${task.status}) ${actorTag(task)}${tags.length ? ` [${tags.join("] [")}]` : ""}`;
+  // Reserve space for both title and routing/dependencies, so a long label or
+  // dependency list cannot consume the title's entire preview.
+  return `#${task.id}: ${todoPreview(task, "all", metadata, 128, true)} ${todoPreview(task, "subject", task.subject, TODO_SUBJECT_BYTES)}`;
+}
+
+function todoPageOptions(params: TodoParams, action: "get" | "list"): { offset: number; limit: number } {
+  const max = action === "get" ? TODO_GET_MAX_LIMIT : TODO_LIST_MAX_LIMIT;
+  const offset = params.offset === undefined ? 0 : params.offset;
+  const limit = params.limit === undefined
+    ? action === "get" ? TODO_GET_DEFAULT_LIMIT : TODO_LIST_DEFAULT_LIMIT
+    : params.limit;
+  const unit = action === "get" ? "Unicode code points" : "task entries";
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new Error(`offset must be a non-negative safe integer (${unit})`);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > max) {
+    throw new Error(`limit must be an integer from 1 to ${max} (${unit})`);
+  }
+  return { offset, limit };
+}
+
+// Content budgets exclude the small framing and actionable read notices.
+const TODO_SUBJECT_BYTES = 256;
+const TODO_DESCRIPTION_BYTES = 2 * 1024;
+const TODO_CONTEXT_BYTES = 4 * 1024;
+const TODO_SUMMARY_BYTES = 1024;
+const TODO_REFERENCE_BYTES = 1024;
+
+function todoReadHint(id: string, field: TodoGetField, offset = 0, limit = TODO_GET_DEFAULT_LIMIT): string {
+  return `todo ${JSON.stringify({ action: "get", id, field, offset, limit })}`;
+}
+
+/** Byte-bounded previews never split a code point; read offsets use code points. */
+function boundedTodoText(text: string, maxBytes: number, readHint: (offset: number) => string): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let bytes = 0;
+  let offset = 0;
+  let prefix = "";
+  for (const point of text) {
+    const size = Buffer.byteLength(point, "utf8");
+    if (bytes + size > maxBytes) break;
+    prefix += point;
+    bytes += size;
+    offset++;
+  }
+  return `${prefix}\n[Truncated; continue with ${readHint(offset)}]`;
+}
+
+function todoPreview(task: TodoTask, field: TodoGetField, text: string, bytes: number, formatted = false): string {
+  return boundedTodoText(text, bytes, (offset) => todoReadHint(task.id, field, formatted ? 0 : offset));
+}
+
+function todoFieldText(task: TodoTask, field: TodoGetField): string {
+  if (field === "all") {
+    return JSON.stringify({
+      ...task,
+      blocks: [...tasks.values()].filter((t) => t.status !== "deleted" && t.blockedBy.includes(task.id)).map((t) => t.id),
+    }, null, 2);
+  }
+  const value = task[field];
+  return typeof value === "string" ? value : JSON.stringify(value ?? null, null, 2);
+}
+
+function formatTodoHandoff(task: TodoTask): string {
+  if (!task.handoff) return "";
+  const lines: string[] = [];
+  if (task.handoff.nextSteps.length > 0) {
+    lines.push("Handoff next steps:", ...task.handoff.nextSteps.map((step) => `- ${step}`));
+  }
+  if (task.handoff.files.length > 0) {
+    lines.push("Handoff files:", ...task.handoff.files.map((file) =>
+      `- ${file.path} [${file.value}]: ${file.reason}${file.when ? `; when=${file.when}` : ""}`));
+  }
+  return lines.join("\n");
 }
 
 function handleGet(params: TodoParams): FlowToolResult {
   if (!params.id) return err("id is required for get", "get");
   const task = tasks.get(params.id);
   if (!task) return err(`Task not found: ${params.id}`, "get");
+  if (params.field !== undefined && !(TODO_GET_FIELDS as readonly unknown[]).includes(params.field)) {
+    return err(`field must be one of: ${TODO_GET_FIELDS.join(", ")}`, "get");
+  }
+  const { offset, limit } = todoPageOptions(params, "get");
+  if (params.field !== undefined || params.offset !== undefined || params.limit !== undefined) {
+    const field = params.field ?? "all";
+    const points = Array.from(todoFieldText(task, field));
+    const end = Math.min(offset + limit, points.length);
+    const header = `#${task.id} ${field}: offset=${offset}, returned=${Math.max(0, end - offset)}, total=${points.length} Unicode code points (0-based).`;
+    const footer = end < points.length
+      ? `Continue: ${todoReadHint(task.id, field, end, limit)}`
+      : "End of field.";
+    return ok(`${header}\n${points.slice(offset, end).join("")}\n${footer}`, "get", [task.id]);
+  }
 
   const lines: string[] = [
-    `# #${task.id}: ${task.subject}`,
+    `# #${task.id}: ${todoPreview(task, "subject", task.subject, TODO_SUBJECT_BYTES)}`,
     `Status: ${task.status}`,
-    `Created by: @${task.createdBy.label}`,
-    `Assignee: @${task.assignee.label}`,
+    todoPreview(task, "all", `Created by: @${task.createdBy.label}\nAssignee: @${task.assignee.label}`, 512, true),
   ];
-  if (task.description) lines.push(`Description: ${task.description}`);
-  if (task.blockedBy.length > 0) lines.push(`Blocked by: ${task.blockedBy.join(", ")}`);
-
-  const blockers = [...tasks.values()].filter(
-    (t) => t.blockedBy.includes(task.id) && t.status !== "deleted",
-  );
-  if (blockers.length > 0) {
-    lines.push(`Blocks: ${blockers.map((b) => `#${b.id}`).join(", ")}`);
+  for (const [field, label] of [["description", "Description"], ["summary", "Summary"], ["context", "Context"]] as const) {
+    if (task[field]) lines.push(`${label}: ${todoPreview(task, field, task[field]!, 512)}`);
   }
-
-  if (task.summary) lines.push(`Summary: ${task.summary}`);
-
-  if (task.context) lines.push(`Context: ${truncate(task.context, 120)}`);
-  if (task.skills.length > 0) {
-    lines.push(`Skills: ${task.skills.map(formatSkillBinding).join(", ")}`);
-  }
+  if (task.blockedBy.length > 0) lines.push(todoPreview(task, "all", `Blocked by: ${task.blockedBy.join(", ")}`, 512, true));
+  const blockers = [...tasks.values()].filter((t) => t.blockedBy.includes(task.id) && t.status !== "deleted");
+  if (blockers.length > 0) lines.push(todoPreview(task, "all", `Blocks: ${blockers.map((b) => `#${b.id}`).join(", ")}`, 512, true));
+  lines.push(`Resource URIs: ${todoPreview(task, "resourceUris", todoFieldText(task, "resourceUris"), TODO_REFERENCE_BYTES, true)}`);
+  if (task.handoff) lines.push(todoPreview(task, "handoff", formatTodoHandoff(task), TODO_REFERENCE_BYTES, true));
+  if (task.skills.length > 0) lines.push(`Skills: ${todoPreview(task, "skills", task.skills.map(formatSkillBinding).join(", "), 512, true)}`);
   if (task.skillActivation) {
-    lines.push(`Skill activation: ${task.skillActivation.activationId}`);
-    lines.push(`Stack revision: ${task.skillActivation.stackRevision}`);
+    lines.push(todoPreview(task, "all", `Skill activation: ${task.skillActivation.activationId}\nStack revision: ${task.skillActivation.stackRevision}`, 512, true));
   }
-
-  return ok(lines.join("\n"), "get");
+  if (task.goalId) lines.push(todoPreview(task, "all", `Goal: ${task.goalId}; read the current Goal with goal {"action":"get"}`, 512, true));
+  lines.push(`Full task/metadata: ${todoReadHint(task.id, "all")}. Text fields are raw text; structured fields are JSON. Follow Continue until End of field.`);
+  return ok(lines.join("\n"), "get", [task.id]);
 }
 
 function handleDelete(params: TodoParams, ctx: ExtensionContext, actor: TodoActorRef): FlowToolResult {
-  if (!params.id) return err("id is required for delete", "delete");
-  const task = tasks.get(params.id);
-  if (!task) return err(`Task not found: ${params.id}`, "delete");
-  if (!canDeleteTask(actor, task)) return err(`@${actor.label} cannot delete task #${params.id}`, "delete");
+  if (params.id && params.ids !== undefined) return err("delete accepts either id or ids, not both", "delete");
+  const requestedIds = params.ids ?? (params.id ? [params.id] : []);
+  if (requestedIds.length === 0) return err("id or ids is required for delete", "delete");
+  if (new Set(requestedIds).size !== requestedIds.length) return err("delete ids must be unique", "delete");
 
+  const selected: TodoTask[] = [];
+  for (const id of requestedIds) {
+    const task = tasks.get(id);
+    if (!task) return err(`Task not found: ${id}`, "delete");
+    if (!canDeleteTask(actor, task)) return err(`@${actor.label} cannot delete task #${id}`, "delete");
+    selected.push(task);
+  }
+
+  const deletedIds = new Set(requestedIds);
   const nextTasks = cloneTaskMap();
-  const deleted = nextTasks.get(params.id)!;
-  deleted.status = "deleted";
-  deleted.updatedAt = Date.now();
+  const updatedAt = Date.now();
+  for (const id of requestedIds) {
+    const deleted = nextTasks.get(id)!;
+    const before = tasks.get(id)!;
+    deleted.status = "deleted";
+    deleted.updatedAt = updatedAt;
+    applyTaskStatusTiming(before, deleted, updatedAt);
+  }
 
-  for (const t of nextTasks.values()) {
-    if (t.status !== "deleted" && t.blockedBy.includes(params.id)) {
-      t.blockedBy = t.blockedBy.filter((d) => d !== params.id);
-      if (t.status === "blocked" || t.status === "pending") {
-        t.status = deriveDependencyStatus(t.blockedBy);
-      }
-      t.updatedAt = Date.now();
+  for (const task of nextTasks.values()) {
+    if (task.status === "deleted" || !task.blockedBy.some((id) => deletedIds.has(id))) continue;
+    task.blockedBy = task.blockedBy.filter((id) => !deletedIds.has(id));
+    if (task.status === "blocked" || task.status === "pending") {
+      task.status = deriveDependencyStatus(task.blockedBy);
     }
+    task.updatedAt = updatedAt;
   }
 
   commitTodoState(nextTasks);
-  clearCommittedSkillSnapshots(new Set([deleted.id]));
-  return ok(`Deleted #${deleted.id}: ${deleted.subject}`, "delete");
+  clearCommittedSkillSnapshots(deletedIds);
+  if (selected.length === 1) {
+    return ok(`Deleted #${selected[0].id}: ${selected[0].subject}`, "delete", requestedIds);
+  }
+  return ok(
+    `Deleted ${selected.length} tasks:\n${selected.map((task) => `#${task.id} ${task.subject}`).join("\n")}`,
+    "delete",
+    requestedIds,
+  );
 }
 
 function handleClear(ctx: ExtensionContext, actor: TodoActorRef): FlowToolResult {
@@ -1090,6 +1444,112 @@ function handleClear(ctx: ExtensionContext, actor: TodoActorRef): FlowToolResult
   commitTodoState(nextTasks);
   clearSkillSnapshot();
   return ok(`Cleared ${count} task(s).`, "clear");
+}
+
+async function handleAdvance(
+  params: TodoParams,
+  ctx: ExtensionContext,
+  actor: TodoActorRef,
+  generation: number,
+): Promise<FlowToolResult> {
+  const active = findActiveTask(actor.id);
+  const suppliedResources = params.resourceUris === undefined
+    ? undefined
+    : normalizeTodoResourceUris(params.resourceUris);
+  if (!active) {
+    if (params.id !== undefined || params.summary !== undefined || suppliedResources !== undefined || params.handoff !== undefined || params.transition !== undefined) {
+      return err(`@${actor.label} has no in_progress task. Omit id, summary, resourceUris, handoff, and transition to activate the next runnable task.`, "advance");
+    }
+    const next = runnableTasksForActor(actor.id)[0];
+    if (next?.origin) {
+      return err(`Task #${next.id} is a canonical Workflow mirror. Advance it through the Workflow Run lifecycle; use todo next only when the mirror instructions explicitly require activation.`, "advance");
+    }
+    return relabelTodoResult(await handleNext(ctx, actor, generation), "advance");
+  }
+
+  if (active.origin) {
+    return err(`Task #${active.id} is a canonical Workflow mirror. Advance it through the Workflow Run lifecycle, not todo advance.`, "advance");
+  }
+  if (active.assignee.id !== actor.id) {
+    return err(`@${actor.label} cannot advance task #${active.id}; it is assigned to @${active.assignee.label}.`, "advance");
+  }
+  if (!params.id) {
+    return err(`id is required to complete active task #${active.id} with advance.`, "advance");
+  }
+  if (params.id !== active.id) {
+    return err(`Advance id mismatch for @${actor.label}: active task is #${active.id}, not #${params.id}.`, "advance");
+  }
+  const summary = params.summary?.trim();
+  if (!summary) {
+    return err(`summary is required to complete active task #${active.id} with advance.`, "advance");
+  }
+
+  const completionResourceUris = suppliedResources === undefined
+    ? undefined
+    : appendTodoResourceUris(active.resourceUris, suppliedResources);
+  const completionFields: TodoUpdateField[] = ["status", "summary"];
+  if (completionResourceUris !== undefined) completionFields.push("resourceUris");
+  if (params.handoff !== undefined) completionFields.push("handoff");
+  const completion = await handleUpdate({
+    action: "update",
+    id: active.id,
+    status: "completed",
+    summary,
+    ...(completionResourceUris !== undefined ? { resourceUris: completionResourceUris } : {}),
+    ...(params.handoff !== undefined ? { handoff: params.handoff } : {}),
+    updateFields: completionFields,
+  }, ctx, actor, generation);
+  if (completion.isError) return relabelTodoResult(completion, "advance");
+
+  const completedNote = `Completed #${active.id}: ${todoPreview(active, "subject", active.subject, TODO_SUBJECT_BYTES)}`;
+  const nextCandidate = runnableTasksForActor(actor.id)[0];
+  if (nextCandidate?.origin) {
+    return ok(
+      `${completedNote}. Next task #${nextCandidate.id} is a canonical Workflow mirror and remains ${nextCandidate.status}; advance it through the Workflow Run lifecycle.`,
+      "advance",
+      undefined,
+      params.transition,
+    );
+  }
+
+  let next: FlowToolResult;
+  try {
+    next = await handleNext(ctx, actor, generation);
+  } catch (error) {
+    return err(`${completedNote}, but the next task was not activated: ${error instanceof Error ? error.message : String(error)}`, "advance");
+  }
+  const nextText = todoResultText(next);
+  if (next.isError) {
+    if (nextText.startsWith("Error: Dependency deadlock:")) {
+      return ok(
+        `${completedNote}. ${nextText.replace("Error: Dependency deadlock:", "Waiting:")}`,
+        "advance",
+        undefined,
+        params.transition,
+      );
+    }
+    if (nextText.includes("the task remains in_progress")) {
+      return err(`${completedNote}. ${nextText.replace(/^Error: /, "")}`, "advance");
+    }
+    return err(`${completedNote}, but the next task was not activated: ${nextText}`, "advance");
+  }
+  return ok(`${completedNote}\n\n${nextText}`, "advance", undefined, params.transition);
+}
+
+function todoResultText(result: FlowToolResult): string {
+  const block = result.content.find((item) => item.type === "text");
+  return block && "text" in block ? block.text : "Todo request completed.";
+}
+
+function relabelTodoResult(result: FlowToolResult, action: string): FlowToolResult {
+  const details = result.details as TodoResultDetails | undefined;
+  return details ? { ...result, details: { ...details, action } } : result;
+}
+
+function runnableTasksForActor(actorId: string): TodoTask[] {
+  return [...tasks.values()]
+    .filter((task) => task.assignee.id === actorId && task.status === "pending" && task.blockedBy.length === 0)
+    .sort((left, right) => left.createdAt - right.createdAt);
 }
 
 async function handleNext(
@@ -1102,9 +1562,7 @@ async function handleNext(
     return err(`Task #${active.id} is already in progress for @${actor.label} (one in_progress per actor). Complete or pause it first, or dispatch parallel work via teammates without changing todo status.`, "next");
   }
 
-  const pending = [...tasks.values()]
-    .filter((t) => t.assignee.id === actor.id && t.status === "pending" && t.blockedBy.length === 0)
-    .sort((a, b) => a.createdAt - b.createdAt);
+  const pending = runnableTasksForActor(actor.id);
 
   if (pending.length === 0) {
     const inProgress = [...tasks.values()].filter((t) => t.assignee.id === actor.id && t.status === "in_progress");
@@ -1116,15 +1574,18 @@ async function handleNext(
         && (task.status === "blocked" || (task.status === "pending" && task.blockedBy.length > 0)),
     );
     if (blocked.length > 0) {
-      const blockerDetails = blocked.map((task) => {
+      const blockerDetails = blocked.slice(0, PREV_CONTEXT_WINDOW).map((task) => {
         const dependencies = task.blockedBy.map((depId) => {
           const dependency = tasks.get(depId);
           return dependency
-            ? `#${depId} (${dependency.status}: ${dependency.subject})`
+            ? `#${depId} (${dependency.status})`
             : `#${depId} (missing)`;
         });
-        return `#${task.id} ${task.subject} blocked by ${dependencies.join(", ") || "an unresolved dependency"}`;
+        return `#${task.id} ${todoPreview(task, "subject", task.subject, TODO_SUBJECT_BYTES)} blocked by ${todoPreview(task, "all", dependencies.join(", ") || "an unresolved dependency", 512, true)}`;
       });
+      if (blocked.length > PREV_CONTEXT_WINDOW) {
+        blockerDetails.push(`${blocked.length - PREV_CONTEXT_WINDOW} more blocked tasks; use todo {"action":"list","filter":{"memberId":"self"}} for IDs, then get each task`);
+      }
       return err(
         `Dependency deadlock: no runnable pending task. ${blockerDetails.join("; ")}`,
         "next",
@@ -1157,9 +1618,9 @@ async function handleNext(
   const taskIndex = allTasks.findIndex((t) => t.id === task.id);
 
   const parts: string[] = [
-    `## Task #${task.id} [${taskIndex + 1}/${allTasks.length}]: ${task.subject}`,
+    `## Task #${task.id} [${taskIndex + 1}/${allTasks.length}]: ${todoPreview(task, "subject", task.subject, TODO_SUBJECT_BYTES)}`,
   ];
-  if (task.description) parts.push(task.description);
+  if (task.description) parts.push(todoPreview(task, "description", task.description, TODO_DESCRIPTION_BYTES));
 
   const prevContext = buildPrevContext(task.id);
   if (prevContext) {
@@ -1168,23 +1629,28 @@ async function handleNext(
 
   // Goal context reflects the gate that becomes active with this task (the
   // switch itself happens after the commit below).
-  const goalText = (task.goalId ? getGoalById(task.goalId)?.text : undefined)
-    ?? getActiveGoal()?.text;
-  if (goalText) {
-    parts.push(`\n<goal_context>\n${goalText}\n</goal_context>`);
+  const contextGoal = (task.goalId ? getGoalById(task.goalId) : undefined) ?? getActiveGoal();
+  const goalPreview = (text: string) => boundedTodoText(text, TODO_REFERENCE_BYTES,
+    () => 'goal {"action":"get"}');
+  if (contextGoal?.text) {
+    parts.push(`\n<goal_context>\n${goalPreview(contextGoal.text)}\n</goal_context>`);
   }
 
   if (userStoppedGate) {
     parts.push(
-      `\n<goal_stopped_by_user>\nThe quality-gate Goal "${userStoppedGate}" was stopped by the user and has been left stopped.`
+      `\n<goal_stopped_by_user>\nThe quality-gate Goal "${goalPreview(userStoppedGate)}" was stopped by the user and has been left stopped.`
       + `\nYou can work on this task, but completing it is blocked until the user runs /goal resume. Do not resume the Goal yourself.`
       + `\n</goal_stopped_by_user>`,
     );
   }
 
   if (task.context) {
-    parts.push(`\n<context>\n${task.context}\n</context>`);
+    parts.push(`\n<context>\n${todoPreview(task, "context", task.context, TODO_CONTEXT_BYTES)}\n</context>`);
   }
+  if (task.resourceUris.length > 0) {
+    parts.push(`\nResource URIs: ${todoPreview(task, "resourceUris", todoFieldText(task, "resourceUris"), TODO_REFERENCE_BYTES, true)}`);
+  }
+  if (task.handoff) parts.push(`\n${todoPreview(task, "handoff", formatTodoHandoff(task), TODO_REFERENCE_BYTES, true)}`);
 
   // Skill-less tasks skip activation entirely: there is nothing to load, and
   // without an await there is no concurrency window to revalidate against.
@@ -1209,18 +1675,40 @@ async function handleNext(
     const bound = activation.skills
       .map((binding) => `- ${binding.skill.name} (${binding.role})`)
       .join("\n");
-    parts.push(`\n<active_skills>\n${bound}\nFull skill instructions arrive as <active_skill_stack> context while this task is active.\n</active_skills>`);
+    parts.push(`\n<active_skills>\n${todoPreview(task, "skills", bound, 512, true)}\nFull skill instructions arrive as <active_skill_stack> context while this task is active.\n</active_skills>`);
   }
 
   draft.skillActivation = activation ? activationMetadata(activation) : undefined;
   draft.updatedAt = Date.now();
+  applyTaskStatusTiming(task, draft, draft.updatedAt);
   const nextTasks = new Map(tasks);
   nextTasks.set(draft.id, draft);
   commitTodoState(nextTasks);
   if (activation) activeSkillSnapshots.set(draft.id, activation);
   runSkillInjection = undefined;
   if (pendingGoalSwitch && task.goalId) {
-    switchCurrentGoal(task.goalId, ctx, { resume: !userStoppedGate });
+    try {
+      const switched = switchCurrentGoal(task.goalId, ctx, { resume: !userStoppedGate });
+      if (!switched) throw new Error(`Goal ${task.goalId} was not found.`);
+    } catch (goalError) {
+      const rollback = cloneTodoTask(task);
+      rollback.updatedAt = Date.now();
+      const rollbackTasks = new Map(tasks);
+      rollbackTasks.set(rollback.id, rollback);
+      try {
+        commitTodoState(rollbackTasks);
+        clearSkillSnapshot(task.id);
+      } catch (rollbackError) {
+        return err(
+          `Task #${task.id} was activated, but Goal ${task.goalId} selection failed and Todo rollback also failed; the task remains in_progress. Goal error: ${goalError instanceof Error ? goalError.message : String(goalError)}. Rollback error: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+          "next",
+        );
+      }
+      return err(
+        `Goal ${task.goalId} selection failed for task #${task.id}; activation was rolled back to ${task.status}. ${goalError instanceof Error ? goalError.message : String(goalError)}`,
+        "next",
+      );
+    }
   }
 
   return ok(parts.join("\n"), "next");
@@ -1229,20 +1717,34 @@ async function handleNext(
 const PREV_CONTEXT_WINDOW = 5;
 
 function buildPrevContext(currentId: string): string | null {
+  const current = tasks.get(currentId);
+  if (!current) return null;
+  // Completed dependencies are removed by autoUnblock. Use existing ownership
+  // and plan linkage rather than inventing a persisted dependency history.
   const completed = [...tasks.values()]
-    .filter((t) => t.status === "completed" && t.id !== currentId && t.summary)
+    .filter((t) => t.status === "completed" && t.id !== currentId && t.summary?.trim());
+  const samePlan = current.planHandoffKey
+    ? completed.filter((t) => t.planHandoffKey === current.planHandoffKey)
+    : [];
+  const related = (current.planHandoffKey ? samePlan : completed.filter((t) => t.assignee.id === current.assignee.id))
     .sort((a, b) => a.updatedAt - b.updatedAt);
 
-  if (completed.length === 0) return null;
-
-  return completed
+  if (related.length === 0) return null;
+  return related
     .slice(-PREV_CONTEXT_WINDOW)
-    .map((t) => `[#${t.id}] ${t.subject}: ${t.summary}`)
+    .map((t) => `[#${t.id}] ${todoPreview(t, "subject", t.subject, TODO_SUBJECT_BYTES)}: ${todoPreview(t, "summary", t.summary!, TODO_SUMMARY_BYTES)}`)
     .join("\n");
 }
 
 function markTodoChanged(): void {
   todoRevision++;
+  for (const listener of todoStateChangeSubscribers) {
+    try {
+      listener();
+    } catch {
+      // Projection listeners are best-effort and must not break Todo mutations.
+    }
+  }
 }
 
 function cloneTodoTask(task: TodoTask): TodoTask {
@@ -1250,6 +1752,8 @@ function cloneTodoTask(task: TodoTask): TodoTask {
     ...task,
     blockedBy: [...task.blockedBy],
     skills: task.skills.map((skill) => ({ ...skill })),
+    resourceUris: task.resourceUris ? [...task.resourceUris] : [],
+    ...(task.handoff ? { handoff: cloneTodoHandoff(task.handoff) } : {}),
     createdBy: cloneActor(task.createdBy),
     assignee: cloneActor(task.assignee),
     ...(task.origin ? { origin: { ...task.origin } } : {}),
@@ -1274,12 +1778,23 @@ function commitTaskIds(count: number): void {
 }
 
 function syncTaskIdCounter(state: Map<string, TodoTask> = tasks): void {
-  let max = -1;
+  let max = 0;
   for (const id of state.keys()) {
     const n = Number(id);
     if (Number.isInteger(n) && n > max) max = n;
   }
   nextTaskId = max + 1;
+}
+
+/** Keep new handoff annotations newer than every revision restored from disk. */
+function syncTodoRevision(state: Map<string, TodoTask> = tasks): void {
+  for (const task of state.values()) {
+    if (!task.handoff) continue;
+    todoRevision = Math.max(todoRevision, task.handoff.nextStepsRevision ?? 0);
+    for (const file of task.handoff.files) {
+      todoRevision = Math.max(todoRevision, file.annotationRevision);
+    }
+  }
 }
 
 function cloneSkillActivation(activation: SkillActivationMetadata): SkillActivationMetadata {
@@ -1303,6 +1818,22 @@ const VALID_TRANSITIONS: Record<TaskStatus, TaskStatus[]> = {
 
 function isValidTransition(from: TaskStatus, to: TaskStatus): boolean {
   return VALID_TRANSITIONS[from]?.includes(to) ?? false;
+}
+
+function applyTaskStatusTiming(before: TodoTask, draft: TodoTask, changedAt = Date.now()): void {
+  if (before.status === draft.status) return;
+  if (before.status === "in_progress") {
+    if (before.activeStartedAt !== undefined) {
+      draft.activeDurationMs = (before.activeDurationMs ?? 0) + Math.max(0, changedAt - before.activeStartedAt);
+    }
+    delete draft.activeStartedAt;
+  }
+  if (draft.status === "in_progress") {
+    draft.activeStartedAt = changedAt;
+    delete draft.completedAt;
+  } else if (draft.status === "completed") {
+    draft.completedAt = changedAt;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1416,7 +1947,17 @@ function commitTodoState(
   persist(nextTasks);
   tasks = nextTasks;
   markTodoChanged();
-  onTodoStateChanged?.();
+  try {
+    onTodoStateChanged?.();
+  } catch (error) {
+    console.warn(`[pi-maestro-flow] Todo state projection failed after commit: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** Subscribe to every Todo revision change without replacing the root UI listener. */
+export function subscribeTodoStateChanges(listener: () => void): () => void {
+  todoStateChangeSubscribers.add(listener);
+  return () => todoStateChangeSubscribers.delete(listener);
 }
 
 /** Bind the root UI/UCL to durable Todo state changes. */
@@ -1494,10 +2035,6 @@ function statusIcon(status: TaskStatus): string {
   }
 }
 
-function truncate(s: string, max: number): string {
-  return s.length > max ? `${s.slice(0, max)}…` : s;
-}
-
 function taskChanged(before: TodoTask, after: TodoTask): boolean {
   return (
     before.subject !== after.subject ||
@@ -1508,9 +2045,14 @@ function taskChanged(before: TodoTask, after: TodoTask): boolean {
     before.context !== after.context ||
     before.goalId !== after.goalId ||
     JSON.stringify(before.skills) !== JSON.stringify(after.skills) ||
+    JSON.stringify(before.resourceUris) !== JSON.stringify(after.resourceUris) ||
+    JSON.stringify(before.handoff) !== JSON.stringify(after.handoff) ||
     JSON.stringify(before.origin) !== JSON.stringify(after.origin) ||
     JSON.stringify(before.createdBy) !== JSON.stringify(after.createdBy) ||
-    JSON.stringify(before.assignee) !== JSON.stringify(after.assignee)
+    JSON.stringify(before.assignee) !== JSON.stringify(after.assignee) ||
+    before.activeStartedAt !== after.activeStartedAt ||
+    before.activeDurationMs !== after.activeDurationMs ||
+    before.completedAt !== after.completedAt
   );
 }
 
@@ -1704,27 +2246,72 @@ function actorTag(task: TodoTask): string {
     : `@${createdBy}→@${assignee}`;
 }
 
-function findActiveTask(assigneeId: string, excludeId?: string): TodoTask | undefined {
-  return [...tasks.values()].find(
+function findActiveTask(
+  assigneeId: string,
+  excludeId?: string,
+  state: Map<string, TodoTask> = tasks,
+): TodoTask | undefined {
+  return [...state.values()].find(
     (task) => task.status === "in_progress"
       && task.assignee.id === assigneeId
       && task.id !== excludeId,
   );
 }
 
-function snapshotDetails(action: string, error?: string): TodoResultDetails {
-  const tasks = getVisibleTasks().map((task): TodoTaskSnapshot => ({
-    id: task.id,
-    subject: task.subject,
-    status: task.status,
-  }));
-  return { action, tasks, ...(error ? { error } : {}) };
+function snapshotDetails(
+  action: string,
+  error?: string,
+  displayTaskIds?: string[],
+  transition?: TodoAdvanceTransition,
+): TodoResultDetails {
+  const capturedAt = Date.now();
+  const visibleTasks = getVisibleTasks();
+  const scopedTasks = error === undefined
+    ? visibleTasks
+    : displayTaskIds === undefined
+      ? []
+      : visibleTasks.filter((task) => displayTaskIds.includes(task.id));
+  const tasks = scopedTasks.map((task): TodoTaskSnapshot => {
+    const durationMs = (task.activeDurationMs ?? 0)
+      + (task.status === "in_progress" && task.activeStartedAt !== undefined
+        ? Math.max(0, capturedAt - task.activeStartedAt)
+        : 0);
+    return {
+      id: task.id,
+      subject: task.subject,
+      status: task.status,
+      assignee: cloneActor(task.assignee),
+      ...(task.blockedBy.length > 0 ? { blockedBy: [...task.blockedBy] } : {}),
+      ...(error === undefined && task.summary ? { summary: task.summary } : {}),
+      ...(durationMs > 0 || task.status === "completed" ? { durationMs } : {}),
+      ...(task.status === "completed" ? { completedAt: task.completedAt ?? task.updatedAt } : {}),
+    };
+  });
+  return {
+    action,
+    tasks,
+    ...(displayTaskIds !== undefined ? { displayTaskIds } : {}),
+    ...(transition !== undefined ? { transition } : {}),
+    ...(error ? { error } : {}),
+  };
 }
 
-function ok(text: string, action = "unknown"): FlowToolResult {
-  return { content: [{ type: "text", text }], details: snapshotDetails(action) };
+function ok(
+  text: string,
+  action = "unknown",
+  displayTaskIds?: string[],
+  transition?: TodoAdvanceTransition,
+): FlowToolResult {
+  return {
+    content: [{ type: "text", text }],
+    details: snapshotDetails(action, undefined, displayTaskIds, transition),
+  };
 }
 
-function err(text: string, action = "unknown"): FlowToolResult {
-  return { content: [{ type: "text", text: `Error: ${text}` }], isError: true, details: snapshotDetails(action, text) };
+function err(text: string, action = "unknown", affectedTaskIds?: string[]): FlowToolResult {
+  return {
+    content: [{ type: "text", text: `Error: ${text}` }],
+    isError: true,
+    details: snapshotDetails(action, text, affectedTaskIds),
+  };
 }

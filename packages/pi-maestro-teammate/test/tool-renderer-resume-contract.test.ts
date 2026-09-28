@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test, { afterEach } from "node:test";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import registerTeammateExtension from "../src/extension/index.ts";
-import { setQuietMode } from "../src/quiet-state.ts";
+import { setQuietMode } from "pi-maestro-settings-core/ui";
 
 // pi renders /resume history BEFORE emitting session_start, so the
 // Cockpit-driven quiet mirror (cockpit:ui-ownership -> setQuietMode) is still
@@ -178,7 +178,7 @@ test("non-quiet fallback mirrors the host default rendering instead of hiding ou
   assert.deepEqual(empty?.render(80), []);
 });
 
-test("quiet mode keeps the compact lifecycle rows for auxiliary tools", () => {
+test("quiet mode renders auxiliary communication as a structured card", () => {
   setQuietMode(true, "check");
   const tools = registerAuxTools();
   const send = tools.get("teammate-send") as (ToolDefinition & LooseRenderer) | undefined;
@@ -190,9 +190,11 @@ test("quiet mode keeps the compact lifecycle rows for auxiliary tools", () => {
     { args: {}, isPartial: false },
   );
   const lines = result?.render(80) ?? [];
-  assert.equal(lines.length, 1);
-  assert.match(lines[0] ?? "", /teammate-send/);
-  assert.match(lines[0] ?? "", /delivered/);
+  assert.equal(lines.length, 3);
+  assert.match(lines[0] ?? "", /^╭ ✓ teammate-send · @\? · steer · delivered.*╮$/);
+  assert.match(lines[1] ?? "", /^│ delivered\s+│$/);
+  assert.match(lines[2] ?? "", /^╰─+╯$/);
+  assert.ok(lines.every((line) => line.length === 79), "self-rendered cards must leave the final terminal column empty");
 });
 
 test("auxiliary renderers never leak the quiet-only undefined through an as-never cast", () => {

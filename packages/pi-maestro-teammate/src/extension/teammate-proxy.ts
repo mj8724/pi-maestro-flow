@@ -6,9 +6,10 @@
  * Mode: RPC subprocess — stdin open for steer/follow_up/abort
  */
 
-import { MONITOR_SESSION_NAME } from "./monitor-session.ts";
+import { logDiagnosticError, logDiagnosticWarn } from "../shared/diagnostic-log.ts";
+
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
@@ -18,8 +19,12 @@ import type {
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { Check } from "typebox/value";
 import { isGuiTeammateToolAllowed, registerGuiTool, unregisterGuiTool } from "../shared/gui-registry.ts";
-import { aggregateAgentRunPhase } from "../shared/agent-status.ts";
-import { resolveAgentCompletionTarget } from "../shared/routing.ts";
+import { aggregateAgentRunPhase, projectAgentRuntime } from "../shared/agent-status.ts";
+import {
+  formatLocalAgentMessage,
+  formatNoRestorableRuntimeError,
+  resolveAgentCompletionTarget,
+} from "../shared/routing.ts";
 import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { TeammateParams, TeammateSendParams, TeammateListParams, TeammateWatchParams, TeammateWaitParams, TeammateMonitorParams, ObserveParams, LocalObserveParams } from "./schemas.ts";
 import {
@@ -34,8 +39,8 @@ import {
 } from "../public/v1/observation.ts";
 import {
   CompletionDeliveryCoordinator,
+  type CompletionPublishResult,
 } from "../completion-outbox/coordinator.ts";
-import type { CompletionOutboxRecord } from "../completion-outbox/types.ts";
 import type {
   CompletionDispatchSeed,
   CompletionResource,
@@ -49,23 +54,8 @@ import {
   MONITOR_STATUS_KEY,
   MONITOR_DEFAULT_TIMEOUT_MS,
   MONITOR_DEFAULT_LINES,
-  createEngineState,
-  startEngine,
-  stopEngine,
-  addBinding,
-  removeBinding,
-  clearBindings,
-  formatEngineStatusBar,
-  buildAutoAnalysisPrompt,
-  buildCustomAnalysisPrompt,
-  parseAnalysisResult,
-  ENGINE_TICK_MS,
   type MonitorTargetSnapshot,
   type MonitorParams,
-  type MonitorEngineState,
-  type MonitorSupervisionMode,
-  type EngineAgentInfo,
-  type AnalysisResult,
 } from "./monitor.ts";
 import {
   createWorkspacePeerCommandConsumer,
@@ -91,8 +81,10 @@ import {
   normalizeTeammateParams,
   inferGraphMode,
   taskDependencyNames,
+  hasRpcTurnSidecar,
   sendRpcMessage,
   truncateUtf8Tail,
+  truncateUtf8Head,
   checkDepthGuard,
   dispatchAllowed,
   agentDispatchBudget,
@@ -103,6 +95,8 @@ import {
   isStructuredOutputSettlementDiagnostic,
   singleRunParamsOf,
 } from "../runs/execution.ts";
+import { createForkSnapshot } from "../runs/fork-snapshot.ts";
+import { validateWaitCycle, type WaitCycleAction, type WaitCycleDiagnostic } from "./wait-cycle.ts";
 import { publishedModelRegistryPairSync } from "../backends/registry-host.ts";
 import {
   confirmChildReloaded,
@@ -151,7 +145,6 @@ import {
   type DecodedInputToken,
 } from "../tui/input-text.ts";
 import { showModelMappingOverlay } from "../tui/model-mapping-overlay.ts";
-import { showMonitorOverlay, type MonitorSessionRow } from "../tui/monitor-overlay.ts";
 import type {
   Details,
   TeammateState,
@@ -161,11 +154,15 @@ import type {
   ActiveAgent,
   AgentStatus,
   AgentTerminalStatus,
+  AgentTurnTriggerContextV1,
   MessageEnvelope,
+  MessageProvenanceV1,
+  MessageSenderIdentityV1,
   SettledAgentRecord,
   SingleResult,
   StructuredResult,
   TeammateInteractionRecord,
+  VerifiedMessageProvenanceV1,
 } from "../shared/types.ts";
 
 type TeammateToolResult<T> = AgentToolResult<T> & { isError?: boolean };
@@ -181,6 +178,10 @@ import {
   TEAMMATE_COMPLETE_EVENT,
   TEAMMATE_STARTED_EVENT,
   TEAMMATE_MESSAGE_EVENT,
+  AGENT_TURN_VERSION,
+  MESSAGE_PROVENANCE_VERSION,
+  normalizeMessageProvenanceV1,
+  unknownMessageProvenanceV1,
 } from "../shared/types.ts";
 import {
   appendAgentCatalog,
@@ -213,14 +214,17 @@ import {
   schedulePermissionDecisionAudit,
   schedulePermissionRequestAudit,
 } from "../runs/shared/permission-audit.ts";
-import { setQuietMode } from "../quiet-state.ts";
+import { setQuietMode } from "pi-maestro-settings-core/ui";
 import {
   formatWorkspaceWindowInbox,
   loadWorkspaceWindowInbox,
   resolveWindowInboxAnchor,
   type WindowInboxQuery,
 } from "../sessions/window-inbox.ts";
-import type { SessionMessageResult } from "../sessions/session-core.ts";
+import {
+  normalizeSessionMessageKind,
+  type SessionMessageResult,
+} from "../sessions/session-core.ts";
 
 import {
   AGENT_BUFFER_LIMITS,
@@ -258,6 +262,11 @@ import {
   toStructuredResults,
   emitTeammateResultPublished,
   setAgentStructuredOutput,
+  deferAgentContextMessage,
+  takeDeferredAgentContext,
+  restoreDeferredAgentContext,
+  messageWithDeferredAgentContext,
+  shouldPublishAdditionalTurn,
   trimAgentBuffers,
   wakeSleepingAgent,
 } from "./index.ts";
@@ -274,9 +283,12 @@ import {
   terminateAndRemoveWakeableCohort, wakeableAgentCohorts,
   applyAgentRetryState, applyAgentResultReadyState, clearAgentResultReadyState,
   markSettledResultInspectable, recordChildReclamationOutcome, hasTeammateWidgetWork,
+  deliverDurableFailureWithFallback, trackAgentSettlement,
   emitComplete, safeSendMessage, notifyBackgroundFailure, replyProxyFailure,
+  currentSessionProjectionIdentity,
   deliverTeammateCompleteNotification,
   bindAgentName, removeAgentFromRegistry, resolveAgentCorrelationId,
+  resolveLocalAgentSenderContext,
   agentActiveMs, ts, buildAgentList, buildRoleList,
   handleChildInteractionRequest, handleChildRpcUiRequest,
   claimResultReadyNotice, watchTargetStalledAt,
@@ -499,6 +511,12 @@ export function createTeammateInteractionQueue(
 
   return {
     enqueue,
+    cancelByRequest(requestId, reason) {
+      const waiter = waiting.get(requestId);
+      if (!waiter) return false;
+      waiter.settle(reason, "queue_cancel");
+      return true;
+    },
     cancelForAgent(correlationId, reason) {
       let cancelled = 0;
       for (const waiter of [...waiting.values()]) {
@@ -708,6 +726,37 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+type VerifiedProvenanceInput = Omit<
+  VerifiedMessageProvenanceV1,
+  "version" | "confidence" | "messageId"
+> & { messageId?: string };
+
+function createVerifiedProvenance(input: VerifiedProvenanceInput): VerifiedMessageProvenanceV1 {
+  return {
+    version: MESSAGE_PROVENANCE_VERSION,
+    messageId: input.messageId ?? randomUUID(),
+    source: input.source,
+    messageKind: input.messageKind,
+    deliveryMode: input.deliveryMode,
+    confidence: "verified",
+    sender: input.sender,
+  };
+}
+
+function proxyProvenanceWithMode(
+  provenance: MessageProvenanceV1,
+  deliveryMode: VerifiedMessageProvenanceV1["deliveryMode"],
+): MessageProvenanceV1 {
+  return provenance.confidence === "verified"
+    ? { ...provenance, deliveryMode }
+    : unknownMessageProvenanceV1({
+        from: provenance.legacyLabel,
+        messageId: provenance.messageId,
+        messageKind: provenance.messageKind,
+        deliveryMode,
+      });
+}
+
 // ===========================================================================
 // Flat model: handle proxy requests from child processes
 // ===========================================================================
@@ -889,6 +938,66 @@ export interface TeammateProxyAuthority {
   };
 }
 
+function proxyCallerDependentIds(state: TeammateState, callerCorrelationId: string): Set<string> {
+  const dependentIds = new Set<string>();
+  const visited = new Set<string>([callerCorrelationId]);
+  let currentId = state.activeRuns.get(callerCorrelationId)?.spawnedBy;
+  while (currentId && !visited.has(currentId)) {
+    visited.add(currentId);
+    dependentIds.add(currentId);
+    currentId = state.activeRuns.get(currentId)?.spawnedBy;
+  }
+  return dependentIds;
+}
+
+function proxyWaitCycleDiagnostic(
+  state: TeammateState,
+  callerCorrelationId: string | undefined,
+  action: WaitCycleAction,
+  targets: readonly { kind: string; id: string }[],
+  waitMode?: "all" | "any" | "count",
+  waitCount?: number,
+): WaitCycleDiagnostic | undefined {
+  if (!callerCorrelationId) return undefined;
+  const resolvedTargetIds = targets.map((target, index) => {
+    if (target.kind !== "teammate") return `provider:${target.kind}:${index}`;
+    return resolveAgentCorrelationId(state, target.id) ?? `unresolved:teammate:${index}`;
+  });
+  return validateWaitCycle({
+    callerCorrelationId,
+    action,
+    waitMode,
+    waitCount,
+    resolvedTargetIds,
+    callerDependentIds: proxyCallerDependentIds(state, callerCorrelationId),
+  });
+}
+
+function proxyWaitCycleResult(
+  requestId: string,
+  diagnostic: WaitCycleDiagnostic,
+): Record<string, unknown> {
+  const text = `Wait rejected because the barrier necessarily includes the caller or its ancestor/container: ${diagnostic.cyclicIds.join(", ")}.`;
+  return {
+    type: "teammate_proxy_result",
+    requestId,
+    result: {
+      content: [{ type: "text", text }],
+      isError: true,
+      details: { ...diagnostic, output: [text] },
+    },
+  };
+}
+
+function taskExplicitlyAllowsRootCoordination(task: string | undefined): boolean {
+  if (!task) return false;
+  const normalized = task.toLowerCase();
+  if (!normalized.includes("teammate-send") || !/(?:@root|\broot(?: session)?\b)/.test(normalized)) {
+    return false;
+  }
+  return !/(?:do not|don't|never|must not)\s+(?:call|use|send(?: via)?)?\s*`?teammate-send\b/.test(normalized);
+}
+
 export async function handleProxyRequest(
   pi: ExtensionAPI,
   state: TeammateState,
@@ -907,23 +1016,38 @@ export async function handleProxyRequest(
     senderId: string;
     recipientId: string;
     recipientCorrelationId: string;
-    kind: "lifecycle" | "result" | "steer" | "follow_up" | "task" | "control";
-    mode: "steer" | "follow_up" | "abort" | "notify";
+    kind: "lifecycle" | "result" | "steer" | "follow_up" | "interrupt" | "task" | "control";
+    mode: "steer" | "follow_up" | "interrupt" | "abort" | "notify";
     payload: string;
+    provenance?: MessageProvenanceV1;
   }) => Promise<{ path: string; result: { ok: boolean } }>,
-  workspacePeerSend?: (target: string, message: string, mode: "steer" | "follow_up") => Promise<boolean>,
+  workspacePeerSend?: (
+    target: string,
+    message: string,
+    mode: "steer" | "follow_up",
+    provenance?: MessageProvenanceV1,
+  ) => Promise<boolean>,
   workspacePeerList?: () => Promise<readonly WorkspacePeerWindowListing[]>,
   sessionSend?: (request: {
     selector: string;
     targetCorrelationId?: string;
     senderCorrelationId?: string;
     message: string;
-    mode: "steer" | "follow_up" | "abort";
+    mode: "steer" | "follow_up" | "interrupt" | "abort";
     messageKind?: WorkspacePeerMessageKind;
+    provenance?: MessageProvenanceV1;
   }) => Promise<SessionMessageResult>,
   refreshModelCapabilities?: () => Promise<readonly TeammateModelCapability[]>,
   authority: TeammateProxyAuthority = {},
 ): Promise<void> {
+  let forkSnapshotDirectory: string | undefined;
+  let forkSnapshotExecutionStarted = false;
+  let forkSnapshotCleaned = false;
+  const cleanupForkSnapshot = (): void => {
+    if (forkSnapshotCleaned) return;
+    forkSnapshotCleaned = true;
+    if (forkSnapshotDirectory) rmSync(forkSnapshotDirectory, { recursive: true, force: true });
+  };
   let replied = false;
   const reply = (message: unknown): void => {
     if (replied) return;
@@ -946,10 +1070,27 @@ export async function handleProxyRequest(
     },
   });
   const dispatchGeneration = state.sessionGeneration ?? 0;
+  const dispatchProjection = currentSessionProjectionIdentity(state);
   const ownsDispatchGeneration = (): boolean =>
-    (state.sessionGeneration ?? 0) === dispatchGeneration;
+    (state.sessionGeneration ?? 0) === dispatchGeneration
+    && (!dispatchProjection || (state.currentWorkspaceId === dispatchProjection.workspaceId
+      && state.currentSessionId === dispatchProjection.sessionId
+      && state.currentSourceId === dispatchProjection.sourceId));
   const parentCid = resolveProxyParentCorrelationId(event, spawnedBy, state);
   const parentSessionId = parentCid ? state.activeRuns.get(parentCid)?.sessionId : undefined;
+  const parentRuntimeGeneration = parentCid
+    ? state.activeRuns.get(parentCid)?.runtimeGeneration
+    : undefined;
+  const rootOwnerId = state.currentSessionId ?? parentSessionId ?? `process-${process.pid}`;
+  const proxySender = (): Exclude<MessageSenderIdentityV1, { kind: "unknown" }> =>
+    parentCid
+      ? {
+          kind: "teammate-agent",
+          ownerId: rootOwnerId,
+          correlationId: parentCid,
+          label: state.activeRuns.get(parentCid)?.name ?? state.activeRuns.get(parentCid)?.agent ?? parentCid.slice(0, 8),
+        }
+      : { kind: "root-agent", ownerId: rootOwnerId, label: "main" };
   const reservesProxyDispatch = tool === "teammate" && typeof requestId === "string";
   if (reservesProxyDispatch) {
     const duplicate = state.pendingProxyDispatchRequests?.has(requestId)
@@ -1058,15 +1199,6 @@ export async function handleProxyRequest(
         return;
       }
       const allTasks = normalization.tasks;
-      if (allTasks.some((task) => task.name === MONITOR_SESSION_NAME)) {
-        abandonPendingProxyDispatch();
-        reply({ type: "teammate_proxy_result", requestId, result: {
-          content: [{ type: "text", text: `Task name "${MONITOR_SESSION_NAME}" is reserved for the host-owned Monitor evaluator.` }],
-          isError: true,
-          details: { mode: normalization.isMultiTask ? inferGraphMode(allTasks) : "single", results: [] },
-        }});
-        return;
-      }
       const budget = checkActiveAgentBudget(state, allTasks.length);
       if (!budget.allowed) {
         abandonPendingProxyDispatch();
@@ -1115,12 +1247,50 @@ export async function handleProxyRequest(
       }
       state.pendingProxyDispatchParents?.delete(requestId);
 
+      const spawnerAgent = parentCid ? state.activeRuns.get(parentCid) : undefined;
+      const forkRequested = allTasks.some((task) => task.context === "fork");
+      let nestedParentSessionFile = spawnerAgent?.sessionFile ?? state.mainSessionFile;
+      if (forkRequested) {
+        if (!parentCid || !spawnerAgent?.sessionFile) {
+          throw new Error("fork-snapshot-invalid (source-read-failed): spawning agent session file is unavailable");
+        }
+        const snapshot = createForkSnapshot({
+          sourcePath: spawnerAgent.sessionFile,
+          spawningToolCallId: typeof event.spawningToolCallId === "string"
+            ? event.spawningToolCallId
+            : "",
+          destination: { kind: "temp" },
+        });
+        if (!snapshot.ok) {
+          throw new Error(
+            `${snapshot.diagnostic.kind} (${snapshot.diagnostic.code}): ${snapshot.diagnostic.message}`,
+          );
+        }
+        nestedParentSessionFile = snapshot.snapshotPath;
+        forkSnapshotDirectory = snapshot.temporaryDirectory;
+        if (snapshot.injectedCompactionBoundary) {
+          logDiagnosticWarn(
+            "[pi-maestro-teammate] nested fork context truncated: injected a compaction boundary into the fork snapshot because the spawning agent history exceeded the fork compaction threshold; the child sees only recent retained context plus a summary instead of the full fork-parent history.",
+          );
+        }
+      }
+
       const taskNames = new Set(normalizedTasks?.filter((task) => task.name).map((task) => task.name!) ?? []);
       const taskIndexByName = new Map<string, number>();
       normalizedTasks?.forEach((task, index) => {
         if (task.name) taskIndexByName.set(task.name, index);
       });
       const taskCorrelationIds: string[] = normalizedTasks?.map(() => randomUUID()) ?? [];
+      const initialTaskProvenanceByCorrelationId = new Map<string, MessageProvenanceV1>();
+      for (const childId of normalizedTasks ? taskCorrelationIds : [cid]) {
+        initialTaskProvenanceByCorrelationId.set(childId, createVerifiedProvenance({
+          messageId: `${childId}:initial`,
+          source: "initial-task",
+          messageKind: "task",
+          deliveryMode: "prompt",
+          sender: proxySender(),
+        }));
+      }
       const completionReplyTarget = routedParams.reply_to ?? "caller";
       const completionSessionId = completionReplyTarget === "main"
         ? state.currentSessionId ?? undefined
@@ -1178,6 +1348,16 @@ export async function handleProxyRequest(
       const progressSnapshot = (): AgentProgressSnapshot[] =>
         [...progressState.values()].sort((left, right) => left.taskIndex - right.taskIndex);
       const pendingProgressByTask = new Map<number, AgentProgress>();
+      const refreshProxyRuntimeProjection = (agent: ActiveAgent): void => {
+        agent.runtime = projectAgentRuntime({
+          status: agent.status,
+          phase: agent.phase,
+          resultReadyAt: agent.resultReadyAt,
+          lastActivityAt: agent.lastActivityAt,
+          pendingInteractions: agent.pendingInteractions?.size,
+          turn: agent.turn,
+        });
+      };
 
       const abortCtrl = new AbortController();
       const taskAbortControllers = normalizedTasks?.map(() => new AbortController()) ?? [];
@@ -1191,11 +1371,13 @@ export async function handleProxyRequest(
       const activeAgent: ActiveAgent = {
         agent: normalizedTasks ? `graph(${normalizedTasks.length})` : singleTask.agent,
         name: normalizedTasks ? undefined : singleTask.name,
+        ...(normalizedTasks ? {} : { task: singleTask.prompt }),
         correlationId: cid,
         startedAt: Date.now(),
         abortController: abortCtrl,
         ...(normalizedTasks ? { graphAbortController: abortCtrl } : {}),
         ownsChildProcess: !normalizedTasks,
+        ...(normalizedTasks ? {} : { initialMessageProvenance: initialTaskProvenanceByCorrelationId.get(cid) }),
         inbox: [],
         outputLog: [],
         lastActivityAt: Date.now(),
@@ -1218,6 +1400,7 @@ export async function handleProxyRequest(
         ...(normalizedTasks ? { progress: progressSnapshot() } : {}),
       };
       state.activeRuns.set(cid, activeAgent);
+      refreshProxyRuntimeProjection(activeAgent);
       trackProxyDispatch(state, requestId, cid);
       if (!normalizedTasks && singleTask.name) bindAgentName(state, singleTask.name, cid);
 
@@ -1282,6 +1465,7 @@ export async function handleProxyRequest(
           wakeable,
           terminalStatus === "terminated",
           structuredResults,
+          dispatchProjection,
         );
       };
 
@@ -1303,7 +1487,13 @@ export async function handleProxyRequest(
       let nestedCompletionDelivered = false;
       const nestedColdRestarting = new Set<string>();
       const nestedPublicationCount = new Map<string, number>();
+      const nestedKnownWarnings = new Map<string, Set<string>>();
+      const nestedAdditionalNotification = new WeakMap<SingleResult, boolean>();
       const nestedAdditionalSeeds = new Map<string, CompletionDispatchSeed>();
+      const nestedPublishedResultsByCorrelation = new Map<string, {
+        result: SingleResult;
+        resourceAcknowledged: boolean;
+      }>();
       const finishProxyDispatchTracking = (): boolean => {
         const cancelled = state.cancelledProxyDispatches?.get(requestId) === cid;
         if (state.proxyDispatchByRequest?.get(requestId) === cid) {
@@ -1328,7 +1518,7 @@ export async function handleProxyRequest(
             originCwd: result.originCwd ?? dispatchOriginCwd,
             ...(result.name ? { name: result.name } : {}),
             agent: result.agent,
-            summary: displayMessageForResult(result).replace(/\s+/g, " ").trim().slice(0, 4_096),
+            summary: truncateUtf8Head(displayMessageForResult(result).replace(/\s+/g, " ").trim(), 4_096),
             outcome,
           };
         });
@@ -1345,14 +1535,14 @@ export async function handleProxyRequest(
       const publishNestedDurableCompletion = async (
         publication: NestedCompletion,
         terminalStatus: AgentTerminalStatus,
-      ): Promise<CompletionOutboxRecord | undefined> => {
-        if (!completionDurable || !completionSeed || !authority.completion) return undefined;
+      ): Promise<CompletionPublishResult> => {
+        if (!completionDurable || !completionSeed || !authority.completion) return { finalized: false };
         return authority.completion.coordinator.publishCompletion({
           dispatchId: completionSeed.dispatchId,
           reservationId: completionSeed.reservationId,
           kind: normalizedTasks ? "graph" : "single",
           outcome: terminalStatus === "terminated" ? "terminated" : publication.exitCode === 0 ? "completed" : "failed",
-          summary: publication.summary.slice(0, 4_096),
+          summary: truncateUtf8Head(publication.summary, 4_096),
           resources: nestedResources(publication.results),
           finalizedAt: Date.now(),
         });
@@ -1408,6 +1598,7 @@ export async function handleProxyRequest(
             },
           };
           const fallbackDelivery = (): void => {
+            if (!ownsDispatchGeneration()) return;
             const replyTarget = resolveAgentCompletionTarget(activeAgent);
             const delivered = deliverTeammateCompleteNotification({
               pi,
@@ -1416,16 +1607,19 @@ export async function handleProxyRequest(
               replyTarget,
               parentCid,
               parentSessionId,
-              sessionGeneration: state.sessionGeneration ?? 0,
+              sessionGeneration: dispatchGeneration,
+              parentRuntimeGeneration,
             });
             if (!delivered) markSettledResultInspectable(state, cid);
           };
-          void publishNestedDurableCompletion(nestedPublication, terminalStatus).then((record) => {
-            if (!record) {
+          void publishNestedDurableCompletion(nestedPublication, terminalStatus).then((result) => {
+            if (!ownsDispatchGeneration()) return;
+            if (!result.finalized) {
               fallbackDelivery();
               return;
             }
-            if (record.replyTarget !== "caller" || !authority.completion) return;
+            const record = result.record;
+            if (!record || record.replyTarget !== "caller" || !authority.completion) return;
             const delivered = deliverTeammateCompleteNotification({
               pi,
               state,
@@ -1433,12 +1627,19 @@ export async function handleProxyRequest(
               replyTarget: "caller",
               parentCid,
               parentSessionId,
-              sessionGeneration: state.sessionGeneration ?? 0,
+              sessionGeneration: dispatchGeneration,
+              parentRuntimeGeneration,
             });
             if (!delivered) markSettledResultInspectable(state, cid);
-          }).catch((error) => {
-            console.warn("[pi-maestro-teammate] durable nested completion failed; using passive delivery:", error);
+          }, (error) => {
+            if (!ownsDispatchGeneration()) return;
+            // publishCompletion rejects only before finalizeDelivery crosses the
+            // commit point. Errors from the fulfilled delivery handler below
+            // must never route into this direct fallback.
+            logDiagnosticWarn("[pi-maestro-teammate] durable nested completion failed before finalization; using passive delivery:", error);
             fallbackDelivery();
+          }).catch((error) => {
+            logDiagnosticWarn("[pi-maestro-teammate] post-finalize nested delivery handler failed; durable recovery retained:", error);
           });
         }
         finishProxyDispatchTracking();
@@ -1454,6 +1655,7 @@ export async function handleProxyRequest(
       const publishAdditionalNestedTurn = (
         result: SingleResult,
         terminalStatus: AgentTerminalStatus,
+        notifyModel: boolean,
       ): void => {
         if (!ownsDispatchGeneration() || nestedColdRestarting.has(result.correlationId)) return;
         const target = state.activeRuns.get(result.correlationId);
@@ -1468,9 +1670,12 @@ export async function handleProxyRequest(
           wakeable,
           terminalStatus === "terminated",
           toStructuredResults([result], dispatchOriginCwd),
+          dispatchProjection,
         );
+        if (!notifyModel) return;
         const lastMessage = displayMessageForResult(result);
         const fallbackDelivery = (): void => {
+          if (!ownsDispatchGeneration()) return;
           if (!deliverTeammateCompleteNotification({
             pi,
             state,
@@ -1483,7 +1688,8 @@ export async function handleProxyRequest(
             replyTarget: resolveAgentCompletionTarget(activeAgent),
             parentCid,
             parentSessionId,
-            sessionGeneration: state.sessionGeneration ?? 0,
+            sessionGeneration: dispatchGeneration,
+            parentRuntimeGeneration,
           })) markSettledResultInspectable(state, result.correlationId);
         };
         const additionalSeed = result.publicationId
@@ -1499,10 +1705,16 @@ export async function handleProxyRequest(
           reservationId: additionalSeed.reservationId,
           kind: "additional",
           outcome: terminalStatus === "terminated" ? "terminated" : result.exitCode === 0 ? "completed" : "failed",
-          summary: lastMessage,
+          summary: truncateUtf8Head(lastMessage, 4_096),
           resources: nestedResources([result]),
           finalizedAt: Date.now(),
-        }).then((record) => {
+        }).then((publishResult) => {
+          if (!ownsDispatchGeneration()) return;
+          if (!publishResult.finalized) {
+            fallbackDelivery();
+            return;
+          }
+          const record = publishResult.record;
           if (!record || record.replyTarget !== "caller") return;
           const delivered = deliverTeammateCompleteNotification({
             pi,
@@ -1511,12 +1723,16 @@ export async function handleProxyRequest(
             replyTarget: "caller",
             parentCid,
             parentSessionId,
-            sessionGeneration: state.sessionGeneration ?? 0,
+            sessionGeneration: dispatchGeneration,
+            parentRuntimeGeneration,
           });
           if (!delivered) markSettledResultInspectable(state, result.correlationId);
-        }).catch((error) => {
-          console.warn("[pi-maestro-teammate] durable nested additional completion failed; using passive delivery:", error);
+        }, (error) => {
+          if (!ownsDispatchGeneration()) return;
+          logDiagnosticWarn("[pi-maestro-teammate] durable nested additional completion failed before finalization; using passive delivery:", error);
           fallbackDelivery();
+        }).catch((error) => {
+          logDiagnosticWarn("[pi-maestro-teammate] post-finalize nested additional delivery handler failed; durable recovery retained:", error);
         });
       };
 
@@ -1525,11 +1741,13 @@ export async function handleProxyRequest(
         const childAgent: ActiveAgent = {
           agent: task.agent,
           name: task.name,
+          task: task.prompt,
           correlationId: childId,
           startedAt: Date.now(),
           abortController: taskAbortControllers[index],
           graphAbortController: abortCtrl,
           ownsChildProcess: true,
+          initialMessageProvenance: initialTaskProvenanceByCorrelationId.get(childId),
           inbox: [],
           outputLog: [],
           lastActivityAt: Date.now(),
@@ -1550,20 +1768,20 @@ export async function handleProxyRequest(
           ...(task.todos ? { todos: [...task.todos] } : {}),
         };
         state.activeRuns.set(childId, childAgent);
+        refreshProxyRuntimeProjection(childAgent);
         if (task.name) bindAgentName(state, task.name, childId);
       });
       // Same P4 ordering as the root path: the full graph is registered before
       // any started event can re-enter admission synchronously.
       normalizedTasks?.forEach((task, index) => {
         const childAgent = state.activeRuns.get(taskCorrelationIds[index]);
-        if (childAgent) emitTeammateStarted(pi, childAgent);
+        if (childAgent) emitTeammateStarted(pi, childAgent, dispatchProjection ? { projection: dispatchProjection } : {});
       });
       // After the whole graph is registered: an onChildStatus callback can
       // synchronously trigger further dispatches, which must see the complete
       // live tally rather than an empty registry (P4).
       reportChildStatus("running");
 
-      const spawnerAgent = parentCid ? state.activeRuns.get(parentCid) : undefined;
       const spawnerLabel = spawnerAgent?.name ?? spawnerAgent?.agent ?? "proxy";
       safeSendMessage(
         pi,
@@ -1574,9 +1792,10 @@ export async function handleProxyRequest(
         },
         { triggerTurn: true },
       );
-      emitTeammateStarted(pi, activeAgent);
+      emitTeammateStarted(pi, activeAgent, dispatchProjection ? { projection: dispatchProjection } : {});
 
       const processProxyProgress = (data: AgentProgress) => {
+        if (!ownsDispatchGeneration()) return;
         const taskIndex = data.taskIndex ?? taskCorrelationIds.indexOf(data.correlationId ?? "");
         if (taskIndex < 0) return;
         const existing = progressState.get(taskIndex);
@@ -1667,9 +1886,15 @@ export async function handleProxyRequest(
             }
           }
         }
+        if (childAgent) {
+          refreshProxyRuntimeProjection(childAgent);
+          entry.runtime = childAgent.runtime;
+          entry.turn = childAgent.turn;
+        }
       };
 
       const publishProxyProgress = (data: AgentProgress): void => {
+        if (!ownsDispatchGeneration()) return;
         const taskIndex = data.taskIndex ?? taskCorrelationIds.indexOf(data.correlationId ?? "");
         const existing = taskIndex >= 0 ? progressState.get(taskIndex) : undefined;
         const taskCorrelationId = data.correlationId ?? existing?.correlationId ?? cid;
@@ -1708,6 +1933,7 @@ export async function handleProxyRequest(
         const currentProgress = normalizedTasks ? progressSnapshot() : [task];
         pi.events.emit(TEAMMATE_MESSAGE_EVENT, {
           ...task,
+          ...(dispatchProjection ? { projection: dispatchProjection } : {}),
           correlationId: cid,
           taskCorrelationId,
           progress: currentProgress,
@@ -1733,6 +1959,7 @@ export async function handleProxyRequest(
         const running = runningTool ?? entries.find((entry) => entry.status === "running");
         const phase = aggregateAgentRunPhase(entries);
         activeAgent.phase = phase ?? activeAgent.phase;
+        refreshProxyRuntimeProjection(activeAgent);
         return {
           agent: activeAgent.agent,
           ...(!normalizedTasks && singleTask.name ? { name: singleTask.name } : {}),
@@ -1760,6 +1987,10 @@ export async function handleProxyRequest(
       // and publish on every streaming token, which drove a full parent-side
       // re-render per delta — the dominant cost of nested dispatches.
       const proxyProgressFlushGate = createProgressFlushGate(() => {
+        if (!ownsDispatchGeneration()) {
+          pendingProgressByTask.clear();
+          return;
+        }
         const pending = [...pendingProgressByTask.values()];
         pendingProgressByTask.clear();
         const latest = pending[pending.length - 1];
@@ -1773,9 +2004,19 @@ export async function handleProxyRequest(
         }
         publishProxyProgress(latest);
         reportChildStatus(childCallStatusForProgress(latest.status), latest);
-      });
+      }, 300, ownsDispatchGeneration);
 
       const nestedModelRegistryAuthority = publishedModelRegistryPairSync(state.baseCwd)?.dispatch;
+      const initialTurnContext: AgentTurnTriggerContextV1 | undefined = normalizedTasks
+        ? undefined
+        : {
+            version: AGENT_TURN_VERSION,
+            turnId: randomUUID(),
+            correlationId: activeAgent.correlationId,
+            runtimeGeneration: activeAgent.runtimeGeneration ?? 0,
+            promptSeq: activeAgent.promptSeq ?? 1,
+            trigger: normalizeMessageProvenanceV1(activeAgent.initialMessageProvenance),
+          };
       const runOpts: RunTeammateOptions = {
         ...runtimeOptions,
         baseCwd: state.baseCwd,
@@ -1788,8 +2029,12 @@ export async function handleProxyRequest(
         maxDispatchDepth: childMaxDispatchDepth,
         signal: abortCtrl.signal,
         runtimeGeneration: activeAgent.runtimeGeneration,
+        initialMessageProvenance: activeAgent.initialMessageProvenance,
+        initialMessageProvenanceOf: (childId) => state.activeRuns.get(childId)?.initialMessageProvenance,
+        ...(initialTurnContext ? { initialTurnContext } : {}),
+        ...(state.recordTurnEvent ? { recordTurnEvent: state.recordTurnEvent } : {}),
         ...(normalizedTasks ? { taskSignals: taskAbortControllers.map((controller) => controller.signal) } : {}),
-        parentSessionFile: spawnerAgent?.sessionFile ?? state.mainSessionFile,
+        parentSessionFile: nestedParentSessionFile,
         initialLeaseToken: (childId: string) => {
           const target = state.activeRuns.get(childId) ?? activeAgent;
           return target.lease ? leaseToken(target.lease) : undefined;
@@ -1854,9 +2099,35 @@ export async function handleProxyRequest(
         onResultPublished: async (result, originCwd) => {
           const publicationCount = (nestedPublicationCount.get(result.correlationId) ?? 0) + 1;
           nestedPublicationCount.set(result.correlationId, publicationCount);
-          let resultSeed = publicationCount === 1 ? completionSeed : undefined;
-          let resultDurable = publicationCount === 1 ? completionDurable : false;
-          if (publicationCount > 1 && completionSeed && authority.completion && result.publicationId) {
+          const knownWarnings = nestedKnownWarnings.get(result.correlationId) ?? new Set<string>();
+          nestedKnownWarnings.set(result.correlationId, knownWarnings);
+          const notifyAdditional = publicationCount === 1
+            ? true
+            : shouldPublishAdditionalTurn(result, knownWarnings);
+          if (publicationCount === 1) {
+            for (const warning of result.warnings ?? []) {
+              const normalized = warning.trim();
+              if (normalized) knownWarnings.add(normalized);
+            }
+          }
+          nestedAdditionalNotification.set(result, notifyAdditional);
+          const previousPublication = nestedPublishedResultsByCorrelation.get(result.correlationId);
+          const retriesMainPublication = publicationCount > 1
+            && completionDurable
+            && completionSeed !== undefined
+            && previousPublication?.resourceAcknowledged === false;
+          let resultSeed = publicationCount === 1 || retriesMainPublication
+            ? completionSeed
+            : undefined;
+          let resultDurable = publicationCount === 1 || retriesMainPublication
+            ? completionDurable
+            : false;
+          if (publicationCount > 1
+            && !retriesMainPublication
+            && notifyAdditional
+            && completionSeed
+            && authority.completion
+            && result.publicationId) {
             const additionalSeed: CompletionDispatchSeed = {
               ...completionSeed,
               dispatchId: result.publicationId,
@@ -1885,7 +2156,15 @@ export async function handleProxyRequest(
               ? "terminated"
               : result.exitCode === 0 ? "completed" : "failed";
           }
-          return emitTeammateResultPublished(pi, result, originCwd);
+          const publication = await emitTeammateResultPublished(pi, result, originCwd);
+          const isMainPublication = resultSeed?.dispatchId === completionSeed?.dispatchId;
+          if (!previousPublication || (!previousPublication.resourceAcknowledged && isMainPublication)) {
+            nestedPublishedResultsByCorrelation.set(result.correlationId, {
+              result,
+              resourceAcknowledged: publication.resourceAcknowledged,
+            });
+          }
+          return resultDurable ? publication : undefined;
         },
         onTurnComplete: (result, terminalStatus) => {
           const canonicalStatus = terminalStatusForResult(result, terminalStatus);
@@ -1920,9 +2199,18 @@ export async function handleProxyRequest(
               : canonicalStatus === "failed" ? "failed" : "completed");
           }
           deliverNestedCompletion();
-          if (repeatedTurn) publishAdditionalNestedTurn(result, canonicalStatus);
+          if (repeatedTurn) publishAdditionalNestedTurn(
+            result,
+            canonicalStatus,
+            nestedAdditionalNotification.get(result)
+              ?? shouldPublishAdditionalTurn(
+                result,
+                nestedKnownWarnings.get(result.correlationId) ?? new Set<string>(),
+              ),
+          );
         },
         onProgress: (data) => {
+          if (!ownsDispatchGeneration()) return;
           // Refreshed on every branch. This is the only input to every stall
           // verdict (the status widget, teammate-wait, teammate-list), and the
           // single-task path never wrote it — so the most common nested shape
@@ -1953,15 +2241,20 @@ export async function handleProxyRequest(
         },
         onChildRequest: (evt, rep) => {
           if (!ownsDispatchGeneration()) {
-            rep({
-              type: "teammate_proxy_result",
-              requestId: evt.requestId,
-              result: {
-                content: [{ type: "text", text: "Parent session generation changed; stale child request rejected." }],
-                isError: true,
-                details: { mode: "single", results: [] },
-              },
-            });
+            const error = new Error("Parent session generation changed; stale child request rejected.");
+            if (evt.type === "teammate_interaction_request" || evt.type === "teammate_rpc_ui_request") {
+              replyChildRequestFailure(evt, rep, error);
+            } else {
+              rep({
+                type: "teammate_proxy_result",
+                requestId: evt.requestId,
+                result: {
+                  content: [{ type: "text", text: error.message }],
+                  isError: true,
+                  details: { mode: "single", results: [] },
+                },
+              });
+            }
             return;
           }
           if (evt.type === "teammate_interaction_request" || evt.type === "teammate_rpc_ui_request") {
@@ -1969,6 +2262,10 @@ export async function handleProxyRequest(
             return;
           }
           if (evt.type === "teammate_proxy_cancel" && typeof evt.requestId === "string") {
+            state.cancelInteractionRequest?.(
+              evt.requestId,
+              "The requesting teammate cancelled this interaction.",
+            );
             cancelProxyDispatch(state, evt.requestId);
             return;
           }
@@ -1977,6 +2274,7 @@ export async function handleProxyRequest(
             undefined,
             workspacePeerSend,
             workspacePeerList,
+            sessionSend,
           );
         },
       };
@@ -1985,7 +2283,7 @@ export async function handleProxyRequest(
         target: ActiveAgent,
         task: NormalizedTask,
       ): void => {
-        target.restart = (message: string): boolean => {
+        target.restart = (message: string, provenance?: MessageProvenanceV1): boolean => {
           const checkpoint = target.sessionFile;
           if (
             target.restartPending
@@ -1997,6 +2295,8 @@ export async function handleProxyRequest(
           const generation = (target.runtimeGeneration ?? 0) + 1;
           const controller = new AbortController();
           target.runtimeGeneration = generation;
+          target.promptSeq = (target.promptSeq ?? 0) + 1;
+          target.loopSeq = 0;
           target.abortController = controller;
           target.graphAbortController = controller;
           target.lease = createChildLease();
@@ -2006,7 +2306,22 @@ export async function handleProxyRequest(
           target.failedAt = undefined;
           target.resultReadyAt = undefined;
           target.lastActivityAt = Date.now();
+          target.initialMessageProvenance = normalizeMessageProvenanceV1(provenance, {
+            messageId: provenance?.messageId ?? randomUUID(),
+            messageKind: "message",
+            deliveryMode: "prompt",
+          });
           nestedColdRestarting.add(target.correlationId);
+          let restartDeliverySettled = false;
+          let settleRestartDelivery!: (accepted: boolean) => void;
+          const restartDelivery = new Promise<boolean>((resolve) => {
+            settleRestartDelivery = (accepted) => {
+              if (restartDeliverySettled) return;
+              restartDeliverySettled = true;
+              resolve(accepted);
+            };
+          });
+          target.restartDelivery = restartDelivery;
           const ownsRuntime = (): boolean =>
             state.activeRuns.get(target.correlationId) === target
             && target.runtimeGeneration === generation;
@@ -2019,10 +2334,21 @@ export async function handleProxyRequest(
             signal: controller.signal,
             resumeSessionFile: checkpoint,
             runtimeGeneration: generation,
+            initialMessageProvenance: target.initialMessageProvenance,
+            initialTurnContext: {
+              version: AGENT_TURN_VERSION,
+              turnId: randomUUID(),
+              correlationId: target.correlationId,
+              runtimeGeneration: generation,
+              promptSeq: target.promptSeq ?? 1,
+              trigger: normalizeMessageProvenanceV1(target.initialMessageProvenance),
+            },
           };
           const onChildSpawned = runOpts.onChildSpawned;
           restartOptions.onChildSpawned = (stdin, sendControl, sessionDir, childId, callbackGeneration) => {
-            if (ownsRuntime()) onChildSpawned?.(stdin, sendControl, sessionDir, childId ?? target.correlationId, callbackGeneration);
+            if (!ownsRuntime()) return;
+            onChildSpawned?.(stdin, sendControl, sessionDir, childId ?? target.correlationId, callbackGeneration);
+            settleRestartDelivery(true);
           };
           const onChildEvent = runOpts.onChildEvent;
           restartOptions.onChildEvent = (event) => {
@@ -2068,6 +2394,7 @@ export async function handleProxyRequest(
               true,
               status === "terminated",
               toStructuredResults([terminalResult], dispatchOriginCwd),
+              dispatchProjection,
             );
             deliverTeammateCompleteNotification({
               pi,
@@ -2081,7 +2408,8 @@ export async function handleProxyRequest(
               replyTarget: resolveAgentCompletionTarget(target),
               parentCid,
               parentSessionId,
-              sessionGeneration: state.sessionGeneration ?? 0,
+              sessionGeneration: dispatchGeneration,
+              parentRuntimeGeneration,
             });
           };
           const onTurnComplete = runOpts.onTurnComplete;
@@ -2092,7 +2420,7 @@ export async function handleProxyRequest(
             deliverRestartCompletion();
           };
 
-          target.restartPending = runSingleTeammate(
+          target.restartPending = trackAgentSettlement(state, runSingleTeammate(
             singleRunParamsOf(task, {
               task: message,
               context: "fresh",
@@ -2114,7 +2442,9 @@ export async function handleProxyRequest(
             target.outputLog.push(`[${new Date().toISOString().slice(11, 19)}] ! cold resume failed: ${text}`);
             trimAgentBuffers(target, true);
           }).finally(() => {
+            settleRestartDelivery(false);
             nestedColdRestarting.delete(target.correlationId);
+            if (target.restartDelivery === restartDelivery) target.restartDelivery = undefined;
             if (!ownsRuntime()) return;
             if (target.status === "failed" && existsSync(checkpoint)) {
               target.status = "sleeping";
@@ -2123,7 +2453,7 @@ export async function handleProxyRequest(
               target.sleptAt = Date.now();
             }
             target.restartPending = undefined;
-          });
+          }));
           return true;
         };
       };
@@ -2134,7 +2464,7 @@ export async function handleProxyRequest(
       });
       else installNestedColdRestart(activeAgent, singleTask);
 
-      const executeNested = async () => {
+      const executeNestedCore = async () => {
         if (normalizedTasks) {
           const mode = inferGraphMode(normalizedTasks);
           let results: SingleResult[] | undefined;
@@ -2231,6 +2561,10 @@ export async function handleProxyRequest(
           lifecyclePending: result.lifecyclePending === true,
         };
       };
+      const executeNested = (): ReturnType<typeof executeNestedCore> => {
+        forkSnapshotExecutionStarted = true;
+        return trackAgentSettlement(state, executeNestedCore().finally(cleanupForkSnapshot));
+      };
 
       const settleNestedExecutionFailure = (error: unknown): string => {
         const message = error instanceof Error ? error.message : String(error);
@@ -2250,37 +2584,76 @@ export async function handleProxyRequest(
         return message;
       };
 
+      const nestedFailureResult = (
+        task: NormalizedTask | undefined,
+        taskCorrelationId: string,
+        agent: string,
+        message: string,
+      ): SingleResult => ({
+        agent,
+        ...(task?.name ? { name: task.name } : {}),
+        task: task?.prompt ?? singleTask.prompt,
+        exitCode: 1,
+        messages: [{ role: "assistant", content: message }],
+        usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0, turns: 0 },
+        model: task?.model ?? "",
+        correlationId: taskCorrelationId,
+        publicationId: randomUUID(),
+        originCwd: task?.cwd ?? dispatchOriginCwd,
+        durationMs: Date.now() - activeAgent.startedAt,
+        wakeable: false,
+        terminalStatus: "failed",
+        completionDispatchId: completionSeed?.dispatchId,
+        completionReservationId: completionSeed?.reservationId,
+        completionOutcome: "failed",
+      });
+      const publishNestedCanonicalFailureResult = async (result: SingleResult): Promise<void> => {
+        const publication = await emitTeammateResultPublished(pi, result, result.originCwd ?? dispatchOriginCwd);
+        nestedPublishedResultsByCorrelation.set(result.correlationId, {
+          result,
+          resourceAcknowledged: publication.resourceAcknowledged,
+        });
+        if (!publication.resourceAcknowledged) {
+          throw publication.captureError ?? new Error(
+            `Canonical nested teammate result ${result.correlationId} was not durably acknowledged.`,
+          );
+        }
+      };
       const publishNestedFailure = async (error: unknown): Promise<boolean> => {
         if (!completionDurable || !completionSeed || !authority.completion) return false;
         const message = error instanceof Error ? error.message : String(error);
-        const result: SingleResult = {
-          agent: activeAgent.agent,
-          task: singleTask.prompt,
-          exitCode: 1,
-          messages: [{ role: "assistant", content: message }],
-          usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0, turns: 0 },
-          model: "",
-          correlationId: cid,
-          publicationId: randomUUID(),
-          originCwd: dispatchOriginCwd,
-          durationMs: Date.now() - activeAgent.startedAt,
-          wakeable: false,
-          terminalStatus: "failed",
-          completionDispatchId: completionSeed.dispatchId,
-          completionReservationId: completionSeed.reservationId,
-          completionOutcome: "failed",
-        };
-        await emitTeammateResultPublished(pi, result, dispatchOriginCwd);
-        await authority.completion.coordinator.publishCompletion({
+        const failureResults: SingleResult[] = [];
+        if (!normalizedTasks) {
+          const result = nestedFailureResult(undefined, cid, activeAgent.agent, message);
+          await publishNestedCanonicalFailureResult(result);
+          failureResults.push(result);
+        } else {
+          for (let index = 0; index < taskCorrelationIds.length; index += 1) {
+            const taskCorrelationId = taskCorrelationIds[index]!;
+            const existing = nestedPublishedResultsByCorrelation.get(taskCorrelationId);
+            if (existing?.resourceAcknowledged && existing.result.publicationId) {
+              failureResults.push(existing.result);
+              continue;
+            }
+            const task = normalizedTasks[index];
+            const result = nestedFailureResult(task, taskCorrelationId, task?.agent ?? activeAgent.agent, message);
+            await publishNestedCanonicalFailureResult(result);
+            failureResults.push(result);
+          }
+        }
+        const summary = normalizedTasks
+          ? `${message}\n${failureResults.map((result) => displayMessageForResult(result)).join("\n")}`
+          : message;
+        const published = await authority.completion.coordinator.publishCompletion({
           dispatchId: completionSeed.dispatchId,
           reservationId: completionSeed.reservationId,
           kind: "failure",
           outcome: "failed",
-          summary: message,
-          resources: nestedResources([result]),
+          summary: truncateUtf8Head(summary, 4_096),
+          resources: nestedResources(failureResults),
           finalizedAt: Date.now(),
         });
-        return true;
+        return published.finalized;
       };
 
       const mode = normalizedTasks ? inferGraphMode(normalizedTasks) : "single";
@@ -2313,11 +2686,23 @@ export async function handleProxyRequest(
           const cancelled = finishProxyDispatchTracking();
           if (cancelled || !ownsDispatchGeneration()) return;
           settleNestedExecutionFailure(error);
-          void publishNestedFailure(error).then((durable) => {
-            if (!durable) notifyBackgroundFailure(pi, requestId, activeAgent.agent, cid, error, state);
-          }).catch((durabilityError) => {
-            console.warn("[pi-maestro-teammate] durable nested failure failed; using direct delivery:", durabilityError);
-            notifyBackgroundFailure(pi, requestId, activeAgent.agent, cid, error, state);
+          void deliverDurableFailureWithFallback({
+            publishDurableFailure: () => publishNestedFailure(error),
+            ownsDispatchGeneration,
+            fallback: () => notifyBackgroundFailure(
+              pi,
+              requestId,
+              activeAgent.agent,
+              cid,
+              error,
+              state,
+              dispatchProjection,
+            ),
+            onDurabilityError: (durabilityError) => {
+              logDiagnosticWarn("[pi-maestro-teammate] durable nested failure failed before finalization; using direct delivery:", durabilityError);
+            },
+          }).catch((deliveryError) => {
+            logDiagnosticWarn("[pi-maestro-teammate] post-finalize nested failure handler failed; durable recovery retained:", deliveryError);
           });
         });
       };
@@ -2447,6 +2832,13 @@ export async function handleProxyRequest(
     case "teammate-wait": {
       const parentSignal = parentCid ? state.activeRuns.get(parentCid)?.abortController.signal : undefined;
       const name = typeof params.name === "string" ? params.name : undefined;
+      const waitCycle = name
+        ? proxyWaitCycleDiagnostic(state, parentCid, "wait", [{ kind: "teammate", id: name }])
+        : undefined;
+      if (waitCycle) {
+        reply(proxyWaitCycleResult(requestId, waitCycle));
+        return;
+      }
       const result = await withProxyObservation(state, requestId, parentSignal, async (proxySignal) => name
         ? observeTargets({
             action: "wait",
@@ -2503,6 +2895,18 @@ export async function handleProxyRequest(
         reply(crossSessionError("observe"));
         return;
       }
+      const waitCycle = proxyWaitCycleDiagnostic(
+        state,
+        parentCid,
+        observeParams.action,
+        observeParams.targets,
+        observeParams.waitMode,
+        observeParams.waitCount,
+      );
+      if (waitCycle) {
+        reply(proxyWaitCycleResult(requestId, waitCycle));
+        return;
+      }
       const result = await withProxyObservation(
         state,
         requestId,
@@ -2513,7 +2917,7 @@ export async function handleProxyRequest(
         reply(crossSessionError("observe"));
         return;
       }
-      const output = formatObserveResult(result, params.detail !== "summary");
+      const output = formatObserveResult(result, params.detail !== "summary" || params.view === "turns");
       const failed = result.reason === "timeout"
         || result.reason === "aborted"
         || result.observations.some((item) => !item.found || item.outcome === "failure" || item.outcome === "stalled");
@@ -2542,6 +2946,18 @@ export async function handleProxyRequest(
           isError: true,
           details: { output: [validationError] },
         }});
+        return;
+      }
+      const waitCycle = proxyWaitCycleDiagnostic(
+        state,
+        parentCid,
+        monitorParams.action,
+        monitorParams.targets.map((id) => ({ kind: "teammate", id })),
+        monitorParams.waitMode,
+        monitorParams.waitCount,
+      );
+      if (waitCycle) {
+        reply(proxyWaitCycleResult(requestId, waitCycle));
         return;
       }
       const observed = await withProxyObservation(
@@ -2573,11 +2989,31 @@ export async function handleProxyRequest(
     case "teammate-send": {
       const to = params.to as string;
       const message = (params.message as string | undefined) ?? "";
-      const requestedMode = (params.mode as RpcMessageMode) ?? "follow_up";
-      const messageKind = (params.kind as WorkspacePeerMessageKind | undefined) ?? "coordination";
-      const localCid = resolveAgentCorrelationId(state, to);
+      const requestedMode = (params.mode as RpcMessageMode) ?? "steer";
+      const requestedMessageKind = (params.kind as WorkspacePeerMessageKind | undefined) ?? "coordination";
+      const messageKind = normalizeSessionMessageKind(requestedMessageKind) ?? "coordination";
+      const localRootTarget = to === "root" || to === "@root";
+      const localCid = localRootTarget ? undefined : resolveAgentCorrelationId(state, to);
+      const parentAgent = parentCid ? state.activeRuns.get(parentCid) : undefined;
 
-      if (to.startsWith("owner:") && (sessionSend || workspacePeerSend) && !localCid) {
+      if (
+        localRootTarget
+        && parentAgent
+        && messageKind === "coordination"
+        && !taskExplicitlyAllowsRootCoordination(parentAgent.task)
+      ) {
+        reply({ type: "teammate_proxy_result", requestId, result: {
+          content: [{
+            type: "text",
+            text: "Routine child-to-root coordination is disabled. Return findings in the final result. The dispatch prompt must explicitly authorize teammate-send to root; use kind=request only for a hard blocker or kind=supervision for a safety/lifecycle constraint.",
+          }],
+          isError: true,
+          details: { delivered: false, reason: "routine-root-coordination" },
+        }});
+        return;
+      }
+
+      if (((localRootTarget && sessionSend) || to.startsWith("owner:")) && (sessionSend || workspacePeerSend) && !localCid) {
         if (!message && requestedMode !== "abort") {
           reply({ type: "teammate_proxy_result", requestId, result: {
             content: [{ type: "text", text: `"message" is required for mode "${requestedMode}".` }],
@@ -2600,6 +3036,13 @@ export async function handleProxyRequest(
           return;
         }
         const routedMode = messageKind === "status" ? "follow_up" : requestedMode;
+        const provenance = createVerifiedProvenance({
+          messageId: requestId,
+          source: "session-router",
+          messageKind,
+          deliveryMode: routedMode,
+          sender: proxySender(),
+        });
         const delivery: SessionMessageResult = sessionSend
           ? await sessionSend({
             selector: to,
@@ -2607,10 +3050,12 @@ export async function handleProxyRequest(
             message,
             mode: routedMode,
             messageKind,
+            provenance,
           })
-          : { delivered: await workspacePeerSend!(to, message, routedMode) };
+          : { delivered: await workspacePeerSend!(to, message, routedMode, provenance) };
+        const targetLabel = localRootTarget ? "root session" : `workspace target ${to}`;
         if (!delivery.delivered) {
-          const baseError = delivery.error ?? `Message rejected for workspace target ${to}.`;
+          const baseError = delivery.error ?? `Message rejected for ${targetLabel}.`;
           const ambiguous = delivery.receipt?.publicationStage === "published"
             && !/may still have been delivered/i.test(baseError)
             ? " The message may still have been delivered; inspect teammate-list with view=inbox before retrying."
@@ -2618,23 +3063,26 @@ export async function handleProxyRequest(
           reply({ type: "teammate_proxy_result", requestId, result: {
             content: [{ type: "text", text: `${baseError}${ambiguous}` }],
             isError: true,
-            details: { delivered: false, ...(delivery.receipt ? { receipt: delivery.receipt } : {}) },
+            details: { delivered: false, provenance, ...(delivery.receipt ? { receipt: delivery.receipt } : {}) },
           }});
           return;
         }
         const deliveryStage = delivery.receipt?.deliveryStage ?? "queued";
         const effectiveMode = delivery.receipt?.effectiveMode ?? routedMode;
-        const queuedHint = deliveryStage === "queued"
+        const contextDeferred = delivery.receipt?.contextDeferred === true;
+        const queuedHint = deliveryStage === "queued" && !contextDeferred
           ? " The message may not yet be consumed; do not resend it."
           : "";
+        const disposition = contextDeferred ? "stored as context without starting a turn" : deliveryStage;
         reply({ type: "teammate_proxy_result", requestId, result: {
           content: [{
             type: "text",
-            text: `Message ${deliveryStage} for workspace target ${to} (kind ${messageKind}, requested ${requestedMode}, effective ${effectiveMode}).${queuedHint}`,
+            text: `Message ${disposition} for ${targetLabel} (kind ${messageKind}, requested ${requestedMode}, effective ${effectiveMode}).${queuedHint}`,
           }],
           isError: false,
           details: {
             delivered: true,
+            provenance,
             ...(delivery.receipt ? { receipt: delivery.receipt } : {}),
           },
         }});
@@ -2674,11 +3122,18 @@ export async function handleProxyRequest(
       const agent = state.activeRuns.get(cid);
       if (agent && !LIVE_AGENT_STATUSES.has(agent.status)) {
         reply({ type: "teammate_proxy_result", requestId, result: {
-          content: [{ type: "text", text: `Agent "${to}" is already ${agent.status} and cannot receive commands.` }],
+          content: [{ type: "text", text: formatNoRestorableRuntimeError(to, agent.status) }],
           isError: true, details: { delivered: false },
         }});
         return;
       }
+      const localProvenance = createVerifiedProvenance({
+        messageId: requestId,
+        source: "session-router",
+        messageKind,
+        deliveryMode: requestedMode,
+        sender: proxySender(),
+      });
       if (sessionSend) {
         const mode = requestedMode === "steer" || requestedMode === "abort" ? requestedMode : "follow_up";
         const delivery = await sessionSend({
@@ -2688,6 +3143,7 @@ export async function handleProxyRequest(
           message,
           mode,
           messageKind,
+          provenance: localProvenance,
         });
         if (!delivery.delivered) {
           reply({ type: "teammate_proxy_result", requestId, result: {
@@ -2707,12 +3163,59 @@ export async function handleProxyRequest(
           }});
           return;
         }
-        const modeLabel = delivery.receipt?.wasSleeping
-          ? "woken up + prompt"
-          : delivery.receipt?.mode === "steer" ? "active turn cancelled + prompt injected" : "queued until AgentSession would otherwise stop (tool return is not a delivery boundary)";
+        const modeLabel = delivery.receipt?.contextDeferred
+          ? "stored as context for the next substantive turn"
+          : delivery.receipt?.wasSleeping
+            ? "woken up + prompt"
+            : delivery.receipt?.mode === "steer" ? "active turn cancelled + prompt injected" : "queued until AgentSession would otherwise stop (tool return is not a delivery boundary)";
         reply({ type: "teammate_proxy_result", requestId, result: {
           content: [{ type: "text", text: `Message ${modeLabel} for "${to}".${delivery.receipt?.wasSleeping ? " Agent woken up." : ""}` }],
           isError: false, details: { delivered: true },
+        }});
+        return;
+      }
+      if (!sessionSend && agent && messageKind === "status" && requestedMode !== "abort") {
+        const sender = resolveLocalAgentSenderContext(state, parentCid);
+        const deferred = formatLocalAgentMessage({
+          message,
+          messageKind,
+          senderLabel: sender.label,
+          replyToSelector: sender.replyTo,
+        });
+        const statusProvenance = proxyProvenanceWithMode(localProvenance, "notify");
+        deferAgentContextMessage(agent, deferred, statusProvenance.messageId);
+        const deferredEntry = agent.deferredContextMessages?.at(-1);
+        if (deferredEntry && deferredEntry.messageId === statusProvenance.messageId) {
+          deferredEntry.provenance = statusProvenance;
+        }
+        const now = Date.now();
+        agent.promptSeq = (agent.promptSeq ?? 0) + 1;
+        agent.inbox.push({
+          id: statusProvenance.messageId ?? randomUUID(),
+          from: sender.from,
+          to,
+          kind: "notification",
+          payload: deferred,
+          timestamp: now,
+          provenance: statusProvenance,
+        });
+        agent.outputLog.push(`[${new Date(now).toISOString().slice(11, 19)}] ◀ status context deferred: ${deferred.slice(0, 100)}`);
+        trimAgentBuffers(agent);
+        agent.lastActivityAt = now;
+        pi.events.emit(TEAMMATE_MESSAGE_EVENT, {
+          correlationId: cid,
+          from: sender.from,
+          to,
+          mode: "follow_up",
+          message: deferred,
+          lastActivityAt: now,
+          provenance: statusProvenance,
+          isSend: true,
+        });
+        reply({ type: "teammate_proxy_result", requestId, result: {
+          content: [{ type: "text", text: `Message stored as context for the next substantive turn for "${to}".` }],
+          isError: false,
+          details: { delivered: true },
         }});
         return;
       }
@@ -2735,23 +3238,27 @@ export async function handleProxyRequest(
       // Only for live agents with a writable stdin; sleeping agents needing
       // cold-resume keep the synchronous direct path (lifecycle contract).
       if (mailboxDeliver && requestedMode !== "abort" && requestedMode !== "steer" && agent?.stdin?.writable) {
+        const deferredContext = takeDeferredAgentContext(agent);
+        const deliveryMessage = messageWithDeferredAgentContext(deferredContext, message);
         void mailboxDeliver({
           senderId: parentCid ?? "caller",
           recipientId: to,
           recipientCorrelationId: cid,
           kind: "follow_up",
           mode: "follow_up",
-          payload: message,
+          payload: deliveryMessage,
+          provenance: localProvenance,
         }).then((result) => {
           if (result.result.ok) {
             const now = Date.now();
             agent?.inbox.push({
-              id: randomUUID(),
+              id: localProvenance.messageId ?? randomUUID(),
               from: spawnedBy ?? "proxy",
               to,
               kind: "task",
               payload: message,
               timestamp: now,
+              provenance: localProvenance,
             });
             if (agent) {
               agent.outputLog.push(`[${new Date(now).toISOString().slice(11, 19)}] ◀ mailbox-follow-up: ${message.slice(0, 100)}`);
@@ -2765,6 +3272,7 @@ export async function handleProxyRequest(
               mode: "follow_up",
               message,
               lastActivityAt: now,
+              provenance: localProvenance,
               isSend: true,
             });
             reply({ type: "teammate_proxy_result", requestId, result: {
@@ -2772,16 +3280,18 @@ export async function handleProxyRequest(
               isError: false, details: { delivered: true },
             }});
           } else {
+            restoreDeferredAgentContext(agent, deferredContext);
             // Surface the failure — never silently fall back to direct stdin.
             const reason = "message" in result.result ? (result.result as { message?: string }).message : "unknown error";
-            console.error(`[pi-maestro-teammate] mailbox delivery failed for ${to}: ${reason}`);
+            logDiagnosticError(`[pi-maestro-teammate] mailbox delivery failed for ${to}: ${reason}`);
             reply({ type: "teammate_proxy_result", requestId, result: {
               content: [{ type: "text", text: `Mailbox delivery failed for "${to}": ${reason}` }],
               isError: true, details: { delivered: false },
             }});
           }
         }).catch((error) => {
-          console.error(`[pi-maestro-teammate] mailbox delivery failed for ${to}:`, error);
+          restoreDeferredAgentContext(agent, deferredContext);
+          logDiagnosticError(`[pi-maestro-teammate] mailbox delivery failed for ${to}:`, error);
           reply({ type: "teammate_proxy_result", requestId, result: {
             content: [{ type: "text", text: `Mailbox delivery failed for "${to}".` }],
             isError: true, details: { delivered: false },
@@ -2790,27 +3300,38 @@ export async function handleProxyRequest(
         return;
       }
       if (!agent?.stdin?.writable) {
-        const restarted = agent?.status === "sleeping" && agent.restart?.(message) === true;
+        const deferredContext = agent ? takeDeferredAgentContext(agent) : [];
+        const deliveryMessage = messageWithDeferredAgentContext(deferredContext, message);
+        const promptProvenance = proxyProvenanceWithMode(localProvenance, "prompt");
+        const restarted = agent?.status === "sleeping" && agent.restart?.(deliveryMessage, promptProvenance) === true;
         if (!restarted || !agent) {
+          if (agent) restoreDeferredAgentContext(agent, deferredContext);
           reply({ type: "teammate_proxy_result", requestId, result: {
-            content: [{ type: "text", text: `Agent "${to}" has no restorable runtime.` }],
+            content: [{ type: "text", text: formatNoRestorableRuntimeError(to, agent?.status) }],
             isError: true, details: { delivered: false },
           }});
           return;
         }
+        const restartDelivery = agent.restartDelivery;
+        if (restartDelivery) {
+          void restartDelivery.then((accepted) => {
+            if (!accepted) restoreDeferredAgentContext(agent, deferredContext);
+          }).catch(() => restoreDeferredAgentContext(agent, deferredContext));
+        }
         const now = Date.now();
-        agent.promptSeq = (agent.promptSeq ?? 0) + 1;
         agent.inbox.push({
-          id: randomUUID(),
+          id: promptProvenance.messageId ?? randomUUID(),
           from: spawnedBy ?? "proxy",
           to,
           kind: "task",
           payload: message,
           timestamp: now,
+          provenance: promptProvenance,
         });
         agent.outputLog.push(`[${new Date(now).toISOString().slice(11, 19)}] ◀ cold-resume prompt: ${message.slice(0, 100)}`);
         trimAgentBuffers(agent);
-        emitTeammateStarted(pi, agent);
+        const projection = currentSessionProjectionIdentity(state);
+        emitTeammateStarted(pi, agent, projection ? { projection } : {});
         pi.events.emit(TEAMMATE_MESSAGE_EVENT, {
           correlationId: cid,
           from: "caller",
@@ -2818,6 +3339,7 @@ export async function handleProxyRequest(
           mode: "prompt",
           message,
           lastActivityAt: now,
+          provenance: promptProvenance,
           isSend: true,
         });
         reply({ type: "teammate_proxy_result", requestId, result: {
@@ -2837,11 +3359,22 @@ export async function handleProxyRequest(
         }});
         return;
       }
+      const deferredContext = takeDeferredAgentContext(agent);
+      const deliveryMessage = messageWithDeferredAgentContext(deferredContext, message);
       const mode: RpcMessageMode = agent.status === "sleeping" && requestedMode !== "abort"
         ? "prompt"
         : requestedMode;
-      const sent = sendRpcMessage(agent.stdin, message, mode, agent.lease ? leaseToken(agent.lease) : undefined);
+      const deliveredProvenance = proxyProvenanceWithMode(localProvenance, mode);
+      const turnTracked = hasRpcTurnSidecar(agent.stdin);
+      const sent = sendRpcMessage(
+        agent.stdin,
+        deliveryMessage,
+        mode,
+        agent.lease ? leaseToken(agent.lease) : undefined,
+        deliveredProvenance,
+      );
       if (!sent) {
+        restoreDeferredAgentContext(agent, deferredContext);
         reply({ type: "teammate_proxy_result", requestId, result: {
           content: [{ type: "text", text: `Failed to send message to "${to}".` }],
           isError: true, details: { delivered: false },
@@ -2849,9 +3382,17 @@ export async function handleProxyRequest(
         return;
       }
       const now = Date.now();
-      if (mode === "prompt") agent.promptSeq = (agent.promptSeq ?? 0) + 1;
-      wakeSleepingAgent(pi, agent, now);
-      agent.inbox.push({ id: randomUUID(), from: spawnedBy ?? "proxy", to, kind: mode === "abort" ? "notification" : "task", payload: message, timestamp: now });
+      if (mode === "prompt" && !turnTracked) agent.promptSeq = (agent.promptSeq ?? 0) + 1;
+      wakeSleepingAgent(pi, agent, now, currentSessionProjectionIdentity(state));
+      agent.inbox.push({
+        id: deliveredProvenance.messageId ?? randomUUID(),
+        from: spawnedBy ?? "proxy",
+        to,
+        kind: mode === "abort" ? "notification" : "task",
+        payload: message,
+        timestamp: now,
+        provenance: deliveredProvenance,
+      });
       agent.outputLog.push(`[${new Date(now).toISOString().slice(11, 19)}] ◀ ${mode}: ${message.slice(0, 100)}`);
       trimAgentBuffers(agent);
       agent.lastActivityAt = now;
@@ -2863,6 +3404,7 @@ export async function handleProxyRequest(
         mode,
         message,
         lastActivityAt: now,
+        provenance: deliveredProvenance,
         isSend: true,
       });
 
@@ -2875,6 +3417,7 @@ export async function handleProxyRequest(
           customType: "teammate-message",
           content: `● @${senderLabel} → @${to} (${mode}): ${message.slice(0, 120)}`,
           display: true,
+          details: { source: "session-router", provenance: deliveredProvenance },
         },
         { triggerTurn: true },
       );
@@ -2975,12 +3518,15 @@ export async function handleProxyRequest(
     });
   } catch (error) {
     abandonPendingProxyDispatch();
+    if (!forkSnapshotExecutionStarted) cleanupForkSnapshot();
     if (replied) return;
     try {
       replyProxyFailure(event, reply, error);
     } catch (deliveryError) {
-      console.error("[pi-maestro-teammate] failed to deliver proxy error envelope", deliveryError);
+      logDiagnosticError("[pi-maestro-teammate] failed to deliver proxy error envelope", deliveryError);
     }
+  } finally {
+    if (!forkSnapshotExecutionStarted) cleanupForkSnapshot();
   }
 }
 

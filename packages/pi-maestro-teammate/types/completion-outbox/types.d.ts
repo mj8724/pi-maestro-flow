@@ -61,5 +61,16 @@ export interface CompletionOutboxGcResult {
     expired: number;
     removed: number;
     releasedReservations: number;
+    /** More bounded GC pages remain for this workspace. */
+    hasMore?: boolean;
+    /** Earliest retained record expiry after a complete sweep. */
+    nextGcAt?: number;
+}
+/** Result of a non-blocking {@link CompletionOutboxFileStore.tryGc} sweep. */
+export interface CompletionOutboxTryGcResult extends CompletionOutboxGcResult {
+    /** true if the workspace lock was held by another process and the sweep was skipped. */
+    busy?: boolean;
+    /** true if a cross-process GC marker indicated a recent sweep and this call skipped. */
+    skipped?: boolean;
 }
 export declare function retryDelayForAttempt(attempt: number): number;

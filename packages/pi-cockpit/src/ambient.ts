@@ -16,6 +16,7 @@ export interface AmbientState {
 	agents: readonly AgentRow[];
 	jobs: readonly BashBgJob[];
 	running: boolean;
+	waitingForInput?: boolean;
 	cwd?: string;
 	activeTool?: string;
 	workingStartedAt?: number;
@@ -54,17 +55,32 @@ function failedJobs(jobs: readonly BashBgJob[]): BashBgJob[] {
 	return jobs.filter((job) => job.status === "failed" || (job.exitCode !== null && job.exitCode !== 0));
 }
 
+export function nextUiPromptDepth(depth: number, event: "start" | "end"): number {
+	return event === "start" ? depth + 1 : Math.max(0, depth - 1);
+}
+
+export function shouldHideWorkingDuration(
+	mode: "regular" | "fullscreen" | undefined,
+	staticMode: boolean,
+): boolean {
+	// Pi's regular renderer shares scrollback between the transcript and status
+	// row, so a moving live timer can be preserved as transcript height changes.
+	return staticMode || mode !== "fullscreen";
+}
+
 /**
  * The streaming working line.
  *
- * Cockpit hides the host indicator and renders the active state with a live
- * elapsed value, matching the compact folded-thinking label.
+ * Cockpit hides the host indicator and renders the active state. Fullscreen may
+ * add a live elapsed value; the regular main screen keeps this row stable.
  */
 export function workingMessage(state: AmbientState, now = Date.now()): string | undefined {
-	const label = state.activeTool ?? (state.running ? tuiT("ambient.working") : undefined);
+	const label = state.waitingForInput
+		? tuiT("ambient.waitingForInput")
+		: state.activeTool ?? (state.running ? tuiT("ambient.working") : undefined);
 	if (!label) return undefined;
 	const sep = state.separator ?? " ";
-	const text = (state.hideLiveDuration || state.workingStartedAt === undefined)
+	const text = (state.waitingForInput || state.hideLiveDuration || state.workingStartedAt === undefined)
 		? label
 		: `${label}${sep}${formatThinkingDuration(now - state.workingStartedAt)}`;
 	return `\x1b[3m${text}\x1b[23m`;
@@ -100,6 +116,8 @@ export function titleFor(
 	let title: string;
 	if (broken > 0) {
 		title = `${marks.fail} ${base}${sep}${tuiT("ambient.failed", { count: broken })}`;
+	} else if (state.waitingForInput) {
+		title = `${prefix}${base}${sep}${tuiT("ambient.waitingForInput")}`;
 	} else if (state.running) {
 		const live = liveAgents(state.agents).length;
 		title = live > 0
@@ -134,4 +152,52 @@ export function titleFor(
  */
 export function statusText(problem: string | undefined, mark: string): string | undefined {
 	return problem ? `${mark} cockpit: ${problem}` : undefined;
+}
+
+/**
+ * Some host UI setters invalidate the whole TUI even when the value did not
+ * change. Cache the last ambient values so the 250ms Cockpit tick only mutates
+ * host surfaces when there is a real text change.
+ */
+export class AmbientSurfaceCache {
+	private workingMessageKnown = false;
+	private workingMessage: string | undefined;
+	private titleKnown = false;
+	private title: string | undefined;
+	private readonly statuses = new Map<string, string | undefined>();
+
+	reset(): void {
+		this.workingMessageKnown = false;
+		this.workingMessage = undefined;
+		this.titleKnown = false;
+		this.title = undefined;
+		this.statuses.clear();
+	}
+
+	setWorkingMessage(setter: (message: string | undefined) => void, message: string | undefined): boolean {
+		if (this.workingMessageKnown && this.workingMessage === message) return false;
+		this.workingMessageKnown = true;
+		this.workingMessage = message;
+		setter(message);
+		return true;
+	}
+
+	setTitle(setter: (title: string) => void, title: string): boolean {
+		if (this.titleKnown && this.title === title) return false;
+		this.titleKnown = true;
+		this.title = title;
+		setter(title);
+		return true;
+	}
+
+	setStatus(
+		key: string,
+		setter: (key: string, text: string | undefined) => void,
+		text: string | undefined,
+	): boolean {
+		if (this.statuses.has(key) && this.statuses.get(key) === text) return false;
+		this.statuses.set(key, text);
+		setter(key, text);
+		return true;
+	}
 }

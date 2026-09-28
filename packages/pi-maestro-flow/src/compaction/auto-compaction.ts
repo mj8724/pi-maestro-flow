@@ -1,14 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
+  ContextEditEntryDraft,
   ContextUsage,
   ExtensionAPI,
   ExtensionContext,
+  ProjectedSessionEntry,
   SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
   DEFAULT_SOFT_COMPACTION,
   readEffectiveCompactionSettings,
+  resolveModelThresholdOverride,
   type EffectiveCompactionSettings,
   type SoftCompactionSettings,
 } from "./compaction-settings.ts";
@@ -56,6 +59,15 @@ import {
 import { detectContentType } from "./content-detector.ts";
 import { scoreRelevanceBatch, tokenizeRelevance, RELEVANCE_MAX_QUERY_TOKENS, type RelevanceMode } from "./relevance.ts";
 import { dedupBlocks, type DedupBlock } from "./dedup.ts";
+import {
+  isTeammateForkStartup,
+  publishTeammateCompactionCapability,
+  publishTeammateCompactionState,
+  publishTeammateCompactionWakeReceipt,
+  type TeammateCompactionPhase,
+  type TeammateCompactionProducer,
+  type TeammateCompactionWakeState,
+} from "./teammate-compaction-relay.ts";
 
 const PROTECTED_THRESHOLD_CHARS = 500;
 // `resource` is URI-addressable (pr://, issue://, skill://, rule://, agent://):
@@ -80,7 +92,14 @@ const RELEVANCE_QUERY_SAMPLE_CHARS = 8_000;
 const RELEVANCE_MAX_CANDIDATES = 64;
 const RELEVANCE_TOTAL_SAMPLE_CHARS = 512_000;
 /** Fixed token estimate per image content block, matching Pi's ESTIMATED_IMAGE_CHARS / 4. */
+/**
+ * Proportional-image pressure floor: a single small image is never estimated
+ * below this many tokens, matching the historical fixed estimate so
+ * token-pressure behavior for typical screenshots stays compatible.
+ */
 const ESTIMATED_IMAGE_TOKENS = 1200;
+/** Decoded bytes per token for the size-aware image heuristic. */
+const IMAGE_TOKEN_BYTES_PER_TOKEN = 512;
 /** Fixed token estimate per document block. A base64 PDF in source.data must
  * not reach the JSON text estimator — a 1MB PDF is ~1.33M base64 chars →
  * ~325k estimated tokens, vs the ~2000 the API actually charges. Same order as
@@ -103,15 +122,36 @@ export const MAX_OUTPUT_LIMIT_CONTINUATIONS = 8;
 export const LOOP_CRITICAL_PERSIST_EVALUATIONS = 3;
 const PRUNE_STATE_ENTRY_TYPE = "maestro-auto-prune-state";
 const PENDING_INTENT_ENTRY_TYPE = "maestro-auto-compaction-intent";
-const PENDING_INTENT_VERSION = 2;
+const PENDING_INTENT_VERSION = 4;
+const RECOVERY_WAKE_VERSION = 1;
+/** Matches the existing teammate recovery ceiling; retries and restarts never reset it. */
+const RECOVERY_WAKE_DEADLINE_MS = 300_000;
 const PRUNE_STATE_VERSION = 6;
+
+function autoRecoveryId(sessionId: string | undefined, intent: PendingCompactionIntent): string {
+  return `${sessionId ?? "unknown"}:auto:${intent.triggerKey}`;
+}
+
+function recoveryDeliveryMarker(recoveryId: string): string {
+  return `[maestro-recovery-delivery:${createHash("sha256").update(recoveryId).digest("hex").slice(0, 24)}]`;
+}
+
+function recoveryDeliveryPrompt(prompt: string, recoveryId: string): string {
+  return `${prompt}\n\n${recoveryDeliveryMarker(recoveryId)}`;
+}
 export const MAX_PRUNE_DELTAS_BETWEEN_CHECKPOINTS = 32;
+/**
+ * Drafts re-emitted for one prune while its commit stays unobserved. If
+ * another boundary writer keeps superseding the target, we defer to it and
+ * leave journal coverage in place rather than appending edits forever.
+ */
+const MAX_CONTEXT_EDIT_DRAFTS = 4;
 export const MAX_OFF_BRANCH_PRUNE_ENTRIES = 128;
 export const MAX_OFF_BRANCH_PRUNE_BYTES = 128 * 1024;
 
 export type CompactionSettings = Pick<
   EffectiveCompactionSettings,
-  "enabled" | "reserveTokens" | "keepRecentTokens" | "model"
+  "enabled" | "reserveTokens" | "keepRecentTokens" | "model" | "modelThresholds" | "payloadLimitBytes"
 > & { soft?: EffectiveCompactionSettings["soft"] };
 
 export interface ContextEstimate {
@@ -141,9 +181,19 @@ export interface PruneManifestEntry {
   checkpointId?: string;
   /** For level "dedup": the referenced tool result that stays in context. */
   refCallId?: string;
+  /**
+   * This prune's context_edit is confirmed on the session branch: the
+   * projection was observed serving the replacement bytes, so the prune
+   * journal no longer carries it. Set only on observation — emitting a draft
+   * proves nothing because the host may still drop the whole boundary batch.
+   * In-memory only — never serialized into the journal.
+   */
+  editCommitted?: boolean;
+  /** Boundary drafts emitted for this prune without a commit being observed yet. */
+  editDrafts?: number;
 }
 
-export type PruneLevel = "pruned" | "spill" | "minimal" | "lossless" | "dedup";
+export type PruneLevel = "pruned" | "spill" | "minimal" | "lossless" | "dedup" | "payload";
 
 interface PersistedPruneEntry {
   callId: string;
@@ -196,6 +246,12 @@ export interface ContextSignals {
   /** Fraction of estimated tokens occupied by stale duplicate tool outputs. */
   redundantFraction?: number;
   cacheHitRatio: number | undefined;
+  /** Estimated request-body bytes of the current context (text + base64). */
+  payloadBytes?: number;
+  /** Effective payload ceiling; present when a limit is configured. */
+  payloadLimitBytes?: number;
+  /** True when payloadBytes exceeds the configured ceiling. */
+  payloadLimitExceeded?: boolean;
 }
 
 export interface VelocitySample {
@@ -231,6 +287,23 @@ export interface ContextPressureResult {
 }
 
 /**
+ * Immutable, generation-scoped pressure facts shared by diagnostics and
+ * Agent-visible Todo boundary guidance.  The values are copied from the
+ * linked threshold and the final pressure result; callers must not derive a
+ * second threshold model from them.
+ */
+export interface ContextPressureSnapshot {
+  generation: number;
+  band: ContextPressureBand;
+  estimatedTokens: number;
+  contextWindow: number;
+  hardThresholdTokens: number;
+  remainingToHard: number;
+  nudgeTokens?: number;
+  pruneTokens?: number;
+}
+
+/**
  * Pre-derived soft band boundaries in absolute tokens. When provided, the
  * policy uses these instead of recomputing ratios against the window, so the
  * output-budget-aware bands from the threshold model drive the runtime.
@@ -244,6 +317,8 @@ export interface SoftPressureBands {
 interface PendingCompactionIntent {
   generation: number;
   triggerKey: string;
+  /** Stable logical recovery identity; absent only on legacy journal records. */
+  recoveryId?: string;
   estimate: ContextEstimate;
   linkedThreshold: LinkedCompactionThresholdModel & { usable: true };
   settings: CompactionSettings;
@@ -255,8 +330,33 @@ interface PendingCompactionIntent {
   loopCritical?: boolean;
 }
 
+export interface RecoveryWake {
+  version: 1;
+  recoveryId: string;
+  wakeId: string;
+  producer: TeammateCompactionProducer;
+  sessionId: string;
+  branchCheckpointId: string;
+  branchCheckpointDepth: number;
+  producerGeneration: number;
+  runtimeGeneration: number;
+  state: TeammateCompactionWakeState;
+  promptKind: string;
+  prompt: string;
+  sequence: number;
+  deadlineAt: number;
+  wakeAttempts: number;
+  messageId?: string;
+  turnId?: string;
+  reason?: string;
+}
+
 interface PendingOutputLimitIntent {
   generation: number;
+  /** Producer-scoped identity; output-limit generations are not comparable to auto intents. */
+  recoveryId: string;
+  /** A continuation prompt is durably staged and must be replayed after refresh. */
+  phase?: "pending" | "submitted" | "continuation";
   settings: CompactionSettings;
   usage: ContextUsage;
   threshold: number;
@@ -280,7 +380,13 @@ export interface AutoCompactionState {
   activeRequestOwner?: CompactionOwner;
   activeLease?: CompactionLease;
   pendingIntent?: PendingCompactionIntent;
+  /** Compaction succeeded, but the interrupted task still needs a durable continuation. */
+  pendingContinuationIntent?: PendingCompactionIntent;
   pendingOutputLimitIntent?: PendingOutputLimitIntent;
+  /** One durable logical wake shared by auto and output-limit producers. */
+  recoveryWake?: RecoveryWake;
+  /** Native fallback callback fence; invalidated by lifecycle/reset changes. */
+  nativeFallbackNonce: number;
   lastTriggerKey?: string;
   /** Turn at which the last internals-resolution warning was shown; undefined re-arms it. */
   internalsWarningTurn?: number;
@@ -309,6 +415,8 @@ export interface AutoCompactionState {
     settings: CompactionSettings;
     effectiveSettings: CompactionSettings;
   };
+  /** Last complete pressure cycle in this lifecycle, if pressure is known. */
+  latestPressureSnapshot?: ContextPressureSnapshot;
   velocityTracker: VelocityTracker;
   /** Held whole so the two fields can never be written back out of step. */
   breaker: CompactionBreakerState;
@@ -361,6 +469,7 @@ export interface MessageRecord {
   isError?: unknown;
   usage?: unknown;
   stopReason?: unknown;
+  timestamp?: unknown;
   details?: unknown;
 }
 
@@ -397,6 +506,8 @@ const TOOL_BOUNDARY_BLOCK_REASON =
 export interface MidTurnCompactionStatus {
   turnCount: number;
   running: boolean;
+  /** Latest complete pressure-cycle facts for Agent/tool-boundary guidance. */
+  pressureSnapshot?: ContextPressureSnapshot;
   activeRequestOwner?: CompactionOwner;
   /** Owner of a timed-out submission that has not settled yet, if any. */
   zombieOwner?: number;
@@ -417,6 +528,12 @@ export interface MidTurnCompactionStatus {
 
 export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: AutoCompactionDependencies = {}): {
   onSessionStart(ctx: ExtensionContext, event?: { reason?: string }): void;
+  /** Trusted input boundary: only a matching raw recovery prompt may become consumed. */
+  onBeforeAgentStart(prompt: string, ctx: ExtensionContext): void;
+  /** Associated lifecycle boundary: only the wake consumed immediately before it may start. */
+  onAgentStart(ctx: ExtensionContext): void;
+  /** Idempotently dispatch the current logical wake when settled/idle. */
+  ensureRecoveryWake(ctx: ExtensionContext): boolean;
   evaluate(messages: AgentMessage[], ctx: ExtensionContext): Promise<AgentMessage[] | undefined>;
   /**
    * Gate tool execution at the first hard-threshold boundary. Returns a
@@ -427,6 +544,14 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
   onToolCall(ctx: ExtensionContext): ToolBoundaryGateResult | undefined;
   projectCompactionInput(event: SessionBeforeCompactEvent, ctx: ExtensionContext): Promise<ProjectedCompactionInput>;
   beforeProviderRequest(payload: unknown, ctx: ExtensionContext): Promise<unknown | undefined>;
+  /**
+   * Draft one persistent context_edit per recorded prune whose commit is not
+   * yet observed on the branch (call from the turn_end boundary). Once the
+   * host commits the draft its projection replays the same replacement bytes
+   * on every later request — including resume, fork, and compaction
+   * preparation — so persistPruneManifest stops journaling confirmed entries.
+   */
+  contextEditDrafts(contextEntries: readonly ProjectedSessionEntry[]): ContextEditEntryDraft[];
   shouldSkipStopHook(): boolean;
   isProviderPressureRecoveryActive(): boolean;
   /**
@@ -452,7 +577,8 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
   describeState(): MidTurnCompactionStatus;
   onAgentEnd(ctx: ExtensionContext): Promise<void>;
   onOutputLimit(messages: AgentMessage[], ctx: ExtensionContext): Promise<void>;
-  onCompact(completedOwner?: CompactionOwner, ctx?: ExtensionContext): void;
+  /** Returns false when the event belongs to a replaced session lifecycle. */
+  onCompact(completedOwner?: CompactionOwner, ctx?: ExtensionContext): boolean;
   onSessionShutdown(ctx?: ExtensionContext): void;
   reset(ctx?: ExtensionContext): void;
   refreshSettings(): void;
@@ -483,6 +609,7 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
     outputLimitContinuations: 0,
     outputLimitBreakerNotified: false,
     outputLimitContinuationNotified: false,
+    nativeFallbackNonce: 0,
     providerPressureAttempted: false,
     providerPressureBlocked: false,
     providerPressureTerminal: false,
@@ -524,6 +651,378 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
   function loopCriticalForReplacement(intent: PendingCompactionIntent | undefined): true | undefined {
     return state.loopCriticalBlocked || intent?.loopCritical === true ? true : undefined;
   }
+  function recoveryIdFor(intent: PendingCompactionIntent): string {
+    // The producer marker is part of the wire identity. Auto and new-context
+    // generations are independent counters and must never be compared globally.
+    return intent.recoveryId ?? autoRecoveryId(state.sessionId, intent);
+  }
+  function newAutoRecoveryId(triggerKey: string): string {
+    return `${state.sessionId ?? "unknown"}:auto:${triggerKey}:${randomUUID()}`;
+  }
+  function publishRecoveryState(
+    intent: PendingCompactionIntent,
+    phase: TeammateCompactionPhase,
+    reason?: string,
+  ): void {
+    if (!intent.requestBlocked && !intent.contextExhausted && !intent.loopCritical) return;
+    const recoveryId = recoveryIdFor(intent);
+    const wakeGeneration = state.recoveryWake?.recoveryId === recoveryId
+      ? state.recoveryWake.producerGeneration
+      : intent.generation;
+    publishTeammateCompactionState({
+      recoveryId,
+      producer: "auto",
+      phase,
+      generation: wakeGeneration,
+      ...(state.recoveryWake?.recoveryId === recoveryId
+        ? {
+            wakeProtocolVersion: 1 as const,
+            wakeId: state.recoveryWake.wakeId,
+            wakeDeadlineAt: state.recoveryWake.deadlineAt,
+          }
+        : {}),
+      ...(reason ? { reason } : {}),
+    });
+  }
+  function outputRecoveryIdFor(intent: PendingOutputLimitIntent): string {
+    return intent.recoveryId;
+  }
+  function publishOutputRecoveryState(
+    intent: PendingOutputLimitIntent,
+    phase: TeammateCompactionPhase,
+    reason?: string,
+  ): void {
+    const recoveryId = outputRecoveryIdFor(intent);
+    const wakeGeneration = state.recoveryWake?.recoveryId === recoveryId
+      ? state.recoveryWake.producerGeneration
+      : intent.generation;
+    publishTeammateCompactionState({
+      recoveryId,
+      producer: "output-limit",
+      phase,
+      generation: wakeGeneration,
+      ...(state.recoveryWake?.recoveryId === recoveryId
+        ? {
+            wakeProtocolVersion: 1 as const,
+            wakeId: state.recoveryWake.wakeId,
+            wakeDeadlineAt: state.recoveryWake.deadlineAt,
+          }
+        : {}),
+      ...(reason ? { reason } : {}),
+    });
+  }
+  function notifyBestEffort(
+    ctx: ExtensionContext,
+    message: string,
+    level: "info" | "warning" | "error",
+  ): void {
+    try {
+      ctx.ui.notify(message, level);
+    } catch (error) {
+      console.warn(`[pi-maestro-flow] UI notification failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  let consumedWakeAwaitingStart: string | undefined;
+  let dispatchedWakeThisLifecycle: string | undefined;
+
+  function runtimeGeneration(): number {
+    const value = Number(process.env.PI_TEAMMATE_RUNTIME_GENERATION);
+    return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  }
+  function branchCheckpointId(ctx: ExtensionContext): string {
+    const branch = (ctx.sessionManager as { getBranch?: () => Array<{ id?: string }> }).getBranch?.() ?? [];
+    const sessionId = state.sessionId ?? sessionIdOf(ctx) ?? "unknown-session";
+    return branch.at(-1)?.id ?? `session:${sessionId}:root`;
+  }
+  function wakeBranch(ctx: ExtensionContext): Array<{ id?: string; type?: string; message?: unknown }> {
+    return (ctx.sessionManager as {
+      getBranch?: () => Array<{ id?: string; type?: string; message?: unknown }>;
+    }).getBranch?.() ?? [];
+  }
+  function userMessageText(message: unknown): string | undefined {
+    if (!message || typeof message !== "object") return undefined;
+    const value = message as { role?: unknown; content?: unknown };
+    if (value.role !== "user") return undefined;
+    if (typeof value.content === "string") return value.content;
+    if (!Array.isArray(value.content)) return undefined;
+    const text = value.content.flatMap((part) => {
+      if (!part || typeof part !== "object") return [];
+      const shape = part as { type?: unknown; text?: unknown };
+      return shape.type === "text" && typeof shape.text === "string" ? [shape.text] : [];
+    }).join("");
+    return text || undefined;
+  }
+  function entriesAfterWakeCheckpoint(ctx: ExtensionContext, wake: RecoveryWake): Array<{ id?: string; type?: string; message?: unknown }> | undefined {
+    const branch = wakeBranch(ctx);
+    if (wake.branchCheckpointId === `session:${wake.sessionId}:root`) {
+      return branch.slice(wake.branchCheckpointDepth);
+    }
+    const checkpointIndex = branch.findIndex((entry) => entry.id === wake.branchCheckpointId);
+    return checkpointIndex < 0 ? undefined : branch.slice(checkpointIndex + 1);
+  }
+  function branchMessageForWake(ctx: ExtensionContext, wake: RecoveryWake): { id?: string } | undefined {
+    const expected = recoveryDeliveryPrompt(wake.prompt, wake.wakeId);
+    return entriesAfterWakeCheckpoint(ctx, wake)?.findLast((entry) =>
+      entry.type === "message" && userMessageText(entry.message) === expected);
+  }
+  function branchHasSupersedingInput(ctx: ExtensionContext, wake: RecoveryWake): boolean {
+    const expected = recoveryDeliveryPrompt(wake.prompt, wake.wakeId);
+    return entriesAfterWakeCheckpoint(ctx, wake)?.some((entry) => {
+      if (entry.type !== "message") return false;
+      const text = userMessageText(entry.message);
+      return text !== undefined && text !== expected;
+    }) === true;
+  }
+  function branchMatchesWake(ctx: ExtensionContext, wake: RecoveryWake): boolean {
+    return entriesAfterWakeCheckpoint(ctx, wake) !== undefined;
+  }
+  function wakeIsTerminal(wake: RecoveryWake): boolean {
+    return wake.state === "turn-started" || wake.state === "cancelled" || wake.state === "failed";
+  }
+  function persistTerminalWake(wake: RecoveryWake, ctx: ExtensionContext): void {
+    if (persistPendingIntent(pi, state)) {
+      publishWake(wake);
+      return;
+    }
+    notifyBestEffort(ctx, `Recovery wake ${wake.wakeId} terminal receipt could not be persisted; retrying fail-closed.`, "error");
+    queueMicrotask(() => {
+      if (state.recoveryWake !== wake || !wakeIsTerminal(wake)) return;
+      if (persistPendingIntent(pi, state)) publishWake(wake);
+      else notifyBestEffort(ctx, `Recovery wake ${wake.wakeId} terminal receipt is still not durable.`, "error");
+    });
+  }
+  function transitionWakeTerminal(
+    wake: RecoveryWake,
+    terminalState: "cancelled" | "failed",
+    reason: string,
+    ctx: ExtensionContext,
+  ): void {
+    if (wakeIsTerminal(wake)) return;
+    wake.state = terminalState;
+    wake.reason = reason;
+    wake.sequence += 1;
+    if (state.pendingIntent && recoveryIdFor(state.pendingIntent) === wake.recoveryId) state.pendingIntent = undefined;
+    if (state.pendingContinuationIntent && recoveryIdFor(state.pendingContinuationIntent) === wake.recoveryId) {
+      state.pendingContinuationIntent = undefined;
+    }
+    if (state.pendingOutputLimitIntent?.recoveryId === wake.recoveryId) state.pendingOutputLimitIntent = undefined;
+    consumedWakeAwaitingStart = undefined;
+    dispatchedWakeThisLifecycle = undefined;
+    persistTerminalWake(wake, ctx);
+  }
+  function expireWakeIfNeeded(wake: RecoveryWake, ctx: ExtensionContext): boolean {
+    if (Date.now() < wake.deadlineAt) return false;
+    transitionWakeTerminal(
+      wake,
+      "failed",
+      "recovery wake deadline expired before an authoritative turn-started receipt",
+      ctx,
+    );
+    notifyBestEffort(ctx, wake.reason ?? "Recovery wake expired.", "error");
+    return true;
+  }
+  function cancelMatchingWake(recoveryId: string, reason: string, ctx: ExtensionContext): void {
+    const wake = state.recoveryWake;
+    if (!wake || wake.recoveryId !== recoveryId) return;
+    transitionWakeTerminal(wake, "cancelled", reason, ctx);
+  }
+  function failMatchingWake(recoveryId: string, reason: string, ctx: ExtensionContext): void {
+    const wake = state.recoveryWake;
+    if (!wake || wake.recoveryId !== recoveryId) return;
+    transitionWakeTerminal(wake, "failed", reason, ctx);
+  }
+  function publishWake(wake: RecoveryWake): void {
+    publishTeammateCompactionWakeReceipt({
+      recoveryId: wake.recoveryId,
+      producer: wake.producer,
+      generation: wake.producerGeneration,
+      wakeId: wake.wakeId,
+      state: wake.state,
+      sequence: wake.sequence,
+      deadlineAt: wake.deadlineAt,
+      runtimeGeneration: wake.runtimeGeneration,
+      sessionId: wake.sessionId,
+      branchCheckpointId: wake.branchCheckpointId,
+      ...(wake.messageId ? { messageId: wake.messageId } : {}),
+      ...(wake.turnId ? { turnId: wake.turnId } : {}),
+      ...(wake.reason ? { reason: wake.reason } : {}),
+    });
+  }
+  function prepareWake(
+    recoveryId: string,
+    producer: TeammateCompactionProducer,
+    producerGeneration: number,
+    promptKind: string,
+    prompt: string,
+    ctx: ExtensionContext,
+  ): RecoveryWake | undefined {
+    const existing = state.recoveryWake;
+    if (existing) {
+      if (existing.recoveryId === recoveryId && existing.producerGeneration === producerGeneration) return existing;
+      if (!wakeIsTerminal(existing)) {
+        notifyBestEffort(
+          ctx,
+          `Recovery wake ${recoveryId} was not staged because ${existing.recoveryId} still owns the durable handoff.`,
+          "error",
+        );
+        return undefined;
+      }
+    }
+    if (!pi.appendEntry) {
+      notifyBestEffort(ctx, "Recovery wake capability unavailable: this Pi ExtensionAPI cannot durably append the prepared input.", "error");
+      return undefined;
+    }
+    const wake: RecoveryWake = {
+      version: RECOVERY_WAKE_VERSION,
+      recoveryId,
+      wakeId: randomUUID(),
+      producer,
+      sessionId: state.sessionId ?? sessionIdOf(ctx) ?? "unknown-session",
+      branchCheckpointId: branchCheckpointId(ctx),
+      branchCheckpointDepth: wakeBranch(ctx).length,
+      producerGeneration,
+      runtimeGeneration: runtimeGeneration(),
+      state: "prepared",
+      promptKind,
+      prompt,
+      sequence: 1,
+      deadlineAt: Date.now() + RECOVERY_WAKE_DEADLINE_MS,
+      wakeAttempts: 0,
+    };
+    state.recoveryWake = wake;
+    if (!persistPendingIntent(pi, state)) {
+      state.recoveryWake = existing;
+      return undefined;
+    }
+    publishWake(wake);
+    return wake;
+  }
+  function ensureRecoveryWake(ctx: ExtensionContext): boolean {
+    const wake = state.recoveryWake;
+    if (!wake || wakeIsTerminal(wake)) return false;
+    if (expireWakeIfNeeded(wake, ctx)) return false;
+    if (!branchMatchesWake(ctx, wake)) {
+      transitionWakeTerminal(wake, "failed", "recovery wake branch checkpoint is no longer active", ctx);
+      return false;
+    }
+    if (branchHasSupersedingInput(ctx, wake)) {
+      transitionWakeTerminal(wake, "cancelled", "a newer user message superseded recovery wake", ctx);
+      return false;
+    }
+    if (wake.state === "consumed") {
+      notifyBestEffort(ctx, `Recovery wake ${wake.wakeId} was already consumed; this Pi runtime cannot transactionally restart its associated turn without duplicate input.`, "error");
+      return false;
+    }
+    if (branchMessageForWake(ctx, wake)) {
+      // The durable transcript proves insertion, but this API cannot prove the
+      // input was transactionally consumed or restart its associated turn.
+      notifyBestEffort(ctx, `Recovery wake ${wake.wakeId} is already present in the session; awaiting its authoritative lifecycle boundary.`, "warning");
+      return false;
+    }
+    if (dispatchedWakeThisLifecycle === wake.wakeId) return true;
+    wake.wakeAttempts += 1;
+    wake.sequence += 1;
+    if (!persistPendingIntent(pi, state)) {
+      notifyBestEffort(ctx, "Recovery wake dispatch paused: its durable attempt could not be saved.", "error");
+      return false;
+    }
+    publishWake(wake);
+    dispatchedWakeThisLifecycle = wake.wakeId;
+    try {
+      // ExtensionAPI is fire-and-forget. Synchronous return is deliberately not
+      // promoted to queued/consumed and never clears the durable obligation.
+      pi.sendUserMessage(recoveryDeliveryPrompt(wake.prompt, wake.wakeId), { deliverAs: "followUp" });
+      return true;
+    } catch (error) {
+      dispatchedWakeThisLifecycle = undefined;
+      notifyBestEffort(ctx, `Recovery wake dispatch failed synchronously: ${error instanceof Error ? error.message : String(error)}`, "error");
+      return false;
+    }
+  }
+  // Pi drains a queued follow-up with a low-level agent.continue(), which emits
+  // agent_start but never before_agent_start. On that path the wake stayed
+  // "prepared" even though the transcript now proves the input landed and its
+  // turn completed, so the durable handoff expired at its deadline instead of
+  // reaching a terminal receipt. Promote it from ground-truth branch evidence;
+  // the entry is appended mid-run, so agent_start is too early — only the
+  // turn boundary observes it.
+  function promoteDrainedWake(ctx: ExtensionContext): void {
+    const wake = state.recoveryWake;
+    if (!wake || wakeIsTerminal(wake)) return;
+    if (wake.state !== "prepared" && wake.state !== "queued") return;
+    if (expireWakeIfNeeded(wake, ctx)) return;
+    if (!branchMatchesWake(ctx, wake)) return;
+    const recorded = branchMessageForWake(ctx, wake);
+    if (!recorded) return;
+    if (branchHasSupersedingInput(ctx, wake)) {
+      transitionWakeTerminal(wake, "cancelled", "a newer user message superseded recovery wake", ctx);
+      return;
+    }
+    const previous = { ...wake };
+    if (recorded.id) wake.messageId = recorded.id;
+    wake.state = "turn-started";
+    wake.turnId = randomUUID();
+    wake.sequence += 1;
+    const pendingContinuation = state.pendingContinuationIntent;
+    const pendingOutput = state.pendingOutputLimitIntent;
+    if (wake.producer === "auto") {
+      state.pendingContinuationIntent = undefined;
+      state.pendingIntent = undefined;
+    } else if (wake.producer === "output-limit") {
+      state.pendingOutputLimitIntent = undefined;
+    }
+    consumedWakeAwaitingStart = undefined;
+    if (!persistPendingIntent(pi, state)) {
+      Object.assign(wake, previous);
+      state.pendingContinuationIntent = pendingContinuation;
+      state.pendingOutputLimitIntent = pendingOutput;
+      state.recoveryWake = wake;
+      notifyBestEffort(ctx, "Recovery input was drained but its correlated receipt could not be persisted; cleanup is fail-closed.", "error");
+      return;
+    }
+    publishWake(wake);
+  }
+  function stageInterruptedWake(
+    intent: PendingCompactionIntent,
+    ctx: ExtensionContext,
+    prompt: string,
+    publishCompleted: boolean,
+  ): void {
+    if (state.pendingIntent === intent) state.pendingIntent = undefined;
+    const durableContinuation = !intent.requestBlocked && (intent.contextExhausted || intent.loopCritical);
+    const shouldContinue = intent.requestBlocked || durableContinuation;
+    const superseded = Boolean(ctx.hasPendingMessages?.());
+    if (!shouldContinue || superseded) {
+      if (state.pendingContinuationIntent === intent) state.pendingContinuationIntent = undefined;
+      if (superseded) {
+        cancelMatchingWake(recoveryIdFor(intent), "a newer user message superseded compaction recovery", ctx);
+      } else {
+        persistPendingIntent(pi, state);
+      }
+      return;
+    }
+    if (durableContinuation) state.pendingContinuationIntent = intent;
+    else persistPendingIntent(pi, state); // provider-pressure remains in-process only
+    const recoveryId = recoveryIdFor(intent);
+    const promptKind = prompt === COMPACTION_RETRY_PROMPT ? "retry-compaction" : "continue";
+    const producerGeneration = state.recoveryWake?.recoveryId === recoveryId
+      ? state.recoveryWake.producerGeneration
+      : intent.generation;
+    const wake = prepareWake(recoveryId, "auto", producerGeneration, promptKind, prompt, ctx);
+    if (!wake) {
+      notifyBestEffort(ctx, "Mid-turn continuation paused: durable recovery wake could not be saved.", "error");
+      return;
+    }
+    if (publishCompleted) publishRecoveryState(intent, "completed");
+    publishRecoveryState(intent, "continuation");
+    ensureRecoveryWake(ctx);
+  }
+  function queueInterruptedContinuation(intent: PendingCompactionIntent, ctx: ExtensionContext, prompt: string, publishCompleted: boolean): void {
+    stageInterruptedWake(intent, ctx, prompt, publishCompleted);
+  }
+  function settleInterruptedContinuation(intent: PendingCompactionIntent, ctx: ExtensionContext): void {
+    stageInterruptedWake(intent, ctx, CONTINUE_PROMPT, true);
+  }
   async function linkedThresholdFor(
     ctx: ExtensionContext,
     settings: CompactionSettings,
@@ -545,6 +1044,7 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       compactionMaxTokens: compactionModel.maxTokens,
       enforceCompactionHeadroom: settings.model !== undefined,
       soft: settings.soft,
+      sessionThresholdTokensOverride: resolveModelThresholdOverride(settings, sessionModel),
     });
   }
   function isContextExhausted(ctx: ExtensionContext, estimatedTokens: number): boolean {
@@ -591,6 +1091,7 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
     intent.loopCritical = true;
     state.loopCriticalBlocked = true;
     persistPendingIntent(pi, state);
+    publishRecoveryState(intent, "pending");
     ctx.abort();
     notifyPressureOnce(
       ctx,
@@ -607,6 +1108,9 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
    * arbiter lease. Both entry points now clear the same set.
    */
   function releaseInFlight(): void {
+    // Invalidate callbacks from the replaced lifecycle before releasing the
+    // lease; the native fallback fence remains valid only for its own session.
+    state.nativeFallbackNonce += 1;
     state.running = false;
     state.activeOwner = undefined;
     state.zombieOwner = undefined;
@@ -615,7 +1119,11 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
     state.activeLease?.release();
     state.activeLease = undefined;
     state.pendingIntent = undefined;
+    state.pendingContinuationIntent = undefined;
     state.pendingOutputLimitIntent = undefined;
+    state.recoveryWake = undefined;
+    consumedWakeAwaitingStart = undefined;
+    dispatchedWakeThisLifecycle = undefined;
     state.lastTriggerKey = undefined;
     state.lastNoCompactableKey = undefined;
     state.highPressureDroppedTurns = 0;
@@ -625,6 +1133,7 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
     state.internalsWarningTurn = undefined;
     state.lastProviderMessages = undefined;
     state.latestThreshold = undefined;
+    state.latestPressureSnapshot = undefined;
     state.providerPressureAttempted = false;
     state.providerPressureBlocked = false;
     state.providerPressureTerminal = false;
@@ -646,6 +1155,7 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
     state.cacheRatio = undefined;
     state.prunedDuringEpoch = undefined;
     state.cacheDelta = undefined;
+    state.latestPressureSnapshot = undefined;
     state.loopCriticalBlocked = false;
   }
   /**
@@ -674,6 +1184,7 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       publishIdleStatus(ctx, settings.enabled);
       if (!ctx.model) {
         state.latestThreshold = undefined;
+        state.latestPressureSnapshot = undefined;
         clearPressureStatus(ctx);
         return undefined;
       }
@@ -681,6 +1192,7 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       if (generation !== state.generation) return undefined;
       if (!settings.enabled || !linkedThreshold.usable || linkedThreshold.contextWindow <= settings.reserveTokens) {
         state.latestThreshold = undefined;
+        state.latestPressureSnapshot = undefined;
         if (state.pendingIntent) {
           state.pendingIntent = undefined;
           state.lastTriggerKey = undefined;
@@ -718,6 +1230,9 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       // original prune epoch.
       observeCacheAttribution(state, messages, 0);
       if (!endsWithCompleteToolResultBatch(messages)) {
+        // A partial frame has no pressure result. Do not let a prior complete
+        // batch mislead the next Todo boundary in this generation.
+        state.latestPressureSnapshot = undefined;
         clearPressureStatus(ctx);
         const stable = applyRecordedPrunes(messages, state.pruneManifest);
         persistPruneManifest(pi, state);
@@ -790,6 +1305,18 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       }
       observeCacheAttribution(state, messages, newPruneCallIds.size);
       const attributedCacheDelta = state.cacheDelta;
+      state.latestPressureSnapshot = {
+        generation,
+        band: pressure.band,
+        estimatedTokens: pressure.estimatedTokens,
+        contextWindow: capacityWindow,
+        hardThresholdTokens: linkedThreshold.thresholdTokens,
+        remainingToHard: Math.max(0, linkedThreshold.thresholdTokens - pressure.estimatedTokens),
+        ...(softBands ? {
+          nudgeTokens: softBands.nudgeTokens,
+          pruneTokens: softBands.pruneTokens,
+        } : {}),
+      };
       updatePressureStatus(ctx, pressure, attributedCacheDelta);
       state.cacheDelta = undefined;
       persistPruneManifest(pi, state);
@@ -836,6 +1363,7 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
             state.pendingIntent = {
               generation,
               triggerKey,
+              recoveryId: newAutoRecoveryId(triggerKey),
               estimate,
               linkedThreshold,
               settings,
@@ -910,6 +1438,7 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       state.pendingIntent = {
         generation,
         triggerKey,
+        recoveryId: newAutoRecoveryId(triggerKey),
         estimate,
         linkedThreshold,
         settings,
@@ -919,6 +1448,7 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       };
       state.lastTriggerKey = triggerKey;
       persistPendingIntent(pi, state);
+      if (contextExhausted) publishRecoveryState(state.pendingIntent!, "pending");
       if (contextExhausted) {
         // An actually overflowing request must never fall through to the
         // provider while waiting for the settled-phase compaction owner.
@@ -941,6 +1471,25 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       "Mid-turn compaction repeatedly failed; falling back to Pi native compaction to recover the interrupted request.",
       "warning",
     );
+    const fallbackNonce = ++state.nativeFallbackNonce;
+    const fallbackGeneration = state.generation;
+    const fallbackSessionId = state.sessionId ?? sessionIdOf(ctx);
+    let callbackClaimed = false;
+    const ownsFallbackCallback = (): boolean => {
+      if (callbackClaimed || state.nativeFallbackNonce !== fallbackNonce) return false;
+      if (state.generation < fallbackGeneration || state.generation > fallbackGeneration + 1) return false;
+      const currentSessionId = state.sessionId ?? sessionIdOf(ctx);
+      return currentSessionId === fallbackSessionId;
+    };
+    const claimFallbackCallback = (): boolean => {
+      if (!ownsFallbackCallback()) return false;
+      callbackClaimed = true;
+      // A late callback must not be able to mutate this lifecycle or wake it a
+      // second time. onCompact intentionally leaves this nonce untouched for
+      // the one expected generation transition.
+      state.nativeFallbackNonce += 1;
+      return true;
+    };
     try {
       // Deliberately omit an owner tag. The session_before_compact arbiter
       // still observes this as native, while the marker exempts the recovery
@@ -949,28 +1498,29 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       ctx.compact({
         customInstructions: NATIVE_FALLBACK_COMPACTION_MARKER,
         onComplete: () => {
+          if (!claimFallbackCallback()) return;
           state.breaker = resetCompactionBreaker();
           state.breakerNotified = false;
-          if (ctx.hasPendingMessages?.()) return;
-          try {
-            pi.sendUserMessage(CONTINUE_PROMPT, { deliverAs: "followUp" });
-          } catch (error) {
-            ctx.ui.notify(
-              `Native fallback continuation failed: ${error instanceof Error ? error.message : String(error)}`,
-              "error",
-            );
-          }
+          queueInterruptedContinuation(intent, ctx, CONTINUE_PROMPT, true);
         },
         onError: (error) => {
+          if (!claimFallbackCallback()) return;
+          const message = error instanceof Error ? error.message : String(error);
+          publishRecoveryState(intent, "failed", message);
           ctx.ui.notify(
-            `Native fallback compaction failed: ${error instanceof Error ? error.message : String(error)}`,
+            `Native fallback compaction failed: ${message}`,
             "error",
           );
         },
       });
     } catch (error) {
+      // A synchronous rejection belongs to this submission. Invalidate all
+      // late callbacks before recording the failure.
+      if (state.nativeFallbackNonce === fallbackNonce) state.nativeFallbackNonce += 1;
+      const message = error instanceof Error ? error.message : String(error);
+      publishRecoveryState(intent, "failed", message);
       ctx.ui.notify(
-        `Native fallback compaction could not start: ${error instanceof Error ? error.message : String(error)}`,
+        `Native fallback compaction could not start: ${message}`,
         "error",
       );
     }
@@ -980,21 +1530,15 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
     const intent = state.pendingIntent;
     if (!intent || state.running || intent.generation !== state.generation) return;
     if (state.zombieOwner !== undefined) {
-      if (Date.now() >= (state.zombieDeadlineMs ?? 0)) {
-        // The grace window elapsed without any settle callback; treat the
-        // swallowed call as dead so compaction is not disabled forever.
-        state.zombieOwner = undefined;
-        state.zombieDeadlineMs = undefined;
-      } else {
-        // A timed-out submission may still settle inside the host; starting a
-        // new one now would race its late completion. Keep the intent queued.
-        notifyPressureOnce(
-          ctx,
-          `zombie:${state.zombieOwner}`,
-          "Mid-turn compaction held: a previously timed-out compaction may still be settling. New submissions resume once it completes or fails.",
-        );
-        return;
-      }
+      // A watchdog timeout does not prove that the host operation stopped. Keep
+      // the tombstone until its callback settles; otherwise a late callback can
+      // race a second unknown-state compaction and wake the task twice.
+      notifyPressureOnce(
+        ctx,
+        `zombie:${state.zombieOwner}`,
+        "Mid-turn compaction held: a previously timed-out compaction may still be settling. New submissions resume once it completes or fails.",
+      );
+      return;
     }
     if (!sameSettings(settingsFor(ctx), intent.settings)) {
       state.pendingIntent = undefined;
@@ -1005,12 +1549,14 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
           "Request stopped because compaction settings changed while provider-pressure recovery was pending. Retry the request with the new settings.",
           "error",
         );
+        publishRecoveryState(intent, "failed", "compaction settings changed before recovery ran");
       } else if (intent.contextExhausted || intent.loopCritical) {
         // An interrupted task must never lose its settlement silently.
         ctx.ui.notify(
           "Interrupted task paused: compaction settings changed before the queued compaction ran. Send any message to continue the task.",
           "warning",
         );
+        publishRecoveryState(intent, "failed", "compaction settings changed before recovery ran");
       }
       return;
     }
@@ -1045,22 +1591,14 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
         notifyBreakerPaused();
         if (intent.loopCritical) {
           state.loopCriticalBlocked = false;
-          try {
-            pi.sendUserMessage(CONTINUE_PROMPT, { deliverAs: "followUp" });
-          } catch (recoveryError) {
-            ctx.ui.notify(`Mid-turn compaction recovery failed: ${recoveryError instanceof Error ? recoveryError.message : String(recoveryError)}`, "error");
-          }
+          queueInterruptedContinuation(intent, ctx, CONTINUE_PROMPT, false);
         } else if (options.allowNativeFallback !== false) {
           fallbackToNativeCompaction(ctx, intent);
         }
         return;
       }
       state.loopCriticalBlocked = false;
-      try {
-        pi.sendUserMessage(COMPACTION_RETRY_PROMPT, { deliverAs: "followUp" });
-      } catch (recoveryError) {
-        ctx.ui.notify(`Mid-turn compaction recovery failed: ${recoveryError instanceof Error ? recoveryError.message : String(recoveryError)}`, "error");
-      }
+      queueInterruptedContinuation(intent, ctx, COMPACTION_RETRY_PROMPT, false);
     };
     const breakerCheck = compactionBreakerAllows(state.breaker, state.turnCount);
     if (state.breaker.trippedAtTurn !== undefined && breakerCheck.breaker.trippedAtTurn === undefined) {
@@ -1076,6 +1614,7 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       } else {
         notifyBreakerPaused();
       }
+      publishRecoveryState(intent, "failed", "compaction circuit breaker is open");
       clearPending();
       return;
     }
@@ -1088,24 +1627,29 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
         `${message}: ${error instanceof Error ? error.message : String(error)}`,
         intent.requestBlocked ? "error" : "warning",
       );
-      clearPending();
+      const interrupted = !intent.requestBlocked && (intent.contextExhausted || intent.loopCritical);
+      if (!interrupted) clearPending();
       recoverInterruptedTask(intent);
     };
 
-    let internals: PiCompactionInternals;
+    let internals: PiCompactionInternals | undefined;
     try {
       internals = await loadInternals();
       state.internalsWarningTurn = undefined;
     } catch (error) {
-      // Retry-able and rate-limited: the loader cache clears on failure so a
-      // transient resolution error heals on a later settle, and the warning
-      // re-arms after the breaker cooldown instead of going permanently silent
-      // after a single one-shot notice.
+      // The host compact() path performs the same preparation check. A packaged
+      // extension may not be able to resolve Pi's optional private module, so
+      // keep the preflight best-effort instead of disabling compaction entirely.
       const shouldWarn = state.internalsWarningTurn === undefined
         || state.turnCount - state.internalsWarningTurn >= COMPACTION_BREAKER_COOLDOWN_TURNS;
-      if (shouldWarn) state.internalsWarningTurn = state.turnCount;
-      recoverBeforeSubmission(error, "Mid-turn compaction disabled", { notify: shouldWarn });
-      return;
+      if (shouldWarn) {
+        state.internalsWarningTurn = state.turnCount;
+        notifyBestEffort(
+          ctx,
+          `Mid-turn compaction preflight unavailable; using host validation: ${error instanceof Error ? error.message : String(error)}`,
+          "warning",
+        );
+      }
     }
     if (intent.generation !== state.generation || state.running) return;
     const failForeignProviderPressure = (): void => {
@@ -1133,15 +1677,16 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       return;
     }
 
-    const branch = ctx.sessionManager.getBranch();
-    let preparation: unknown;
-    try {
-      preparation = internals.prepareCompaction(branch, intent.settings);
-    } catch (error) {
-      recoverBeforeSubmission(error, "Mid-turn compaction preparation failed");
-      return;
-    }
-    if (!preparation) {
+    if (internals) {
+      const branch = ctx.sessionManager.getBranch();
+      let preparation: unknown;
+      try {
+        preparation = internals.prepareCompaction(branch, intent.settings);
+      } catch (error) {
+        recoverBeforeSubmission(error, "Mid-turn compaction preparation failed");
+        return;
+      }
+      if (!preparation) {
       ctx.ui.setStatus(
         COMPACTION_STATUS_KEY,
         `CTX CRITICAL ${intent.estimate.tokens}/${intent.linkedThreshold.thresholdTokens}`,
@@ -1171,8 +1716,10 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
           );
         }
       }
-      clearPending();
-      return;
+        publishRecoveryState(intent, "failed", "Pi reported no compactable history");
+        clearPending();
+        return;
+      }
     }
 
     state.lastNoCompactableKey = undefined;
@@ -1197,12 +1744,31 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       }
       return;
     }
-    clearPending();
+    // A different producer may have announced a deferred request while another
+    // recovery owned the parent. Re-announce only when this request actually
+    // acquires the lease so the parent can bind the correct settlement owner.
+    publishRecoveryState(intent, "pending");
     state.running = true;
     state.activeRequestOwner = "mid-turn";
     state.activeLease = lease;
     const owner = ++state.nextOwner;
     state.activeOwner = owner;
+    // Persist admission before invoking the host. The intent remains attached
+    // to the submitted owner until session_compact/onComplete/onError settles
+    // it, so a process exit during a long summary can recover the interrupted
+    // task instead of leaving a durable pending:null gap.
+    if (!persistPendingIntent(pi, state)) {
+      state.running = false;
+      state.activeOwner = undefined;
+      state.activeRequestOwner = undefined;
+      state.activeLease?.release();
+      state.activeLease = undefined;
+      recoverBeforeSubmission(
+        new Error("submitted compaction state could not be persisted"),
+        "Mid-turn compaction could not start safely",
+      );
+      return;
+    }
     let watchdog: NodeJS.Timeout | undefined;
     const disarmWatchdog = () => {
       if (watchdog) {
@@ -1227,8 +1793,8 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
         state.activeOwner = undefined;
         state.activeRequestOwner = undefined;
         state.lastTriggerKey = undefined;
-        state.activeLease?.release();
-        state.activeLease = undefined;
+        // Do not release the lease here: watchdog timeout does not prove the
+        // host operation is dead. The late callback owns the release.
         clearPressureStatus(ctx);
         if (intent.requestBlocked) {
           state.providerPressureAttempted = false;
@@ -1258,13 +1824,17 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       if (state.zombieOwner === owner) {
         state.zombieOwner = undefined;
         state.zombieDeadlineMs = undefined;
+        state.activeLease?.release();
+        state.activeLease = undefined;
+        const interrupted = !intent.requestBlocked && (intent.contextExhausted || intent.loopCritical);
+        if (!interrupted) clearPending();
         ctx.ui.notify(
           `The timed-out mid-turn compaction eventually failed: ${error instanceof Error ? error.message : String(error)}`,
           "warning",
         );
-        // The watchdog already recorded the failure and released the lease;
-        // ownership stays revoked, but the interrupted task must not strand.
-        if (!state.running) recoverInterruptedTask(intent);
+        // The watchdog already dispatched the one recovery wake. Re-entering
+        // queueInterruptedContinuation is idempotent for the same intent.
+        if (!state.running && interrupted) recoverInterruptedTask(intent);
         return;
       }
       if (intent.generation !== state.generation || state.activeOwner !== owner) return;
@@ -1275,6 +1845,8 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       state.lastTriggerKey = undefined;
       state.activeLease?.release();
       state.activeLease = undefined;
+      const interrupted = !intent.requestBlocked && (intent.contextExhausted || intent.loopCritical);
+      if (!interrupted) clearPending();
       clearPressureStatus(ctx);
       ctx.ui.notify(`Mid-turn compaction failed: ${error instanceof Error ? error.message : String(error)}`, "error");
       if (intent.requestBlocked) {
@@ -1305,24 +1877,20 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
           if (state.zombieOwner === owner) {
             state.zombieOwner = undefined;
             state.zombieDeadlineMs = undefined;
+            state.activeLease?.release();
+            state.activeLease = undefined;
             ctx.ui.notify("The timed-out mid-turn compaction eventually completed.", "info");
             // The watchdog revoked ownership and recorded a failure, but the
             // compaction itself succeeded: restore success bookkeeping and
             // resume the interrupted task instead of stranding it.
             if (state.activeOwner !== owner) {
-              if (state.running || (state.pendingIntent !== undefined && state.pendingIntent !== intent)) return;
-              if (state.pendingIntent === intent) state.pendingIntent = undefined;
+              if (state.running
+                || (state.pendingIntent !== intent && state.pendingContinuationIntent !== intent)) return;
               if (state.lastTriggerKey === intent.triggerKey) state.lastTriggerKey = undefined;
-              persistPendingIntent(pi, state);
               state.breaker = resetCompactionBreaker();
               state.breakerNotified = false;
               clearPressureStatus(ctx);
-              if ((!intent.contextExhausted && !intent.requestBlocked && !intent.loopCritical) || ctx.hasPendingMessages?.()) return;
-              try {
-                pi.sendUserMessage(CONTINUE_PROMPT, { deliverAs: "followUp" });
-              } catch (error) {
-                ctx.ui.notify(`Mid-turn continuation failed: ${error instanceof Error ? error.message : String(error)}`, "error");
-              }
+              settleInterruptedContinuation(intent, ctx);
               return;
             }
           }
@@ -1336,12 +1904,7 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
           state.activeLease?.release();
           state.activeLease = undefined;
           clearPressureStatus(ctx);
-          if ((!intent.contextExhausted && !intent.requestBlocked && !intent.loopCritical) || ctx.hasPendingMessages?.()) return;
-          try {
-            pi.sendUserMessage(CONTINUE_PROMPT, { deliverAs: "followUp" });
-          } catch (error) {
-            ctx.ui.notify(`Mid-turn continuation failed: ${error instanceof Error ? error.message : String(error)}`, "error");
-          }
+          settleInterruptedContinuation(intent, ctx);
         },
         onError: failCompaction,
       });
@@ -1351,23 +1914,64 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
     }
   }
 
+  function queueOutputLimitWake(
+    intent: PendingOutputLimitIntent,
+    ctx: ExtensionContext,
+    prompt: string,
+    options: { clearAfterSend: boolean; publishCompleted: boolean },
+  ): boolean {
+    if (state.pendingOutputLimitIntent !== intent) return false;
+    if (ctx.hasPendingMessages?.()) {
+      state.pendingOutputLimitIntent = undefined;
+      cancelMatchingWake(intent.recoveryId, "a newer user message superseded output-limit recovery", ctx);
+      persistPendingIntent(pi, state);
+      publishOutputRecoveryState(intent, "cancelled", "a newer user message superseded output-limit recovery");
+      return true;
+    }
+    intent.phase = options.clearAfterSend ? "continuation" : "pending";
+    const promptKind = prompt === OUTPUT_LIMIT_RETRY_PROMPT
+      ? "retry-compaction"
+      : prompt === OUTPUT_LIMIT_DIRECT_CONTINUE_PROMPT ? "direct-continue" : "continue";
+    const recoveryId = outputRecoveryIdFor(intent);
+    const producerGeneration = state.recoveryWake?.recoveryId === recoveryId
+      ? state.recoveryWake.producerGeneration
+      : intent.generation;
+    const wake = prepareWake(recoveryId, "output-limit", producerGeneration, promptKind, prompt, ctx);
+    if (!wake) {
+      notifyBestEffort(ctx, "Output-limit continuation paused: durable recovery wake could not be saved.", "error");
+      return false;
+    }
+    if (options.publishCompleted) publishOutputRecoveryState(intent, "completed");
+    publishOutputRecoveryState(intent, "continuation");
+    const dispatched = ensureRecoveryWake(ctx);
+    if (dispatched && options.clearAfterSend) state.outputLimitContinuations += 1;
+    return dispatched;
+  }
+
   async function settlePendingOutputLimit(ctx: ExtensionContext): Promise<boolean> {
     const intent = state.pendingOutputLimitIntent;
     if (!intent || state.running || intent.generation !== state.generation) return false;
     if (state.zombieOwner !== undefined) {
-      if (Date.now() >= (state.zombieDeadlineMs ?? 0)) {
-        state.zombieOwner = undefined;
-        state.zombieDeadlineMs = undefined;
-      } else {
-        return false;
-      }
+      // Never submit a second output-limit compaction while the first host
+      // callback is unknown. The callback (or an explicit lifecycle reset) is
+      // the only proof that this owner can be released.
+      return false;
     }
     if (!sameSettings(settingsFor(ctx), intent.settings)) {
       state.pendingOutputLimitIntent = undefined;
+      cancelMatchingWake(intent.recoveryId, "compaction settings changed before output-limit recovery ran", ctx);
+      persistPendingIntent(pi, state);
+      publishOutputRecoveryState(intent, "cancelled", "compaction settings changed before output-limit recovery ran");
       return false;
     }
-    const clearPending = () => {
+    if (intent.phase === "continuation") {
+      return queueOutputLimitWake(intent, ctx, OUTPUT_LIMIT_CONTINUE_PROMPT, { clearAfterSend: true, publishCompleted: true });
+    }
+    const clearPending = (terminalState: "cancelled" | "failed", reason: string) => {
       if (state.pendingOutputLimitIntent === intent) state.pendingOutputLimitIntent = undefined;
+      if (terminalState === "cancelled") cancelMatchingWake(intent.recoveryId, reason, ctx);
+      else failMatchingWake(intent.recoveryId, reason, ctx);
+      persistPendingIntent(pi, state);
     };
     if (dependencies.arbiter?.currentOwner()) return true;
 
@@ -1376,7 +1980,7 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       linkedThreshold = await linkedThresholdFor(ctx, intent.settings);
     } catch (error) {
       if (intent.generation !== state.generation) return false;
-      clearPending();
+      clearPending("failed", "output-limit compaction model resolution failed");
       ctx.ui.notify(`Output-limit compaction model resolution failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
       return false;
     }
@@ -1391,9 +1995,14 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       && usageTokens !== undefined
       && usageTokens > linkedThreshold.thresholdTokens;
     if (contextConstrained === false && !linkedThresholdExceeded) {
-      clearPending();
-      if (ctx.hasPendingMessages?.()) return true;
+      if (ctx.hasPendingMessages?.()) {
+        clearPending("cancelled", "a newer user message superseded output-limit recovery");
+        publishOutputRecoveryState(intent, "cancelled", "a newer user message superseded output-limit recovery");
+        return true;
+      }
       if (state.outputLimitContinuations >= MAX_OUTPUT_LIMIT_CONTINUATIONS) {
+        clearPending("failed", "output-limit continuation budget exhausted");
+        publishOutputRecoveryState(intent, "failed", "output-limit continuation budget exhausted");
         if (!state.outputLimitContinuationNotified) {
           state.outputLimitContinuationNotified = true;
           ctx.ui.notify(
@@ -1403,17 +2012,13 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
         }
         return true;
       }
-      try {
-        pi.sendUserMessage(OUTPUT_LIMIT_DIRECT_CONTINUE_PROMPT, { deliverAs: "followUp" });
-        state.outputLimitContinuations += 1;
-      } catch (error) {
-        ctx.ui.notify(`Output-limit continuation failed: ${error instanceof Error ? error.message : String(error)}`, "error");
-      }
+      queueOutputLimitWake(intent, ctx, OUTPUT_LIMIT_DIRECT_CONTINUE_PROMPT, { clearAfterSend: true, publishCompleted: false });
       return true;
     }
 
     if (state.outputLimitCompactions >= MAX_OUTPUT_LIMIT_COMPACTIONS) {
-      clearPending();
+      clearPending("failed", "output-limit compaction budget exhausted");
+      publishOutputRecoveryState(intent, "failed", "output-limit compaction budget exhausted");
       if (!state.outputLimitBreakerNotified) {
         state.outputLimitBreakerNotified = true;
         ctx.ui.notify(
@@ -1424,33 +2029,45 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       return true;
     }
 
-    let internals: PiCompactionInternals;
+    let internals: PiCompactionInternals | undefined;
     try {
       internals = await loadInternals();
+      state.internalsWarningTurn = undefined;
     } catch (error) {
       if (intent.generation !== state.generation) return false;
-      clearPending();
-      ctx.ui.notify(`Output-limit compaction disabled: ${error instanceof Error ? error.message : String(error)}`, "warning");
-      return false;
+      const shouldWarn = state.internalsWarningTurn === undefined
+        || state.turnCount - state.internalsWarningTurn >= COMPACTION_BREAKER_COOLDOWN_TURNS;
+      if (shouldWarn) {
+        state.internalsWarningTurn = state.turnCount;
+        notifyBestEffort(
+          ctx,
+          `Output-limit compaction preflight unavailable; using host validation: ${error instanceof Error ? error.message : String(error)}`,
+          "warning",
+        );
+      }
     }
     if (intent.generation !== state.generation || state.running) return false;
 
-    const branch = ctx.sessionManager.getBranch();
-    let preparation: unknown;
-    try {
-      preparation = internals.prepareCompaction(branch, intent.settings);
-    } catch (error) {
-      clearPending();
-      ctx.ui.notify(`Output-limit compaction preparation failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
-      return false;
-    }
-    if (!preparation) {
-      clearPending();
-      ctx.ui.notify(
-        "Output-limit compaction skipped: Pi has no compactable history; the response keeps hitting the output token limit inside the recent keep window.",
-        "warning",
-      );
-      return false;
+    if (internals) {
+      const branch = ctx.sessionManager.getBranch();
+      let preparation: unknown;
+      try {
+        preparation = internals.prepareCompaction(branch, intent.settings);
+      } catch (error) {
+        clearPending("failed", error instanceof Error ? error.message : String(error));
+        publishOutputRecoveryState(intent, "failed", error instanceof Error ? error.message : String(error));
+        ctx.ui.notify(`Output-limit compaction preparation failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
+        return false;
+      }
+      if (!preparation) {
+        clearPending("failed", "Pi reported no compactable history");
+        publishOutputRecoveryState(intent, "failed", "Pi reported no compactable history");
+        ctx.ui.notify(
+          "Output-limit compaction skipped: Pi has no compactable history; the response keeps hitting the output token limit inside the recent keep window.",
+          "warning",
+        );
+        return false;
+      }
     }
 
     const instructionReserve = linkedThreshold.usable
@@ -1466,7 +2083,14 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
     const lease = dependencies.arbiter?.request("output-limit", outputLimitTrigger);
     if (dependencies.arbiter && !lease) return true;
 
-    clearPending();
+    // Keep the output-limit intent durable until the callback has queued the
+    // continuation. A compaction call can throw after accepting the request.
+    intent.phase = "submitted";
+    if (!persistPendingIntent(pi, state)) {
+      lease?.release();
+      return true;
+    }
+    publishOutputRecoveryState(intent, "pending");
     state.outputLimitCompactions += 1;
     state.running = true;
     state.activeRequestOwner = "output-limit";
@@ -1481,54 +2105,76 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       }
     };
     const instructions = buildOutputLimitInstructions(intent.usage, instructionReserve);
+    let callbackClaimed = false;
     const failOutputLimit = (error: unknown) => {
+      if (callbackClaimed || (state.activeOwner !== owner && state.zombieOwner !== owner)) return;
+      callbackClaimed = true;
       disarmWatchdog();
-      if (state.zombieOwner === owner) {
+      const timedOut = state.zombieOwner === owner;
+      if (timedOut) {
         state.zombieOwner = undefined;
         state.zombieDeadlineMs = undefined;
+        // The callback proves the host owner is settled; release the retained
+        // lease now (a timed-out arbiter may already have rejected it).
+        state.activeLease?.release();
+        state.activeLease = undefined;
         ctx.ui.notify(
           `The timed-out output-limit compaction eventually failed: ${error instanceof Error ? error.message : String(error)}`,
           "warning",
         );
       }
-      if (state.activeOwner !== owner) return;
-      state.running = false;
-      state.activeOwner = undefined;
-      state.activeRequestOwner = undefined;
-      state.activeLease?.release();
-      state.activeLease = undefined;
-      ctx.ui.notify(`Output-limit compaction failed: ${error instanceof Error ? error.message : String(error)}`, "error");
-      if (state.outputLimitCompactions >= MAX_OUTPUT_LIMIT_COMPACTIONS || ctx.hasPendingMessages?.()) return;
-      state.pendingOutputLimitIntent = intent;
-      try {
-        pi.sendUserMessage(OUTPUT_LIMIT_RETRY_PROMPT, { deliverAs: "followUp" });
-      } catch (recoveryError) {
-        state.pendingOutputLimitIntent = undefined;
-        ctx.ui.notify(`Output-limit compaction recovery failed: ${recoveryError instanceof Error ? recoveryError.message : String(recoveryError)}`, "error");
+      if (state.activeOwner === owner) {
+        state.running = false;
+        state.activeOwner = undefined;
+        state.activeRequestOwner = undefined;
+        state.activeLease?.release();
+        state.activeLease = undefined;
       }
+      ctx.ui.notify(`Output-limit compaction failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+      if (state.outputLimitCompactions >= MAX_OUTPUT_LIMIT_COMPACTIONS || ctx.hasPendingMessages?.()) {
+        const superseded = Boolean(ctx.hasPendingMessages?.());
+        state.pendingOutputLimitIntent = undefined;
+        if (superseded) cancelMatchingWake(intent.recoveryId, "a newer user message superseded output-limit recovery", ctx);
+        else failMatchingWake(intent.recoveryId, "output-limit compaction budget exhausted", ctx);
+        persistPendingIntent(pi, state);
+        publishOutputRecoveryState(
+          intent,
+          superseded ? "cancelled" : "failed",
+          superseded ? "a newer user message superseded output-limit recovery" : "output-limit compaction budget exhausted",
+        );
+        return;
+      }
+      // Keep the intent pending while the retry steer is sent. The next
+      // settled response will submit a fresh, known output-limit owner.
+      intent.phase = "pending";
+      state.pendingOutputLimitIntent = intent;
+      queueOutputLimitWake(intent, ctx, OUTPUT_LIMIT_RETRY_PROMPT, { clearAfterSend: false, publishCompleted: false });
     };
     try {
       ctx.compact({
         customInstructions: lease?.tagInstructions(instructions) ?? instructions,
         onComplete: () => {
+          if (callbackClaimed || (state.activeOwner !== owner && state.zombieOwner !== owner)) return;
+          callbackClaimed = true;
           disarmWatchdog();
           if (state.zombieOwner === owner) {
             state.zombieOwner = undefined;
             state.zombieDeadlineMs = undefined;
+            state.activeLease?.release();
+            state.activeLease = undefined;
             ctx.ui.notify("The timed-out output-limit compaction eventually completed.", "info");
           }
-          if (state.activeOwner !== owner) return;
-          state.running = false;
-          state.activeOwner = undefined;
-          state.activeRequestOwner = undefined;
-          state.activeLease?.release();
-          state.activeLease = undefined;
-          if (ctx.hasPendingMessages?.()) return;
-          try {
-            pi.sendUserMessage(OUTPUT_LIMIT_CONTINUE_PROMPT, { deliverAs: "followUp" });
-          } catch (error) {
-            ctx.ui.notify(`Output-limit continuation failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+          if (state.activeOwner === owner) {
+            state.running = false;
+            state.activeOwner = undefined;
+            state.activeRequestOwner = undefined;
+            state.activeLease?.release();
+            state.activeLease = undefined;
           }
+          // The callback is the proof that this owner settled; one staged wake
+          // is enough even when the watchdog already sent a retry steer.
+          intent.phase = "continuation";
+          queueOutputLimitWake(intent, ctx, OUTPUT_LIMIT_CONTINUE_PROMPT, { clearAfterSend: true, publishCompleted: true });
         },
         onError: failOutputLimit,
       });
@@ -1541,8 +2187,8 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
         state.running = false;
         state.activeOwner = undefined;
         state.activeRequestOwner = undefined;
-        state.activeLease?.release();
-        state.activeLease = undefined;
+        // Do not release the lease here: watchdog timeout does not prove the
+        // host operation is dead. The late callback owns the release.
         ctx.ui.notify(
           "Output-limit compaction timed out; it will retry on the next truncated response.",
           "warning",
@@ -1564,7 +2210,11 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       releaseInFlight();
       state.pruneManifest.clear();
       state.sessionId = nextSessionId;
-      const loadedPrunes = loadPersistedPrunes(ctx, state.sessionId, event?.reason === "fork");
+      const loadedPrunes = loadPersistedPrunes(
+        ctx,
+        state.sessionId,
+        isTeammateForkStartup(event?.reason),
+      );
       state.restoredPrunes = loadedPrunes.prunes;
       state.restoredPruneAges.clear();
       state.persistedPrunes = new Map(loadedPrunes.byCallId);
@@ -1575,19 +2225,128 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       state.reachableCheckpoints = branch.reachable;
       touchRestoredPrunes(state, state.restoredPrunes.keys());
       evictOffBranchRestoredPrunes(state);
-      const restoredIntent = loadPersistedIntent(ctx, state.sessionId, state.generation);
+      const restored = loadPersistedIntent(ctx, state.sessionId, state.generation);
+      const restoredIntent = restored?.intent;
+      state.recoveryWake = restored?.recoveryWake;
+      if (state.recoveryWake && !wakeIsTerminal(state.recoveryWake)) {
+        // Runtime generation fences the new executor; logical wake identity and
+        // absolute deadline remain unchanged across restart.
+        state.recoveryWake.runtimeGeneration = runtimeGeneration();
+      }
+      consumedWakeAwaitingStart = undefined;
+      dispatchedWakeThisLifecycle = undefined;
       // A provider-pressure intent belongs to the interrupted in-process request.
       // After a crash/fork there is no safe request identity to replay, so drop it;
       // the next genuinely invalid payload can derive a fresh intent.
-      state.pendingIntent = restoredIntent?.requestBlocked ? undefined : restoredIntent;
-      state.persistedIntentKey = pendingIntentKey(restoredIntent);
-      if (restoredIntent?.requestBlocked) persistPendingIntent(pi, state);
+      state.pendingContinuationIntent = restored?.phase === "continuation" ? restoredIntent : undefined;
+      state.pendingIntent = restored?.phase === "continuation" || restoredIntent?.requestBlocked
+        ? undefined
+        : restoredIntent;
+      state.pendingOutputLimitIntent = restored?.outputLimitIntent;
+      state.persistedIntentKey = restored?.key ?? pendingIntentKey(undefined, "cleared", undefined, state.recoveryWake);
+      if (restoredIntent?.requestBlocked || restored?.phase === "submitted" || restored?.outputLimitIntent?.phase === "pending") {
+        // A fresh lifecycle proves the old in-process owner is gone. Convert an
+        // uncertain submitted record back to pending before any new admission.
+        persistPendingIntent(pi, state);
+      }
       state.persistedPruneKey = pruneKey(state.persistedPrunes.values());
       state.settingsSnapshot = undefined;
       state.settingsCwd = undefined;
       resetCycleState();
       state.turnCount = 0;
+      publishTeammateCompactionCapability(runtimeGeneration());
       publishIdleStatus(ctx, settingsFor(ctx).enabled);
+      if (state.recoveryWake) {
+        if (!wakeIsTerminal(state.recoveryWake)) {
+          persistPendingIntent(pi, state);
+        } else {
+          // Replayed terminal receipts are absorbing. If the process crashed
+          // between receipt persistence and tombstone append, finish only that
+          // cleanup; never recreate or dispatch the logical wake.
+          publishWake(state.recoveryWake);
+          if (state.recoveryWake.state === "turn-started") {
+            if (state.recoveryWake.producer === "auto") {
+              state.pendingContinuationIntent = undefined;
+              state.pendingIntent = undefined;
+            } else if (state.recoveryWake.producer === "output-limit") {
+              state.pendingOutputLimitIntent = undefined;
+            }
+            persistPendingIntent(pi, state);
+          }
+        }
+      }
+      if (state.pendingContinuationIntent && (!state.recoveryWake || !wakeIsTerminal(state.recoveryWake))) {
+        settleInterruptedContinuation(state.pendingContinuationIntent, ctx);
+      } else if (state.pendingOutputLimitIntent?.phase === "continuation" && (!state.recoveryWake || !wakeIsTerminal(state.recoveryWake))) {
+        queueOutputLimitWake(
+          state.pendingOutputLimitIntent,
+          ctx,
+          OUTPUT_LIMIT_CONTINUE_PROMPT,
+          { clearAfterSend: true, publishCompleted: true },
+        );
+      }
+    },
+    onBeforeAgentStart(prompt, ctx) {
+      const wake = state.recoveryWake;
+      if (!wake || (wake.state !== "prepared" && wake.state !== "queued")) return;
+      if (expireWakeIfNeeded(wake, ctx)) return;
+      if (!branchMatchesWake(ctx, wake)) {
+        transitionWakeTerminal(wake, "failed", "recovery wake branch checkpoint is no longer active", ctx);
+        return;
+      }
+      const expectedPrompt = recoveryDeliveryPrompt(wake.prompt, wake.wakeId);
+      if (prompt !== expectedPrompt || ctx.hasPendingMessages?.()) {
+        transitionWakeTerminal(wake, "cancelled", "a newer user input superseded recovery wake", ctx);
+        return;
+      }
+      const previous = { ...wake };
+      const recorded = branchMessageForWake(ctx, wake);
+      wake.state = "consumed";
+      wake.sequence += 1;
+      if (recorded?.id) wake.messageId = recorded.id;
+      if (!persistPendingIntent(pi, state)) {
+        Object.assign(wake, previous);
+        dispatchedWakeThisLifecycle = undefined;
+        notifyBestEffort(ctx, "Recovery input was observed but its consumed receipt could not be persisted; lifecycle completion is fail-closed.", "error");
+        return;
+      }
+      consumedWakeAwaitingStart = wake.wakeId;
+      publishWake(wake);
+    },
+    onAgentStart(ctx) {
+      const wake = state.recoveryWake;
+      if (!wake || wake.state !== "consumed" || consumedWakeAwaitingStart !== wake.wakeId) return;
+      if (expireWakeIfNeeded(wake, ctx) || !branchMatchesWake(ctx, wake)) return;
+      const previous = { ...wake };
+      wake.state = "turn-started";
+      wake.turnId = randomUUID();
+      wake.sequence += 1;
+      if (!persistPendingIntent(pi, state)) {
+        Object.assign(wake, previous);
+        consumedWakeAwaitingStart = undefined;
+        notifyBestEffort(ctx, "Recovery turn started but its correlated receipt could not be persisted; cleanup is fail-closed.", "error");
+        return;
+      }
+      consumedWakeAwaitingStart = undefined;
+      publishWake(wake);
+
+      const pendingContinuation = state.pendingContinuationIntent;
+      const pendingOutput = state.pendingOutputLimitIntent;
+      if (wake.producer === "auto") {
+        state.pendingContinuationIntent = undefined;
+        state.pendingIntent = undefined;
+      } else if (wake.producer === "output-limit") {
+        state.pendingOutputLimitIntent = undefined;
+      }
+      if (!persistPendingIntent(pi, state)) {
+        state.pendingContinuationIntent = pendingContinuation;
+        state.pendingOutputLimitIntent = pendingOutput;
+        state.recoveryWake = wake;
+        notifyBestEffort(ctx, "Recovery turn started, but the durable wake tombstone could not be appended; cleanup will retry fail-closed.", "error");
+      }
+    },
+    ensureRecoveryWake(ctx) {
+      return ensureRecoveryWake(ctx);
     },
     async evaluate(messages, ctx) {
       const generation = state.generation;
@@ -1624,12 +2383,24 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       const usageTokens = usage?.tokens ?? (usage?.percent != null
         ? Math.floor((usage.percent / 100) * usage.contextWindow)
         : undefined);
+      const measuredUsageTokens = finiteNumber(usage?.tokens);
       let intent = state.pendingIntent?.generation === state.generation
         ? state.pendingIntent
         : undefined;
       if (intent && (!currentSettings.enabled || !sameSettings(currentSettings, intent.settings))) {
         if (state.pendingIntent === intent) state.pendingIntent = undefined;
         if (state.lastTriggerKey === intent.triggerKey) state.lastTriggerKey = undefined;
+        persistPendingIntent(pi, state);
+        intent = undefined;
+      }
+      if (intent && measuredUsageTokens !== undefined && measuredUsageTokens >= 0
+        && measuredUsageTokens <= intent.linkedThreshold.thresholdTokens
+        && !intent.contextExhausted && !intent.requestBlocked && !intent.loopCritical) {
+        if (state.pendingIntent === intent) state.pendingIntent = undefined;
+        if (state.lastTriggerKey === intent.triggerKey) state.lastTriggerKey = undefined;
+        state.highPressureDroppedTurns = 0;
+        state.belowEscalateStreak = 0;
+        state.lastNoCompactableKey = undefined;
         persistPendingIntent(pi, state);
         intent = undefined;
       }
@@ -1651,6 +2422,7 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
           intent = {
             generation: state.generation,
             triggerKey,
+            recoveryId: newAutoRecoveryId(triggerKey),
             estimate,
             linkedThreshold: threshold,
             settings,
@@ -1677,6 +2449,7 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       intent.loopCritical = true;
       state.loopCriticalBlocked = true;
       persistPendingIntent(pi, state);
+      publishRecoveryState(intent, "pending");
       notifyPressureOnce(
         ctx,
         `tool-call-hard-threshold:${intent.linkedThreshold.thresholdTokens}`,
@@ -1750,6 +2523,45 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
           prunedToolResults: pressure.prunedToolResults,
         };
       });
+    },
+    contextEditDrafts(contextEntries) {
+      const drafts: ContextEditEntryDraft[] = [];
+      for (const [callId, entry] of state.pruneManifest) {
+        if (entry.editCommitted) continue;
+        // File-backed replacements (spill / minimal) embed a tmp path that the
+        // journal re-validates on resume. Committing the text into the branch
+        // would pin a possibly dead path with no downgrade left, so they stay
+        // journaled and never become context edits.
+        if (entry.spillPath !== undefined || entry.level === "minimal") continue;
+        const content = "content" in entry.replacement ? entry.replacement.content : undefined;
+        if (content === undefined) continue;
+        // Resolve the call to the session entry that currently projects it.
+        // Unresolvable targets (already omitted or compacted away) stay
+        // uncommitted and keep their journal coverage.
+        let targetId: string | undefined;
+        let projectedMessage: AgentMessage | undefined;
+        for (const projected of contextEntries) {
+          const found = projected.messages.find((message) => toolResultCallId(message) === callId);
+          if (found) {
+            targetId = projected.sourceEntry.id;
+            projectedMessage = found;
+            break;
+          }
+        }
+        if (!targetId || !projectedMessage) continue;
+        // Committed is confirmed by observation: once the projection serves the
+        // replacement bytes the edit is on the branch and journal coverage can
+        // retire. Emitting the draft proves nothing — a later boundary handler
+        // can still drop or replace the batch before commit.
+        if (toolResultDigest(projectedMessage) === toolResultDigest(entry.replacement)) {
+          entry.editCommitted = true;
+          continue;
+        }
+        if ((entry.editDrafts ?? 0) >= MAX_CONTEXT_EDIT_DRAFTS) continue;
+        entry.editDrafts = (entry.editDrafts ?? 0) + 1;
+        drafts.push({ type: "context_edit", targetId, replacement: { content } });
+      }
+      return drafts;
     },
     async beforeProviderRequest(payload, ctx) {
       const guarded = disableInvalidBudgetThinking(payload);
@@ -1826,6 +2638,7 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
         state.pendingIntent = {
           generation,
           triggerKey,
+          recoveryId: newAutoRecoveryId(triggerKey),
           estimate,
           linkedThreshold,
           settings,
@@ -1841,6 +2654,7 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
             "Request stopped before provider dispatch because the reactive compaction intent could not be persisted safely.",
           );
         }
+        publishRecoveryState(state.pendingIntent, "pending");
         if (!isCurrentLifecycle()) return undefined;
         notifyPressureOnce(
           ctx,
@@ -1868,6 +2682,8 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       const sessionId = sessionIdOf(ctx);
       const isCurrentLifecycle = () => generation === state.generation
         && (sessionId === undefined || state.sessionId === undefined || sessionId === state.sessionId);
+      if (!isCurrentLifecycle()) return;
+      promoteDrainedWake(ctx);
       if (!isCurrentLifecycle()) return;
       state.turnCount += 1;
       // The run ended: any within-run critical-loop streak restarts fresh.
@@ -1924,7 +2740,13 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       const settings = settingsFor(ctx);
       const finalStopReason = finalAssistantStopReason(messages);
       if (!settings.enabled || !ctx.model || finalStopReason !== "length") {
+        const superseded = state.pendingOutputLimitIntent;
         state.pendingOutputLimitIntent = undefined;
+        if (superseded) {
+          cancelMatchingWake(superseded.recoveryId, "a non-truncated turn superseded output-limit recovery", ctx);
+          publishOutputRecoveryState(superseded, "cancelled", "a non-truncated turn superseded output-limit recovery");
+        }
+        persistPendingIntent(pi, state);
         state.outputLimitCompactions = 0;
         state.outputLimitContinuations = 0;
         state.outputLimitBreakerNotified = false;
@@ -1933,7 +2755,13 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       }
       if (generation !== state.generation) return;
       if (ctx.hasPendingMessages?.()) {
+        const superseded = state.pendingOutputLimitIntent;
         state.pendingOutputLimitIntent = undefined;
+        if (superseded) {
+          cancelMatchingWake(superseded.recoveryId, "a newer user message superseded output-limit recovery", ctx);
+          publishOutputRecoveryState(superseded, "cancelled", "a newer user message superseded output-limit recovery");
+        }
+        persistPendingIntent(pi, state);
         return;
       }
       // A length stop means the assistant response was truncated at the model
@@ -1944,18 +2772,26 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       // still fails safely when there is no compactable history.
       const usage = ctx.getContextUsage?.()
         ?? { percent: null, tokens: null, contextWindow: ctx.model?.contextWindow ?? 0 };
-      state.pendingOutputLimitIntent = {
+      const outputLimitIntent: PendingOutputLimitIntent = {
         generation,
+        recoveryId: `${state.sessionId ?? "unknown"}:output-limit:${randomUUID()}`,
+        phase: "pending",
         settings,
         usage: { ...usage },
         threshold: settings.soft?.pruneRatio ?? DEFAULT_OUTPUT_LIMIT_RATIO,
       };
+      state.pendingOutputLimitIntent = outputLimitIntent;
+      persistPendingIntent(pi, state);
+      publishOutputRecoveryState(outputLimitIntent, "pending");
     },
-    onCompact(completedOwner, _ctx) {
+    onCompact(completedOwner, ctx) {
+      const eventSessionId = ctx ? sessionIdOf(ctx) : undefined;
+      if (eventSessionId !== undefined && state.sessionId !== undefined && eventSessionId !== state.sessionId) {
+        return false;
+      }
       state.generation += 1;
-      // A completed compaction proves any hung submission settled.
-      state.zombieOwner = undefined;
-      state.zombieDeadlineMs = undefined;
+      // session_compact fires before ctx.compact() invokes onComplete/onError.
+      // Keep zombie ownership until that callback can reconcile a late result.
       const activeRequestOwner = state.activeRequestOwner;
       const wasPreempted = activeRequestOwner !== undefined
         && completedOwner !== undefined
@@ -1963,6 +2799,17 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       const preserveOutputLimitBreaker = !wasPreempted && activeRequestOwner === "output-limit";
       const outputLimitCompactions = state.outputLimitCompactions;
       const outputLimitBreakerNotified = state.outputLimitBreakerNotified;
+      const outputLimitIntent = state.pendingOutputLimitIntent;
+      const continuationIntent = state.pendingIntent
+        && !state.pendingIntent.requestBlocked
+        && (state.pendingIntent.contextExhausted || state.pendingIntent.loopCritical)
+          ? state.pendingIntent
+          : state.pendingContinuationIntent;
+      // Native/foreign compaction has no owned callback, so it delivers now.
+      // An owned callback keeps the same durable continuation until onComplete.
+      const settledIntent = wasPreempted || activeRequestOwner === undefined
+        ? continuationIntent
+        : undefined;
       if (wasPreempted) releaseInFlight();
       if (state.sessionId) void cleanupSpillDir(state.sessionId, state.writerId);
       state.pruneManifest.clear();
@@ -1973,7 +2820,12 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       state.pruneDeltasSinceCheckpoint = 0;
       state.persistedPruneKey = undefined;
       state.pendingIntent = undefined;
-      state.pendingOutputLimitIntent = undefined;
+      state.pendingContinuationIntent = continuationIntent && !ctx?.hasPendingMessages?.()
+        ? continuationIntent
+        : undefined;
+      state.pendingOutputLimitIntent = outputLimitIntent && !ctx?.hasPendingMessages?.()
+        ? Object.assign(outputLimitIntent, { generation: state.generation, phase: preserveOutputLimitBreaker ? "submitted" : "continuation" })
+        : undefined;
       state.lastTriggerKey = undefined;
       state.lastNoCompactableKey = undefined;
       resetCycleState();
@@ -1981,14 +2833,37 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
         state.outputLimitCompactions = outputLimitCompactions;
         state.outputLimitBreakerNotified = outputLimitBreakerNotified;
       }
-      // Persist the cleared manifest so a session closed before the next
-      // evaluate() does not reload stale prune entries from the pre-compaction
-      // projectCompactionInput persist.  reset() already does this; onCompact
-      // was the only clear-path that skipped it.
       persistPruneManifest(pi, state);
+      if (!state.pendingContinuationIntent && continuationIntent && ctx) {
+        cancelMatchingWake(recoveryIdFor(continuationIntent), "a newer user message superseded compaction recovery", ctx);
+        publishRecoveryState(continuationIntent, "cancelled", "a newer user message superseded compaction recovery");
+      }
+      if (!state.pendingOutputLimitIntent && outputLimitIntent) {
+        if (ctx) cancelMatchingWake(outputLimitIntent.recoveryId, "a newer user message superseded output-limit recovery", ctx);
+        publishOutputRecoveryState(outputLimitIntent, "cancelled", "a newer user message superseded output-limit recovery");
+      }
       persistPendingIntent(pi, state);
+      if (settledIntent && ctx) settleInterruptedContinuation(settledIntent, ctx);
+      return true;
     },
     onSessionShutdown(ctx) {
+      // Retry a receipt-driven cleanup that previously failed to append. The
+      // terminal receipt remains absorbing while the obligation stays attached.
+      const terminalWake = state.recoveryWake;
+      if (terminalWake?.state === "turn-started") {
+        const pendingContinuation = state.pendingContinuationIntent;
+        const pendingOutput = state.pendingOutputLimitIntent;
+        if (terminalWake.producer === "auto") {
+          state.pendingContinuationIntent = undefined;
+          state.pendingIntent = undefined;
+        } else if (terminalWake.producer === "output-limit") {
+          state.pendingOutputLimitIntent = undefined;
+        }
+        if (!persistPendingIntent(pi, state)) {
+          state.pendingContinuationIntent = pendingContinuation;
+          state.pendingOutputLimitIntent = pendingOutput;
+        }
+      }
       // Non-destructive: a normal shutdown must not tombstone the prune
       // manifest. Release in-flight work and persist the current state so a
       // resume replays the identical transformed prefix; session-scoped spill
@@ -1998,17 +2873,36 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       const parkedIntent = state.pendingIntent?.requestBlocked
         ? undefined
         : state.pendingIntent;
+      const parkedContinuation = state.pendingContinuationIntent;
+      const parkedOutputLimit = state.pendingOutputLimitIntent;
+      const parkedRecoveryWake = state.recoveryWake;
       releaseInFlight();
       state.pendingIntent = parkedIntent
         ? { ...parkedIntent, generation: state.generation }
         : undefined;
+      state.pendingContinuationIntent = parkedContinuation
+        ? { ...parkedContinuation, generation: state.generation }
+        : undefined;
+      state.pendingOutputLimitIntent = parkedOutputLimit
+        ? { ...parkedOutputLimit, generation: state.generation, phase: parkedOutputLimit.phase === "continuation" ? "continuation" : "pending" }
+        : undefined;
+      state.recoveryWake = parkedRecoveryWake;
       persistPruneManifest(pi, state);
       persistPendingIntent(pi, state);
       if (ctx) clearPressureStatus(ctx);
     },
     reset(ctx) {
       state.generation += 1;
+      const cancelledWake = state.recoveryWake && !wakeIsTerminal(state.recoveryWake)
+        ? Object.assign(state.recoveryWake, {
+            state: "cancelled" as const,
+            sequence: state.recoveryWake.sequence + 1,
+            reason: "compaction guard reset",
+          })
+        : state.recoveryWake;
+      if (cancelledWake?.state === "cancelled" && persistPendingIntent(pi, state)) publishWake(cancelledWake);
       releaseInFlight();
+      state.recoveryWake = cancelledWake;
       if (state.sessionId) void cleanupSpillDir(state.sessionId, state.writerId);
       state.pruneManifest.clear();
       state.restoredPrunes.clear();
@@ -2054,6 +2948,9 @@ export function createMidTurnAutoCompaction(pi: ExtensionAPI, dependencies: Auto
       return {
         turnCount: state.turnCount,
         running: state.running,
+        pressureSnapshot: state.latestPressureSnapshot
+          ? { ...state.latestPressureSnapshot }
+          : undefined,
         activeRequestOwner: state.activeRequestOwner,
         zombieOwner: state.zombieOwner,
         pendingIntent: state.pendingIntent ? {
@@ -2132,6 +3029,71 @@ export function applyContextPressurePolicy(
   // later provider response establishes a new usage epoch.
   const initial = Math.max(0, estimateContextTokens(transformed).tokens - applied.pendingSavedTokens);
   const soft = settings.soft ?? DEFAULT_SOFT_COMPACTION;
+
+  // Payload byte limit runs independently of token pressure — a session can
+  // sit far below the token nudge band while its base64 payload already trips
+  // a transport cap. When configured (opt-in; undefined = no ceiling), check
+  // it FIRST so any token-pressure path (low or high) honors the byte budget:
+  // reclaim oldest-first, and if nothing reclaimable exists (all oversize in
+  // the protected current user message) escalate to a full compaction instead
+  // of letting the request hit the wire.
+  if (settings.enabled && settings.payloadLimitBytes !== undefined && !compactionPending) {
+    const limitBytes = settings.payloadLimitBytes;
+    const initialBytes = estimatePayloadBytes(transformed);
+    if (initialBytes > limitBytes) {
+      // Candidates are toolResult messages only (enforced inside
+      // runPayloadLimitPrune), so the live user instruction — including any
+      // images the user just pasted — is never a prune target by construction.
+      // No positional frontier here: in a single-turn session the only user
+      // message sits at index 0, and a frontier at that index would shield
+      // every tool result behind it (exactly the read-20-screenshots
+      // accumulation this guard exists to relieve).
+      const payloadResult = runPayloadLimitPrune({
+        messages: transformed,
+        pruneManifest,
+        frontierStart: transformed.length,
+        limitBytes,
+      });
+      const noVelocity: VelocityInfo = { slope: undefined, robustGrowth: false, epochsToCritical: undefined };
+      if (payloadResult.pruned) {
+        transformed = payloadResult.transformed;
+        prunedToolResults += payloadResult.replaced;
+        savedTokens += payloadResult.savedTokens;
+        const reason = `payload-bytes:${(initialBytes / (1024 * 1024)).toFixed(1)}MB>${(limitBytes / (1024 * 1024)).toFixed(1)}MB`;
+        const band: ContextPressureBand = "normal";
+        const estimate = Math.max(0, estimateContextTokens(transformed).tokens);
+        return {
+          messages: transformed,
+          band,
+          estimatedTokens: estimate,
+          thresholdTokens,
+          prunedToolResults,
+          savedTokens,
+          action: "none",
+          reasons: [reason],
+          velocityTracker: EMPTY_VELOCITY_TRACKER,
+          velocity: noVelocity,
+        } as ContextPressureResult;
+      }
+      // Nothing reclaimable before the protected boundary: every oversized
+      // image lives inside the live user instruction. Pruning cannot help;
+      // trigger a full compaction (like a manual /compact) so the summarizer
+      // folds the current instruction and the next request fits the limit.
+      return {
+        messages: transformed,
+        band: "normal",
+        estimatedTokens: initial,
+        thresholdTokens,
+        prunedToolResults,
+        savedTokens,
+        action: "compact",
+        reasons: [`payload-protected:${(initialBytes / (1024 * 1024)).toFixed(1)}MB`],
+        velocityTracker: EMPTY_VELOCITY_TRACKER,
+        velocity: noVelocity,
+      } as ContextPressureResult;
+    }
+  }
+
   const criticalRatio = thresholdTokens / contextWindow;
   const initialRatio = initial / contextWindow;
   const initiallyCritical = initial > thresholdTokens;
@@ -2436,7 +3398,8 @@ function getRecordedPrune(manifest: PruneManifest, callId: string): PruneManifes
 }
 
 function isPruneLevel(value: unknown): value is PruneLevel {
-  return value === "pruned" || value === "spill" || value === "minimal" || value === "lossless" || value === "dedup";
+  return value === "pruned" || value === "spill" || value === "minimal" || value === "lossless" || value === "dedup"
+    || value === "payload";
 }
 
 /**
@@ -2474,7 +3437,11 @@ function restorePruneReplacement(message: AgentMessage, persisted: PersistedPrun
     if (!persisted.spillPath) return undefined;
     return minimalSpillReplacement(message, persisted.spillPath);
   }
-  // hydrateRestoredPrunes validates spill liveness and downgrades dead paths
+  if (persisted.level === "payload") {
+    // Image replacement is deterministic (imagePruneReplacement); availability
+    // of the original does not change the text. Recompute is recovery.
+    return imagePruneReplacement(message);
+  }  // hydrateRestoredPrunes validates spill liveness and downgrades dead paths
   // to level "pruned" before reaching here, so a persisted spill entry with no
   // path (cleaned tmpdir, failed write persisted by an older build) degrades
   // to the plain placeholder rather than the pathless spill text, which would
@@ -2601,6 +3568,9 @@ function persistPruneManifest(pi: ExtensionAPI, state: AutoCompactionState): voi
     setPreferredPrune(byCallId, entry, state.reachableCheckpoints);
   }
   for (const [callId, entry] of state.pruneManifest.entries()) {
+    // A committed context_edit makes the prune authoritative on the branch: the
+    // projection replays it, so the journal no longer needs to carry it.
+    if (entry.editCommitted) continue;
     if (!entry.checkpointId) entry.checkpointId = state.activeCheckpointId;
     byCallId.set(callId, persistedEntryOf(callId, entry));
   }
@@ -2636,10 +3606,12 @@ function persistPruneManifest(pi: ExtensionAPI, state: AutoCompactionState): voi
   state.pruneDeltasSinceCheckpoint = checkpoint ? 0 : state.pruneDeltasSinceCheckpoint + 1;
 }
 
-function pendingIntentKey(intent: PendingCompactionIntent | undefined): string {
-  if (!intent) return "null";
-  return JSON.stringify({
+type PersistedIntentPhase = "pending" | "submitted" | "continuation" | "cleared";
+
+function pendingIntentPayload(intent: PendingCompactionIntent): Record<string, unknown> {
+  return {
     triggerKey: intent.triggerKey,
+    ...(intent.recoveryId ? { recoveryId: intent.recoveryId } : {}),
     estimate: intent.estimate,
     linkedThreshold: intent.linkedThreshold,
     settings: intent.settings,
@@ -2647,17 +3619,69 @@ function pendingIntentKey(intent: PendingCompactionIntent | undefined): string {
     contextExhausted: intent.contextExhausted,
     requestBlocked: intent.requestBlocked === true,
     loopCritical: intent.loopCritical === true,
+  };
+}
+
+function outputLimitIntentPayload(intent: PendingOutputLimitIntent): Record<string, unknown> {
+  return {
+    recoveryId: intent.recoveryId,
+    phase: intent.phase ?? "pending",
+    settings: intent.settings,
+    usage: intent.usage,
+    threshold: intent.threshold,
+  };
+}
+
+function recoveryWakePayload(wake: RecoveryWake): Record<string, unknown> {
+  return { ...wake };
+}
+
+function currentPendingIntentPhase(state: AutoCompactionState): PersistedIntentPhase {
+  if (state.pendingContinuationIntent) return "continuation";
+  if (state.pendingIntent) {
+    return state.activeRequestOwner === "mid-turn" || state.zombieOwner !== undefined
+      ? "submitted"
+      : "pending";
+  }
+  const output = state.pendingOutputLimitIntent;
+  if (!output) return "cleared";
+  if (output.phase === "continuation") return "continuation";
+  if (output.phase === "submitted" || state.activeRequestOwner === "output-limit" || state.zombieOwner !== undefined) {
+    return "submitted";
+  }
+  return "pending";
+}
+
+function pendingIntentKey(
+  intent: PendingCompactionIntent | undefined,
+  phase: PersistedIntentPhase,
+  outputLimit?: PendingOutputLimitIntent,
+  recoveryWake?: RecoveryWake,
+): string {
+  return JSON.stringify({
+    phase,
+    pending: intent ? pendingIntentPayload(intent) : null,
+    outputLimit: outputLimit ? outputLimitIntentPayload(outputLimit) : null,
+    recoveryWake: recoveryWake ? recoveryWakePayload(recoveryWake) : null,
   });
 }
 
 function persistPendingIntent(pi: ExtensionAPI, state: AutoCompactionState): boolean {
-  const key = pendingIntentKey(state.pendingIntent);
+  const phase = currentPendingIntentPhase(state);
+  const intent = phase === "cleared"
+    ? undefined
+    : state.pendingContinuationIntent ?? state.pendingIntent;
+  const outputLimit = state.pendingOutputLimitIntent;
+  const key = pendingIntentKey(intent, phase, outputLimit, state.recoveryWake);
   if (key === state.persistedIntentKey || !pi.appendEntry) return true;
   try {
     pi.appendEntry(PENDING_INTENT_ENTRY_TYPE, {
       version: PENDING_INTENT_VERSION,
       sessionId: state.sessionId,
-      pending: state.pendingIntent ? JSON.parse(key) : null,
+      phase,
+      pending: intent ? pendingIntentPayload(intent) : null,
+      outputLimit: outputLimit ? outputLimitIntentPayload(outputLimit) : null,
+      recoveryWake: state.recoveryWake ? recoveryWakePayload(state.recoveryWake) : null,
     });
     state.persistedIntentKey = key;
     return true;
@@ -2668,36 +3692,162 @@ function persistPendingIntent(pi: ExtensionAPI, state: AutoCompactionState): boo
   }
 }
 
+interface LoadedPersistedIntent {
+  intent?: PendingCompactionIntent;
+  outputLimitIntent?: PendingOutputLimitIntent;
+  recoveryWake?: RecoveryWake;
+  phase: PersistedIntentPhase;
+  key: string;
+}
+
+function decodeRecoveryWake(value: unknown, sessionId: string | undefined): RecoveryWake | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const wake = value as Record<string, unknown>;
+  if (wake.version !== RECOVERY_WAKE_VERSION
+    || typeof wake.recoveryId !== "string" || typeof wake.wakeId !== "string"
+    || !["auto", "output-limit", "new-context"].includes(String(wake.producer))
+    || typeof wake.sessionId !== "string" || wake.sessionId !== sessionId
+    || typeof wake.branchCheckpointId !== "string"
+    || (wake.branchCheckpointDepth !== undefined
+      && (!Number.isSafeInteger(wake.branchCheckpointDepth) || (wake.branchCheckpointDepth as number) < 0))
+    || !Number.isSafeInteger(wake.producerGeneration) || !Number.isSafeInteger(wake.runtimeGeneration)
+    || !["prepared", "queued", "consumed", "turn-started", "cancelled", "failed"].includes(String(wake.state))
+    || typeof wake.promptKind !== "string" || typeof wake.prompt !== "string"
+    || !Number.isSafeInteger(wake.sequence) || !Number.isSafeInteger(wake.deadlineAt)
+    || !Number.isSafeInteger(wake.wakeAttempts)) return undefined;
+  for (const key of ["messageId", "turnId", "reason"] as const) {
+    if (wake[key] !== undefined && typeof wake[key] !== "string") return undefined;
+  }
+  return {
+    ...wake,
+    // Early v4 writers predate the depth anchor. Real Pi entries still carry
+    // branchCheckpointId; zero is the conservative fallback for id-less fixtures.
+    branchCheckpointDepth: typeof wake.branchCheckpointDepth === "number"
+      ? wake.branchCheckpointDepth
+      : 0,
+  } as unknown as RecoveryWake;
+}
+
 function loadPersistedIntent(
   ctx: ExtensionContext,
   sessionId: string | undefined,
   generation: number,
-): PendingCompactionIntent | undefined {
+): LoadedPersistedIntent | undefined {
   const manager = ctx.sessionManager as {
     getBranch?: () => Array<{ type?: string; customType?: string; data?: unknown }>;
     getEntries?: () => Array<{ type?: string; customType?: string; data?: unknown }>;
   } | undefined;
   const entries = manager?.getBranch?.() ?? manager?.getEntries?.() ?? [];
-  const entry = entries.filter((candidate) => candidate.type === "custom"
-    && candidate.customType === PENDING_INTENT_ENTRY_TYPE).pop();
-  const data = entry?.data as { version?: unknown; sessionId?: unknown; pending?: unknown } | undefined;
+  let entry: { data?: unknown } | undefined;
+  let entryIndex = -1;
+  let compactedAfterIntent = false;
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const candidate = entries[index];
+    if (candidate.type === "compaction") compactedAfterIntent = true;
+    if (candidate.type === "custom" && candidate.customType === PENDING_INTENT_ENTRY_TYPE) {
+      entry = candidate;
+      entryIndex = index;
+      break;
+    }
+  }
+  const deliveryWasRecorded = (recoveryId: string): boolean => {
+    const marker = recoveryDeliveryMarker(recoveryId);
+    return entries.slice(entryIndex + 1).some((candidate) => {
+      try { return JSON.stringify(candidate).includes(marker); }
+      catch { return false; }
+    });
+  };
+  const data = entry?.data as {
+    version?: unknown;
+    sessionId?: unknown;
+    phase?: unknown;
+    pending?: unknown;
+    outputLimit?: unknown;
+    recoveryWake?: unknown;
+  } | undefined;
   const version = data?.version;
-  if (!data || (version !== 1 && version !== PENDING_INTENT_VERSION)
-    || data.sessionId !== sessionId || !data.pending || typeof data.pending !== "object") {
+  if (!data || (version !== 1 && version !== 2 && version !== 3 && version !== PENDING_INTENT_VERSION)
+    || data.sessionId !== sessionId) return undefined;
+  const phase: PersistedIntentPhase = (version === 3 || version === PENDING_INTENT_VERSION)
+    && (data.phase === "pending" || data.phase === "submitted" || data.phase === "continuation" || data.phase === "cleared")
+      ? data.phase
+      : data.pending && typeof data.pending === "object" ? "pending" : "cleared";
+  let intent: PendingCompactionIntent | undefined;
+  let recoveredPhase: PersistedIntentPhase = phase;
+  if (data.pending && typeof data.pending === "object" && phase !== "cleared") {
+    const pending = data.pending as Omit<PendingCompactionIntent, "generation">;
+    if (typeof pending.triggerKey !== "string" || !pending.estimate || !pending.linkedThreshold
+      || !pending.settings || !pending.effectiveSettings
+      || typeof pending.contextExhausted !== "boolean"
+      || (version === PENDING_INTENT_VERSION && pending.recoveryId !== undefined && typeof pending.recoveryId !== "string")
+      || (version !== 1 && typeof pending.requestBlocked !== "boolean")) return undefined;
+    intent = {
+      ...pending,
+      requestBlocked: version === 1 ? undefined : pending.requestBlocked,
+      loopCritical: pending.loopCritical === true,
+      generation,
+    };
+    recoveredPhase = compactedAfterIntent
+      ? !intent.requestBlocked && (intent.contextExhausted || intent.loopCritical)
+        ? "continuation"
+        : "cleared"
+      : phase;
+    if (version !== PENDING_INTENT_VERSION && recoveredPhase === "continuation" && deliveryWasRecorded(autoRecoveryId(sessionId, intent))) {
+      intent = undefined;
+      recoveredPhase = "cleared";
+    }
+  }
+
+  let outputLimitIntent: PendingOutputLimitIntent | undefined;
+  if (data.outputLimit && typeof data.outputLimit === "object") {
+    const output = data.outputLimit as {
+      recoveryId?: unknown;
+      phase?: unknown;
+      settings?: unknown;
+      usage?: unknown;
+      threshold?: unknown;
+    };
+    if (typeof output.recoveryId !== "string" || !output.settings || !output.usage
+      || typeof output.threshold !== "number") return undefined;
+    const outputPhase = compactedAfterIntent || output.phase === "continuation"
+      ? "continuation"
+      : "pending";
+    if (version === PENDING_INTENT_VERSION || !deliveryWasRecorded(output.recoveryId)) {
+      outputLimitIntent = {
+        recoveryId: output.recoveryId,
+        settings: output.settings as CompactionSettings,
+        usage: output.usage as ContextUsage,
+        threshold: output.threshold,
+        generation,
+        phase: outputPhase,
+      };
+    }
+  }
+
+  const recoveryWake = version === PENDING_INTENT_VERSION
+    ? decodeRecoveryWake(data.recoveryWake, sessionId)
+    : undefined;
+  if (version === PENDING_INTENT_VERSION && data.recoveryWake !== null && data.recoveryWake !== undefined && !recoveryWake) {
     return undefined;
   }
-  const pending = data.pending as Omit<PendingCompactionIntent, "generation">;
-  if (typeof pending.triggerKey !== "string" || !pending.estimate || !pending.linkedThreshold
-    || !pending.settings || !pending.effectiveSettings
-    || typeof pending.contextExhausted !== "boolean"
-    || (version === PENDING_INTENT_VERSION && typeof pending.requestBlocked !== "boolean")) {
-    return undefined;
+  if (!intent && !outputLimitIntent) {
+    return phase === "cleared" || recoveredPhase === "cleared" || recoveryWake
+      ? {
+          ...(recoveryWake ? { recoveryWake } : {}),
+          phase: "cleared",
+          key: pendingIntentKey(undefined, "cleared", undefined, recoveryWake),
+        }
+      : undefined;
   }
+  const effectivePhase = intent
+    ? recoveredPhase
+    : outputLimitIntent?.phase === "continuation" ? "continuation" : "pending";
   return {
-    ...pending,
-    requestBlocked: version === PENDING_INTENT_VERSION ? pending.requestBlocked : undefined,
-    loopCritical: pending.loopCritical === true,
-    generation,
+    ...(intent ? { intent } : {}),
+    ...(outputLimitIntent ? { outputLimitIntent } : {}),
+    ...(recoveryWake ? { recoveryWake } : {}),
+    phase: effectivePhase,
+    key: pendingIntentKey(intent, effectivePhase, outputLimitIntent, recoveryWake),
   };
 }
 
@@ -3046,6 +4196,8 @@ export function shouldCompactMidTurn(input: {
   contextWindow: number;
   settings: CompactionSettings;
   modelMaxTokens?: number;
+  /** Per-model trigger override for the active session model; see {@link deriveCompactionThreshold}. */
+  thresholdTokensOverride?: number;
 }): boolean {
   if (!input.settings.enabled || input.contextWindow <= input.settings.reserveTokens) return false;
   if (!endsWithCompleteToolResultBatch(input.messages)) return false;
@@ -3055,6 +4207,7 @@ export function shouldCompactMidTurn(input: {
     contextWindow: input.contextWindow,
     modelMaxTokens: input.modelMaxTokens,
     soft: input.settings.soft,
+    thresholdTokensOverride: input.thresholdTokensOverride,
   });
   const softBands = derived.usable && derived.soft
     ? {
@@ -3067,15 +4220,12 @@ export function shouldCompactMidTurn(input: {
 }
 
 export function estimateContextTokens(messages: AgentMessage[]): ContextEstimate {
-  let lastUsageIndex = -1;
-  let usageTokens = 0;
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const usage = assistantUsage(messages[index]);
-    if (!usage) continue;
-    lastUsageIndex = index;
-    usageTokens = usage.totalTokens ?? usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
-    break;
-  }
+  const source = latestProviderUsageSource(messages);
+  const lastUsageIndex = source?.index ?? -1;
+  const usageTokens = source
+    ? source.usage.totalTokens
+      ?? source.usage.input + source.usage.output + source.usage.cacheRead + source.usage.cacheWrite
+    : 0;
   let trailingTokens = 0;
   for (let index = lastUsageIndex + 1; index < messages.length; index++) {
     trailingTokens += estimateMessageTokens(messages[index]);
@@ -3117,24 +4267,62 @@ export function assistantUsage(message: AgentMessage): { input: number; output: 
   };
 }
 
-export function latestProviderUsageEpoch(messages: AgentMessage[]): string | undefined {
+interface ProviderUsageSource {
+  index: number;
+  message: AgentMessage;
+  usage: NonNullable<ReturnType<typeof assistantUsage>>;
+}
+
+function messageTimestamp(message: AgentMessage): number | undefined {
+  const value = (message as MessageRecord).timestamp;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return undefined;
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric)) return numeric;
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function latestProviderUsageSource(messages: AgentMessage[]): ProviderUsageSource | undefined {
+  let hasCompactionBoundary = false;
+  let compactionTimestamp: number | undefined;
+  for (const message of messages) {
+    if ((message as MessageRecord).role !== "compactionSummary") continue;
+    hasCompactionBoundary = true;
+    const timestamp = messageTimestamp(message);
+    if (timestamp !== undefined && (compactionTimestamp === undefined || timestamp > compactionTimestamp)) {
+      compactionTimestamp = timestamp;
+    }
+  }
+
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index];
     const usage = assistantUsage(message);
     if (!usage) continue;
-    const record = message as MessageRecord & { timestamp?: unknown };
-    const usageKey = JSON.stringify(usage);
-    const timestamp = record.timestamp;
-    const epoch = (typeof timestamp === "number" || (typeof timestamp === "string" && timestamp.length > 0))
-      ? `timestamp:${String(timestamp)}:${usageKey}`
-      : `message:${createHash("sha256").update(JSON.stringify({
-        content: record.content,
-        stopReason: record.stopReason,
-        usage,
-      })).digest("hex")}`;
-    return epoch;
+    if (hasCompactionBoundary) {
+      const timestamp = messageTimestamp(message);
+      if (compactionTimestamp === undefined || timestamp === undefined || timestamp <= compactionTimestamp) continue;
+    }
+    return { index, message, usage };
   }
   return undefined;
+}
+
+export function latestProviderUsageEpoch(messages: AgentMessage[]): string | undefined {
+  const source = latestProviderUsageSource(messages);
+  if (!source) return undefined;
+  const record = source.message as MessageRecord;
+  const usageKey = JSON.stringify(source.usage);
+  const timestamp = record.timestamp;
+  return (typeof timestamp === "number" || (typeof timestamp === "string" && timestamp.length > 0))
+    ? `timestamp:${String(timestamp)}:${usageKey}`
+    : `message:${createHash("sha256").update(JSON.stringify({
+      content: record.content,
+      stopReason: record.stopReason,
+      usage: source.usage,
+    })).digest("hex")}`;
 }
 
 function finiteNumber(value: unknown): number | undefined {
@@ -3157,25 +4345,28 @@ export function estimateMessageTokens(message: AgentMessage): number {
   if (memoized !== undefined) return memoized;
 
   const content = (message as MessageRecord).content;
-  let imageCount = 0;
+  const imageSizes: number[] = [];
   let documentCount = 0;
   if (Array.isArray(content)) {
     for (const block of content) {
       if (block && typeof block === "object") {
         const type = (block as { type?: unknown }).type;
-        if (type === "image") imageCount++;
-        else if (type === "document") documentCount++;
+        if (type === "image") {
+          const data = (block as { data?: unknown }).data;
+          imageSizes.push(typeof data === "string" ? Buffer.byteLength(data, "utf8") : 0);
+        } else if (type === "document") documentCount++;
       }
     }
   }
 
   let tokens: number;
-  if (imageCount > 0 || documentCount > 0) {
-    // Base64 image data must not be counted as text — Pi estimates ~1200 tokens
-    // per image regardless of resolution. Build a lightweight copy with empty
-    // data fields so the ratio-based estimator only sees the textual payload.
-    // Document blocks (e.g. base64 PDFs) are collapsed to a bare type marker
-    // for the same reason and charged a fixed per-document cost.
+  if (imageSizes.length > 0 || documentCount > 0) {
+    // Base64 image data must not be counted as text. Build a lightweight copy
+    // with empty data fields so the ratio-based estimator only sees the
+    // textual payload; per-image cost comes from the size-aware estimator
+    // (see the byte-budget design doc). Document blocks (e.g. base64 PDFs) are
+    // collapsed to a bare type marker for the same reason and are charged a
+    // fixed per-document cost.
     const lightweight = {
       ...message,
       content: (content as Array<Record<string, unknown>>).map((block) =>
@@ -3188,7 +4379,7 @@ export function estimateMessageTokens(message: AgentMessage): number {
     };
     const serialized = JSON.stringify(lightweight);
     tokens = Math.ceil(serialized.length / tokenCharsPerToken(serialized))
-      + imageCount * ESTIMATED_IMAGE_TOKENS
+      + estimateImageTokens(imageSizes)
       + documentCount * ESTIMATED_DOCUMENT_TOKENS;
   } else {
     const serialized = JSON.stringify(message);
@@ -3197,6 +4388,27 @@ export function estimateMessageTokens(message: AgentMessage): number {
 
   messageTokenMemo.set(key, tokens);
   return tokens;
+}
+
+/**
+ * Size-aware per-image token heuristic for local pressure accounting. Each
+ * image is floored independently so a small thumbnail in a mixed message is
+ * never subsidized by a large screenshot. The estimate grows monotonically
+ * with decoded bytes; transport-body limits (e.g. a 16MiB proxy cap) are an
+ * external constraint carried by `payloadLimitBytes`, NOT by this estimator —
+ * no hard cap is baked in here.
+ *
+ * This is a *pressure estimate*, not a provider billing contract.
+ */
+export function estimateImageTokens(imageSizes: readonly number[]): number {
+  if (imageSizes.length === 0) return 0;
+  let total = 0;
+  for (const bytes of imageSizes) {
+    if (bytes <= 0) continue;
+    const decodedApprox = Math.ceil(bytes * 3 / 4);
+    total += Math.max(ESTIMATED_IMAGE_TOKENS, Math.ceil(decodedApprox / IMAGE_TOKEN_BYTES_PER_TOKEN));
+  }
+  return total;
 }
 
 function tokenCharsPerToken(serialized: string): number {
@@ -3774,6 +4986,222 @@ function evictableBulkToolResult(message: AgentMessage): AgentMessage | undefine
 
 export function pruneToolResult(message: AgentMessage): AgentMessage | undefined {
   return replaceableToolResult(message) ?? evictableBulkToolResult(message);
+}
+
+/**
+ * Deterministic replacement for a tool result whose image blocks are pruned by
+ * the image byte budget. Text blocks and metadata survive; each image block is
+ * replaced with a structured marker carrying mime and byte size so the model
+ * still knows an image was present and roughly how heavy it was.
+ *
+ * Purely derived from stable message fields, so recomputing it for a restored
+ * prune (imagePruneReplacement) yields byte-identical placeholder text.
+ */
+/**
+ * Deterministic replacement for a message whose image blocks are evicted by
+ * the payload limit. Text blocks and metadata survive; each image block is
+ * replaced with a structured marker carrying mime and byte size so the model
+ * still knows an image was present and roughly how heavy it was.
+ *
+ * Purely derived from stable message fields, so recomputing it for a restored
+ * prune yields byte-identical placeholder text.
+ */
+export function imagePruneReplacement(message: AgentMessage): AgentMessage | undefined {
+  const record = message as MessageRecord;
+  const content = record.content;
+  if (!Array.isArray(content)) return undefined;
+  let hasImage = false;
+  const replaced: Array<Record<string, unknown>> = [];
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    if (block.type === "image") {
+      hasImage = true;
+      const data = block.data;
+      const bytes = typeof data === "string" ? Buffer.byteLength(data, "utf8") : 0;
+      const mime = typeof block.mimeType === "string" && block.mimeType.length > 0
+        ? block.mimeType
+        : "image";
+      replaced.push({
+        type: "text",
+        text: `[image:${mime} (${bytes}B, evicted by payload limit)]`,
+      });
+    } else {
+      replaced.push({ ...block });
+    }
+  }
+  if (!hasImage) return undefined;
+  return { ...message, content: replaced } as unknown as AgentMessage;
+}
+
+/** Total UTF-8 bytes of image payloads in a single message. */
+export function imageBytesOfMessage(message: AgentMessage): number {
+  let total = 0;
+  const content = (message as MessageRecord).content;
+  if (!Array.isArray(content)) return 0;
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    if (block.type !== "image") continue;
+    const data = block.data;
+    if (typeof data === "string") total += Buffer.byteLength(data, "utf8");
+  }
+  return total;
+}
+
+/**
+ * Estimated UTF-8 byte size of the request body a message array would produce.
+ *
+ * This is byte accounting, deliberately separate from token estimation: an
+ * image costs a bounded number of tokens but its base64 occupies bytes on the
+ * wire and can trip a transport cap long before token pressure matters. The
+ * estimate serializes without image data duplication and adds the base64
+ * payloads back in, so it stays linear and cheap.
+ */
+export function estimatePayloadBytes(messages: AgentMessage[]): number {
+  let total = 0;
+  for (const message of messages) {
+    const content = (message as MessageRecord).content;
+    if (!Array.isArray(content)) {
+      total += Buffer.byteLength(JSON.stringify(message), "utf8");
+      continue;
+    }
+    const lightweight: Array<Record<string, unknown>> = [];
+    for (const block of content) {
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "image") {
+        const data = block.data;
+        const bytes = typeof data === "string" ? Buffer.byteLength(data, "utf8") : 0;
+        lightweight.push({ type: "image", mimeType: block.mimeType });
+        total += bytes;
+      } else {
+        lightweight.push({ ...block });
+      }
+    }
+    total += Buffer.byteLength(JSON.stringify(lightweight), "utf8");
+  }
+  return total;
+}
+
+/** Result of the payload-limit prune pass. */
+export interface PayloadLimitPruneResult {
+  pruned: boolean;
+  replaced: number;
+  savedTokens: number;
+  savedBytes: number;
+  effectiveTokens: number;
+  candidates: PruneCandidate[];
+  /** The (possibly copied) message array with applied replacements. */
+  transformed: AgentMessage[];
+}
+
+/**
+ * Payload-limit driven prune pass.
+ *
+ * Runs independently of token pressure and reclaims bytes OLDEST-FIRST: the
+ * earliest eligible message is reduced first (image blocks replaced with a
+ * metadata marker, large text outputs folded to a replayable/evictable
+ * placeholder), then the next, until the estimated request body drops below
+ * the configured ceiling. Later, more likely relevant context therefore
+ * survives longest.
+ *
+ * Eligibility: toolResult messages only — user messages (including any
+ * images the user just pasted) are never candidates by construction, nor are
+ * error results, protected control outputs, or entries already claimed by
+ * the manifest. Candidates are scanned across the WHOLE message array:
+ * in a single-turn session the only user message sits at index 0 and every
+ * tool result lives after it, so a positional frontier would shield exactly
+ * the read-many-screenshots accumulation this pass exists to relieve.
+ */
+export function runPayloadLimitPrune(input: {
+  messages: AgentMessage[];
+  pruneManifest: PruneManifest;
+  frontierStart: number;
+  protectedCallIds?: ReadonlySet<string>;
+  limitBytes: number;
+}): PayloadLimitPruneResult {
+  const { messages, pruneManifest, frontierStart, protectedCallIds, limitBytes } = input;
+  const empty: PayloadLimitPruneResult = {
+    pruned: false,
+    replaced: 0,
+    savedTokens: 0,
+    savedBytes: 0,
+    effectiveTokens: estimateContextTokens(messages).tokens,
+    candidates: [],
+    transformed: messages,
+  };
+  if (!Number.isFinite(limitBytes) || limitBytes <= 0) return empty;
+  const initialBytes = estimatePayloadBytes(messages);
+  if (initialBytes <= limitBytes) return empty;
+
+  const claimed = new Set(pruneManifest.keys());
+  // Oldest -> newest eligible reductions.
+  const eligible: Array<{ index: number; callId: string; byteCount: number; replacement: AgentMessage; candidate: PruneCandidate }> = [];
+  for (let index = 0; index < frontierStart; index++) {
+    const message = messages[index];
+    const callId = toolResultCallId(message);
+    if (!callId || claimed.has(callId) || protectedCallIds?.has(callId)) continue;
+    const record = message as MessageRecord;
+    if (record.isError === true
+      || (typeof record.toolName === "string" && PROTECTED_TOOL_NAMES.has(record.toolName.toLowerCase()))) {
+      continue;
+    }
+    const before = estimateMessageTokens(message);
+    // Prefer image eviction (largest byte win per message); otherwise fall back
+    // to the existing replayable/bulk tool-result placeholder for large text.
+    const replacement = imagePruneReplacement(message) ?? pruneToolResult(message);
+    if (!replacement) continue;
+    const after = estimateMessageTokens(replacement);
+    if (after >= before) continue;
+    eligible.push({
+      index,
+      callId,
+      byteCount: estimatePayloadBytes([message]),
+      replacement,
+      candidate: {
+        index,
+        callId,
+        replacement,
+        saved: before - after,
+        contentDigest: toolResultDigest(message),
+        level: "payload" as PruneLevel,
+        toolName: typeof record.toolName === "string" ? record.toolName : "tool",
+        relevanceText: "",
+      },
+    });
+  }
+  if (eligible.length === 0) return empty;
+
+  // Apply oldest-first until the estimated payload fits the ceiling.
+  const transformed = [...messages];
+  let remainingBytes = initialBytes;
+  let reclaimedBytes = 0;
+  let reclaimedTokens = 0;
+  let applied = 0;
+  const appliedCandidates: PruneCandidate[] = [];
+  for (const entry of eligible) {
+    transformed[entry.index] = entry.replacement;
+    recordPrune(pruneManifest, entry.callId, {
+      replacement: entry.replacement,
+      savedTokens: entry.candidate.saved,
+      introducedAtUsageEpoch: undefined,
+      contentDigest: entry.candidate.contentDigest,
+      level: "payload" as PruneLevel,
+    });
+    remainingBytes -= entry.byteCount;
+    reclaimedBytes += entry.byteCount;
+    reclaimedTokens += entry.candidate.saved;
+    applied++;
+    appliedCandidates.push(entry.candidate);
+    if (remainingBytes <= limitBytes) break;
+  }
+  return {
+    pruned: applied > 0,
+    replaced: applied,
+    savedTokens: reclaimedTokens,
+    savedBytes: reclaimedBytes,
+    effectiveTokens: estimateContextTokens(transformed).tokens,
+    candidates: appliedCandidates,
+    transformed,
+  };
 }
 
 const PERSISTED_OUTPUT_TAG = "<persisted-output>";

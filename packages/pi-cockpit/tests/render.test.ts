@@ -2,7 +2,15 @@ import { altKey } from "pi-maestro-settings-core/v1";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { formatAgentMetric, renderAgents, renderTodos, DEFAULT_TOGGLE_HINT, type PaintTheme, type WidthUtils } from "../src/render.ts";
+import {
+	DEFAULT_TODO_DETAILS_HINT,
+	DEFAULT_TOGGLE_HINT,
+	formatAgentMetric,
+	renderAgents,
+	renderTodos,
+	type PaintTheme,
+	type WidthUtils,
+} from "../src/render.ts";
 import { resolveGlyphs } from "../src/icons.ts";
 import type { AgentRow, TodoItem } from "../src/types.ts";
 import { cockpitTuiLocale } from "../src/tui-i18n.ts";
@@ -217,15 +225,35 @@ test("renderAgents falls back to compact aggregate tokens", () => {
 	assert.match(line, /0.9k tok/);
 });
 
-test("renderAgents derives stalled and result-ready display states without mutating lifecycle status", () => {
+test("renderAgents consumes canonical stalled and result-ready states without mutating lifecycle", () => {
 	const stalled = renderAgents([
-		agent({ task: "silent task", status: "running", lastActivityAt: 1 }),
+		agent({
+			task: "silent task",
+			status: "running",
+			runtime: {
+				lifecycle: "running",
+				health: "stalled",
+				activity: "running",
+				toolActivity: "active",
+				resultReady: false,
+			},
+		}),
 	], "list", 120, theme, utils, { ...opts, now: 30_001 })[0];
 	assert.match(stalled, /stalled/);
 	assert.doesNotMatch(stalled, /⠋/);
 
 	const ready = renderAgents([
-		agent({ task: "returned task", status: "running", lastActivityAt: 1, resultReadyAt: 20_000 }),
+		agent({
+			task: "returned task",
+			status: "running",
+			runtime: {
+				lifecycle: "running",
+				health: "healthy",
+				activity: "running",
+				toolActivity: "idle",
+				resultReady: true,
+			},
+		}),
 	], "list", 120, theme, utils, { ...opts, now: 30_001 })[0];
 	assert.match(ready, /result ready/);
 	assert.doesNotMatch(ready, /stalled|⠋/);
@@ -395,14 +423,18 @@ test("renderTodos degrades when the theme exposes no weight or strikethrough", (
 	assert.ok(lines.some((line) => line.includes("task 1")));
 });
 
-test("renderTodos list collapsed: summary only", () => {
-	const collapsed = { ...opts, expanded: false };
-	const lines = renderTodos([todo("0", "completed"), todo("1", "in_progress"), todo("2", "pending")], "list", 80, theme, utils, collapsed);
-	assert.equal(lines.length, 1);
-	assert.ok(lines[0].includes("Todo"));
-	assert.ok(lines[0].includes("task 1"), "collapsed summary keeps the next actionable task");
-	assert.ok(lines[0].includes(`${DEFAULT_TOGGLE_HINT} expand`));
+test("renderTodos list toggles shortcut hints with expansion state", () => {
+	const items = [todo("0", "completed"), todo("1", "in_progress"), todo("2", "pending")];
+	const collapsed = renderTodos(items, "list", 80, theme, utils, { ...opts, expanded: false });
+	assert.equal(collapsed.length, 1);
+	assert.ok(collapsed[0].includes("Todo"));
+	assert.ok(collapsed[0].includes("task 1"), "collapsed summary keeps the next actionable task");
+	assert.ok(!collapsed[0].includes(`${DEFAULT_TODO_DETAILS_HINT} full list`));
+	assert.ok(collapsed[0].includes(`${DEFAULT_TOGGLE_HINT} expand`));
 
+	const expanded = renderTodos(items, "list", 200, theme, utils, opts);
+	assert.ok(expanded[0].includes(`${DEFAULT_TODO_DETAILS_HINT} full list`));
+	assert.ok(expanded[0].includes(`${DEFAULT_TOGGLE_HINT} collapse`));
 });
 
 test("renderTodos collapsed line includes running state, member count and assignee", () => {
@@ -463,7 +495,10 @@ test("renderTodos compact: bar + percent, width bounded", () => {
 		assert.equal(lines.length, 1);
 		assert.ok(lines[0].includes("%"));
 		assert.ok(utils.measure(lines[0]) <= width, `w=${width}: ${lines[0]}`);
-		if (width === 60) assert.ok(lines[0].includes(`${DEFAULT_TOGGLE_HINT} expand`));
+		if (width === 60) {
+			assert.ok(!lines[0].includes(`${DEFAULT_TODO_DETAILS_HINT} full list`));
+			assert.ok(lines[0].includes(`${DEFAULT_TOGGLE_HINT} expand`));
+		}
 	}
 });
 

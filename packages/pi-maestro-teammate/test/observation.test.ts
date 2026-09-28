@@ -67,11 +67,191 @@ test("view=turns is forwarded to provider snapshots and restricted to status", a
     );
     await assert.rejects(
       observeTargets({ action: "status", targets: [{ kind: "test-turns", id: "w" }], view: "other" as never }),
-      /view must be "live" or "turns"/,
+      /view must be "live", "turns", "session", or "todos"/,
     );
   } finally {
     dispose();
   }
+});
+
+test("view=session forwards target cursors and restricts actions", async () => {
+  let received: ObservationReadOptions | undefined;
+  const dispose = registerObservationProvider({
+    kind: "test-session-view",
+    capabilities: { inspect: true, wait: true },
+    snapshot: (id, options) => {
+      received = options;
+      return snapshot("test-session-view", id);
+    },
+    wait: async (id) => snapshot("test-session-view", id, "completed"),
+  });
+  try {
+    await observeTargets({
+      action: "status",
+      targets: [{ kind: "test-session-view", id: "window", cursor: "cursor-1" }],
+      view: "session",
+    });
+    assert.equal(received?.view, "session");
+    assert.equal(received?.cursor, "cursor-1");
+    await assert.rejects(
+      observeTargets({ action: "wait", targets: [{ kind: "test-session-view", id: "window" }], view: "session" }),
+      /view="session" is supported only for status and watch actions/,
+    );
+    await assert.rejects(
+      observeTargets({ action: "diagnose", targets: [{ kind: "test-session-view", id: "window" }], view: "session" }),
+      /view="session" is supported only for status and watch actions/,
+    );
+    await assert.rejects(
+      observeTargets({ action: "status", targets: [{ kind: "test-session-view", id: "window", cursor: "cursor-1" }] }),
+      /target cursor requires view="session"/,
+    );
+  } finally {
+    dispose();
+  }
+});
+
+test("view=todos forwards the view and restricts actions to workspace status/watch", async () => {
+  let received: ObservationReadOptions | undefined;
+  const dispose = registerObservationProvider({
+    kind: "workspace",
+    capabilities: { inspect: true, wait: true },
+    snapshot: (id, options) => {
+      received = options;
+      return snapshot("workspace", id);
+    },
+    wait: async (id) => snapshot("workspace", id, "completed"),
+  });
+  try {
+    await observeTargets({
+      action: "status",
+      targets: [{ kind: "workspace", id: "window" }],
+      view: "todos",
+    });
+    assert.equal(received?.view, "todos");
+    await assert.rejects(
+      observeTargets({ action: "wait", targets: [{ kind: "workspace", id: "window" }], view: "todos" }),
+      /view="todos" is supported only for status and watch actions/,
+    );
+    await assert.rejects(
+      observeTargets({ action: "diagnose", targets: [{ kind: "workspace", id: "window" }], view: "todos" }),
+      /view="todos" is supported only for status and watch actions/,
+    );
+    await assert.rejects(
+      observeTargets({ action: "status", targets: [{ kind: "teammate", id: "worker" }], view: "todos" }),
+      /view="todos" requires workspace targets/,
+    );
+  } finally {
+    dispose();
+  }
+});
+
+test("diagnose requests canonical provider detail without changing snapshot semantics", async () => {
+  let received: ObservationReadOptions | undefined;
+  const dispose = registerObservationProvider({
+    kind: "test-diagnose",
+    capabilities: { inspect: true, wait: true },
+    snapshot: (id, options) => {
+      received = options;
+      return {
+        ...snapshot("test-diagnose", id),
+        diagnosis: {
+          version: 1,
+          lifecycle: "running",
+          health: "stalled",
+          phase: "settling",
+          activity: "running",
+          toolActivity: "active",
+          resultReady: false,
+          reasonCode: "awaiting-agent-settled",
+          trigger: {
+            version: 1,
+            source: "unknown",
+            confidence: "unknown",
+            sender: { kind: "unknown" },
+          },
+          fallbackDisposition: "ineligible",
+        },
+      };
+    },
+    wait: async (id) => snapshot("test-diagnose", id, "completed"),
+  });
+  try {
+    const result = await observeTargets({
+      action: "diagnose",
+      targets: [{ kind: "test-diagnose", id: "worker" }],
+      detail: "full",
+    });
+    assert.equal(result.action, "diagnose");
+    assert.equal(result.reason, "snapshot");
+    assert.equal(received?.diagnose, true);
+    assert.equal(result.observations[0]?.diagnosis?.reasonCode, "awaiting-agent-settled");
+    const formatted = formatObserveResult(result);
+    assert.match(formatted.join("\n"), /lifecycle=running phase=settling health=stalled activity=running tool=active/);
+    assert.match(formatted.join("\n"), /trigger: source=unknown confidence=unknown sender=unknown/);
+    assert.match(formatted.join("\n"), /last-message: unavailable/);
+    await assert.rejects(
+      observeTargets({ action: "diagnose", targets: [{ kind: "test-diagnose", id: "worker" }], timeoutMs: 1 }),
+      /timeoutMs is supported only for wait and watch/,
+    );
+    await assert.rejects(
+      observeTargets({ action: "diagnose", targets: [{ kind: "test-diagnose", id: "worker" }], view: "turns" }),
+      /view="turns" is supported only for the status action/,
+    );
+  } finally {
+    dispose();
+  }
+});
+
+test("diagnosis formatting distinguishes pending fallback and target-generated assistant provenance", () => {
+  const formatted = formatObserveResult({
+    action: "diagnose",
+    reason: "snapshot",
+    durationMs: 0,
+    observations: [{
+      target: { kind: "teammate", id: "worker" },
+      found: true,
+      nativeStatus: "running",
+      phase: "active",
+      summary: "running",
+      updatedAt: 1,
+      diagnosis: {
+        version: 1,
+        lifecycle: "running",
+        health: "healthy",
+        phase: "prompting",
+        activity: "running",
+        toolActivity: "idle",
+        resultReady: false,
+        reasonCode: "prompting",
+        trigger: {
+          version: 1,
+          messageId: "initial-1",
+          source: "initial-task",
+          messageKind: "task",
+          deliveryMode: "prompt",
+          confidence: "verified",
+          sender: { kind: "root-agent", ownerId: "root-1" },
+        },
+        lastMessage: {
+          role: "assistant",
+          timestamp: 1,
+          provenance: {
+            version: 1,
+            messageId: "assistant-1",
+            source: "agent-runtime",
+            messageKind: "message",
+            deliveryMode: "notify",
+            confidence: "verified",
+            sender: { kind: "teammate-agent", correlationId: "worker" },
+          },
+        },
+        fallbackDisposition: "not-evaluated",
+      },
+    }],
+  }).join("\n");
+
+  assert.match(formatted, /reason=prompting fallback=not-evaluated/);
+  assert.match(formatted, /last-message: source=agent-runtime confidence=verified sender=teammate-agent:worker/);
 });
 
 test("status observes mixed providers in target order", async () => {
@@ -379,6 +559,34 @@ test("watch polls targets and returns status transitions until deadline", async 
   }
 });
 
+test("watch records revision changes while lifecycle status stays unchanged", async () => {
+  let calls = 0;
+  const dispose = registerObservationProvider({
+    kind: "test-watch-revision",
+    capabilities: { inspect: true, wait: true },
+    snapshot: (id, options) => {
+      calls += 1;
+      assert.equal(options.view, "session");
+      return {
+        ...snapshot("test-watch-revision", id),
+        revision: calls === 1 ? "revision-1" : "revision-2",
+      };
+    },
+    wait: async (id) => snapshot("test-watch-revision", id, "completed"),
+  });
+  try {
+    const result = await observeTargets({
+      action: "watch",
+      targets: [{ kind: "test-watch-revision", id: "window" }],
+      view: "session",
+      timeoutMs: 250,
+    });
+    assert.deepEqual(result.observations.map((item) => item.revision), ["revision-1", "revision-2"]);
+  } finally {
+    dispose();
+  }
+});
+
 test("watch respects abort signal", async () => {
   const dispose = registerObservationProvider(provider("test-watch-abort", async (id) => snapshot("test-watch-abort", id, "running")));
   try {
@@ -419,6 +627,67 @@ test("until option is forwarded to providers", async () => {
   } finally {
     dispose();
   }
+});
+
+test("formatObserveResult renders last results unconditionally; verbose keeps the multiline text", () => {
+  const observation: ObservationSnapshot = {
+    target: { kind: "teammate", id: "job" },
+    found: true,
+    nativeStatus: "sleeping",
+    phase: "settled",
+    lastResult: "first line\nsecond line",
+    summary: "done",
+    updatedAt: Date.now(),
+  };
+  const result = {
+    action: "status" as const,
+    reason: "snapshot" as const,
+    observations: [observation],
+    durationMs: 1,
+  };
+
+  const verbose = formatObserveResult(result, true).join("\n");
+  assert.match(verbose, /--- last result ---/);
+  assert.match(verbose, /first line\n  second line/);
+  // Non-verbose still surfaces the result, flattened to one excerpt line so a
+  // polling observer can tell "finished" from "not started" without asking for
+  // detail. The full multiline text is reserved for verbose.
+  const nonVerbose = formatObserveResult(result, false).join("\n");
+  assert.match(nonVerbose, /result: first line second line/);
+  assert.doesNotMatch(nonVerbose, /--- last result ---/);
+});
+
+test("formatObserveResult excerpts a long non-verbose last result and keeps it whole in verbose", () => {
+  const longText = "word ".repeat(60).trim(); // 299 chars, past the 240-char excerpt bound
+  const observation: ObservationSnapshot = {
+    target: { kind: "teammate", id: "job" },
+    found: true,
+    nativeStatus: "sleeping",
+    phase: "settled",
+    lastResult: longText,
+    summary: "done",
+    updatedAt: Date.now(),
+  };
+  const result = {
+    action: "status" as const,
+    reason: "snapshot" as const,
+    observations: [observation],
+    durationMs: 1,
+  };
+
+  // Non-verbose flattens whitespace and truncates to the excerpt bound, ending
+  // with an ellipsis so a shortened result never reads as a complete one.
+  const nonVerbose = formatObserveResult(result, false).join("\n");
+  assert.match(nonVerbose, /result: word word/);
+  assert.match(nonVerbose, /…$/m);
+  const excerptLine = nonVerbose.split("\n").find((line) => line.startsWith("  result: ")) ?? "";
+  // Excerpt body (minus "  result: " prefix and trailing ellipsis) is the bound.
+  assert.ok(excerptLine.length - "  result: ".length - 1 <= 240);
+
+  // Verbose keeps the full text, untruncated and on its own block.
+  const verbose = formatObserveResult(result, true).join("\n");
+  assert.match(verbose, /--- last result ---/);
+  assert.ok(verbose.includes(longText));
 });
 
 test("formatObserveResult renders structured output only in verbose detail", () => {

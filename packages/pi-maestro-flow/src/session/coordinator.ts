@@ -876,6 +876,7 @@ export class WorkflowCoordinator {
     argv: readonly string[],
     classification: WorkflowRunControlClassification,
     hostSessionId?: string,
+    requestId?: string,
   ): Promise<WorkflowTransitionResult> {
     const mode = await this.selectMode();
     if (classification.write && classification.mutation === "artifact-republish") {
@@ -888,7 +889,7 @@ export class WorkflowCoordinator {
       throw this.failClosedMutationError(argv.slice(0, 3).join(" ") || "mutation");
     }
     if (mode === "session-v3") {
-      return this.execV3(argv, classification, hostSessionId);
+      return this.execV3(argv, classification, hostSessionId, requestId);
     }
     const selectedClassification = legacyModeClassification(argv, classification);
     if (mode === "core-execution") {
@@ -922,12 +923,13 @@ export class WorkflowCoordinator {
     argv: readonly string[],
     classification: WorkflowRunControlClassification,
     hostSessionId?: string,
+    requestId?: string,
   ): Promise<WorkflowTransitionResult> {
     if (!classification.write) {
       const command = projectPublicRunCliResult(await this.adapter.exec(argv));
       return { command, snapshot: await this.bridge.refresh() };
     }
-    const prepared = await this.prepareV3MutationArgv(argv, hostSessionId);
+    const prepared = await this.prepareV3MutationArgv(argv, hostSessionId, requestId);
     const privateCommand = await this.adapter.exec(prepared);
     let envelope = parseRunResponse(privateCommand.stdout);
     if (envelope.ok) {
@@ -971,12 +973,17 @@ export class WorkflowCoordinator {
   private async prepareV3MutationArgv(
     argv: readonly string[],
     hostSessionId?: string,
+    requestId?: string,
   ): Promise<string[]> {
     const participantId = requireHostSessionId(hostSessionId);
     const prepared = [...argv];
     addFlag(prepared, "--participant", participantId);
     addFlag(prepared, "--actor", participantId);
-    addRequiredFlagIfMissing(prepared, "--request-id", randomUUID());
+    addRequiredFlagIfMissing(
+      prepared,
+      "--request-id",
+      requestId === undefined ? randomUUID() : derivePiToolRequestId(requestId),
+    );
     addRequiredFlagIfMissing(prepared, "--reason", "Pi run-control v3 mutation");
     addBooleanFlag(prepared, "--json");
     if (isV3OpenCommand(argv)) {
@@ -1417,85 +1424,30 @@ export class WorkflowCoordinator {
   ): Promise<WorkflowTransitionResult> {
     requireHostSessionId(context.hostSessionId);
     const requestId = requiredPlanPublishRequestId(options);
-    const sessionId = options.sessionId?.trim()
-      || `plan-${createHash("sha256").update(requestId).digest("hex").slice(0, 12)}`;
-    // 1. Open the v3 Session with a stable derived request id. Idempotent: the
-    //    core replays the original receipt when the same request-id is retried,
-    //    and re-opening an existing Session is a no-op receipt.
-    const openResult = await this.execV3(
-      ["session", "open", options.intent ?? "Execute approved Plan", "--id", sessionId,
-        "--request-id", `req_plan_open_${createHash("sha256").update(requestId).digest("hex").slice(0, 32)}`,
-        "--json"],
-      { write: true, sessionless: false, mutation: "session", lease: "none" },
-      context.hostSessionId,
-    );
-    const openEnvelope = parseRunResponse(openResult.command.stdout);
-    const openAlreadyExists = !openEnvelope.ok
-      && (openEnvelope.error?.message?.includes("already exists") ?? false);
-    if (!openEnvelope.ok && !openAlreadyExists) {
-      throw new Error(`v3 Plan Session open failed: ${publicWorkflowErrorMessage(
-        new Error(openEnvelope.error?.message ?? "session open rejected"),
-      )}`);
-    }
-    // 2. Persist the approved Plan document under .workflow/plans/ (Pi-side
-    //    convention; the core v3 surface has no plan command).
-    const planDir = join(this.leases.root(), ".workflow", "plans");
-    await mkdir(planDir, { recursive: true });
-    const planFile = join(planDir, `${sessionId}-${options.planRevision}.md`);
-    const source = await readFile(options.sourcePath, "utf8");
-    await writeFile(planFile, source);
-    // 3. Insert the plan chain step with an explicit target: the bridge has no
-    //    state.json active Session under v3, so the CAS revision must resolve
-    //    through the explicit --session (target-aware refreshSession).
-    const insertResult = await this.execV3(
-      ["session", "chain", "insert", "--session", sessionId,
-        "--step-id", `plan-${options.planRevision}`,
-        "--command", "plan", "--goal-ref", planFile,
-        "--json"],
-      { write: true, sessionless: false, mutation: "session", lease: "none" },
-      context.hostSessionId,
-    );
-    const insertEnvelope = parseRunResponse(insertResult.command.stdout);
-    const insertAlreadyExists = !insertEnvelope.ok
-      && (insertEnvelope.error?.message?.includes("already exists") ?? false);
-    if (!insertEnvelope.ok && !insertAlreadyExists) {
-      throw new Error(`v3 Plan chain step insert failed: ${publicWorkflowErrorMessage(
-        new Error(insertEnvelope.error?.message ?? "chain insert rejected"),
-      )}`);
-    }
-    // 4. Synthetic plan-publish envelope for the Pi plan-workflow consumers
-    //    (PublishedPlanIdentity shape) backed by the persisted document.
-    const checksum = `sha256:${createHash("sha256").update(source).digest("hex")}`;
-    const envelope = {
-      schema_version: "run-response/1.2",
-      operation: "plan-publish",
-      request_id: requestId,
-      locator: { session_id: sessionId, run_id: null },
-      revision: null,
-      replay: null,
-      warnings: [],
-      ok: true,
-      exit_code: 0,
-      disposition: "success",
-      result: {
-        session_id: sessionId,
-        run_id: `plan-${sessionId}-${options.planRevision}`,
-        artifact_id: `plan:${sessionId}:${options.planRevision}`,
-        source_checksum: checksum,
-        handoff_key: options.handoffKey,
-        request_id: requestId,
-      },
-      error: null,
-      next: null,
-      continuation: null,
+    // v3: delegate to the core `maestro plan publish` CLI, which now drives a
+    // real session/3.0 + run/3.0 producer Run that seals a plan/1.0 artifact
+    // under the current-plan alias. The plugin no longer synthesizes an
+    // envelope or persists the Plan under .workflow/plans/; core owns the
+    // artifact registry and the plugin consumes the sealed identity.
+    const publishOptions: RunPlanPublishOptions = {
+      sourcePath: options.sourcePath,
+      sourceRoot: options.sourceRoot,
+      ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+      ...(options.intent ? { intent: options.intent } : {}),
+      ...(options.topic ? { topic: options.topic } : {}),
+      handoffKey: options.handoffKey,
+      sourcePiSession: options.sourcePiSession,
+      planRevision: options.planRevision,
+      approvedAt: options.approvedAt,
+      requestId,
+      ...(options.actor ? { actor: options.actor } : {}),
+      ...(options.reason ? { reason: options.reason } : {}),
+      ...(options.evidence ? { evidence: [...options.evidence] } : {}),
     };
+    const privateCommand = await this.adapter.publishPlan(publishOptions);
+    validatePlanPublishCommand(privateCommand, publishOptions);
     return {
-      command: {
-        argv: ["plan", "publish", "--json"],
-        stdout: JSON.stringify(envelope),
-        stderr: "",
-        exitCode: 0,
-      },
+      command: projectPublicRunCliResult(privateCommand),
       snapshot: await this.bridge.refresh(),
     };
   }
@@ -2084,7 +2036,13 @@ export class WorkflowCoordinator {
     if (!envelope.ok) {
       const code = envelope.error?.code ?? "UNKNOWN";
       const message = envelope.error?.message ?? "Core-execution mutation failed";
-      throw new Error(`${code}: ${message}`);
+      const failure = Object.assign(new Error(message), {
+        code,
+        retryable: envelope.error?.retryable,
+        details: envelope.error?.details,
+        next_actions: envelope.error?.recovery_command ? [envelope.error.recovery_command] : [],
+      });
+      throw failure;
     }
     if (mutation === "session") return undefined;
     const locator = runResponseCoreLocator(envelope);
@@ -2293,8 +2251,8 @@ export class WorkflowCoordinator {
     try {
       const snapshot = await this.bridge.refresh();
       if (snapshot.execution?.legacyProjection) {
-        this.authorityDiagnostic = "canonical Session uses the legacy session/1.x lifecycle";
-        this.selectedMode = "legacy-host";
+        this.authorityDiagnostic = "canonical Session uses the legacy session/1.x lifecycle without core mutation authority";
+        this.selectedMode = this.options.legacyCompatibility ? "legacy-host" : "fail-closed";
         return this.selectedMode;
       }
       this.observeCoreSnapshot(snapshot);
@@ -3123,6 +3081,13 @@ function derivePlanPublishRequestId(handoffKey: string): string {
   return `req_plan_publish_${createHash("sha256").update(normalized, "utf8").digest("hex").slice(0, 32)}`;
 }
 
+function derivePiToolRequestId(toolCallId: string): string {
+  const normalized = toolCallId.trim();
+  if (!normalized) throw new Error("Pi tool call ID must be non-empty");
+  const digest = createHash("sha256").update(`pi-run-control-tool\0${normalized}`, "utf8").digest("hex").slice(0, 32);
+  return `req_pi_tool_${digest}`;
+}
+
 function derivePlanSessionId(handoffKey: string): string {
   const normalized = handoffKey.trim();
   if (!normalized) throw new Error("Plan handoff key must be non-empty");
@@ -3350,7 +3315,7 @@ function flagValue(argv: readonly string[], flag: string): string | undefined {
 const V3_RUN_OPERATION_CODES: Record<string, string> = {
   next: "next", create: "create", complete: "complete", brief: "brief",
   check: "check", recall: "recall", decide: "run-decide",
-  transition: "run-transition", cancel: "run-cancel", seal: "run-seal",
+  transition: "run-transition", cancel: "run-cancel", rebind: "run-rebind", seal: "run-seal",
 };
 
 function expectedV3Operation(argv: readonly string[]): string | null {

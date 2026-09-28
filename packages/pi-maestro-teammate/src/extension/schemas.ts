@@ -12,7 +12,12 @@
  */
 
 import { Type, type Static } from "typebox";
+import type { TeammatePlacementV1 } from "pi-maestro-fabric-core/v1/placement";
 import { TEAMMATE_THINKING_INPUTS } from "../shared/thinking.ts";
+import {
+  MONITOR_QUERY_DEFAULT_TIMEOUT_MS,
+  MONITOR_QUERY_MAX_TIMEOUT_MS,
+} from "./monitor.ts";
 
 const TaskType = Type.String({
   minLength: 1,
@@ -100,6 +105,13 @@ export const TaskSpec = Type.Object({
   thinking: Type.Optional(ThinkingLevel),
   cwd: Type.Optional(
     Type.String({ description: "Working directory for this task" }),
+  ),
+  placement: Type.Optional(
+    Type.Unsafe<TeammatePlacementV1>({
+      type: "object",
+      description:
+        "Fabric route placement for a remote Agent Endpoint. Omit for local execution. A placement binds the admitted route, its Endpoint, and the connection/workspace/Endpoint generations plus a deadline; the origin host stays the dispatch, recovery, reclamation, and completion authority, and a selected route never falls back to another Endpoint.",
+    }),
   ),
   outputSchema: Type.Optional(
     structuredOutputSchema(
@@ -219,6 +231,15 @@ export const TeammateParams = Type.Object({
     }),
   ),
 
+  steeringMode: Type.Optional(
+    Type.Unsafe<"all" | "one-at-a-time">({
+      type: "string",
+      enum: ["all", "one-at-a-time"],
+      description:
+        'Steer-queue drain mode for spawned subprocesses (default: inherited from the child Pi settings, normally "one-at-a-time"). "all" injects every queued steer message into a single assistant turn (co-injection), so multiple teammate-send steers queued during one tool-call window are seen together. "one-at-a-time" consumes one steer per turn. Only affects the native `steer` mode (interrupt/follow_up are unaffected).',
+    }),
+  ),
+
   // === Structured Output (default for tasks without their own) ===
 
   outputSchema: Type.Optional(
@@ -266,6 +287,13 @@ export const TeammateParams = Type.Object({
         "Default working directory. Per-task cwd takes precedence.",
     }),
   ),
+  placement: Type.Optional(
+    Type.Unsafe<TeammatePlacementV1>({
+      type: "object",
+      description:
+        "Default Fabric route placement for tasks that name none. Omit for local execution.",
+    }),
+  ),
 
   timeoutMs: Type.Optional(
     Type.Integer({
@@ -299,36 +327,36 @@ export const LocalTeammateListParams = Type.Object({
 export const TeammateSendParams = Type.Object({
   to: Type.String({
     description:
-      "Target agent or peer session — name, @name, displayed name#correlation-id-prefix, correlation ID (or prefix), owner:<ownerId> for a window, or owner:<ownerId>:<correlationId> for a remote agent",
+      "Target teammate or root/peer session — root or @root for the dispatching root session; otherwise name, @name, displayed name#correlation-id-prefix, correlation ID (or prefix), owner:<ownerId> for a window, or owner:<ownerId>:<correlationId> for a remote agent",
   }),
   message: Type.Optional(
     Type.String({
       description:
-        'Message content. Required for "steer" and "follow_up" (the default mode); optional only for "abort".',
+        'Message content. Required for "steer", "interrupt", and "follow_up" (steer is the default mode); optional only for "abort".',
     }),
   ),
   mode: Type.Optional(
-    Type.Unsafe<"steer" | "follow_up" | "abort">({
+    Type.Unsafe<"steer" | "follow_up" | "interrupt" | "abort">({
       type: "string",
-      enum: ["steer", "follow_up", "abort"],
-      default: "follow_up",
+      enum: ["steer", "follow_up", "interrupt", "abort"],
+      default: "steer",
       description:
-        'Delivery mode. "steer" requests cancellation of the active agent turn; after cancellation is acknowledged, the message is delivered as the replacement or next prompt. It is not inserted into the middle of a running tool call. Use it only when the target must see the correction or constraint before the active turn completes; if cancellation is not acknowledged promptly, it degrades to queued follow_up. "follow_up" does not interrupt. It is consumed only when the target AgentSession would otherwise stop: after the active model response and every tool call, continuation, native retry, and compaction belonging to that turn finish. A tool returning is not a delivery boundary; earlier queued input is consumed first, and a session that never reaches its stop point can delay follow_up indefinitely. "abort" terminates the agent. For cross-session delivery, queued or accepted means persisted/enqueued but not necessarily consumed by the target model; do not resend without new evidence.',
+        'Delivery mode (default: "steer"). "steer" does NOT interrupt: it is queued on the target AgentSession steer queue and injected at the turn boundary (after the current model response and any tool calls finish). Multiple steers can be queued; with steeringMode "all" they are co-injected into one assistant turn. "interrupt" requests cancellation of the active agent turn; after cancellation is acknowledged, the message is delivered as the replacement or next prompt. It is not inserted into the middle of a running tool call, and a second interrupt while one is pending is rejected. If cancellation is not acknowledged promptly, it degrades to queued follow_up. "follow_up" does not interrupt and is consumed only when the target AgentSession would otherwise stop: after the active model response and every tool call, continuation, native retry, and compaction belonging to that turn finish. A tool returning is not a delivery boundary; earlier queued input is consumed first, and a session that never reaches its stop point can delay follow_up indefinitely. "abort" terminates the agent. For cross-session delivery, queued or accepted means persisted/enqueued but not necessarily consumed by the target model; do not resend without new evidence.',
     }),
   ),
   kind: Type.Optional(
-    Type.Unsafe<"coordination" | "request" | "status" | "supervision">({
+    Type.Unsafe<"coordination" | "request" | "supervision">({
       type: "string",
-      enum: ["coordination", "request", "status", "supervision"],
+      enum: ["coordination", "request", "supervision"],
       default: "coordination",
       description:
-        'Cross-session message semantics. "coordination" adds execution constraints without changing the user objective; "request" asks the peer to evaluate work without granting human authorization; "status" is informational and is always queued; "supervision" carries safety or lifecycle constraints. Local agent delivery preserves its existing direct-message behavior.',
+        'Message semantics. "coordination" adds execution constraints without changing the user objective; "request" asks the peer to evaluate work without granting human authorization; "supervision" carries safety or lifecycle constraints. Informational status is a trusted host channel and is not model-selectable.',
     }),
   ),
 }, {
   additionalProperties: false,
   // message is required unless the mode is explicitly "abort". The guard uses
-  // required:["mode"] so a missing mode (default follow_up) still demands a
+  // required:["mode"] so a missing mode (default steer) still demands a
   // message; the runtime enforces the same contract as a second line.
   if: { not: { required: ["mode"], properties: { mode: { const: "abort" } } } },
   then: { required: ["message"] },
@@ -343,6 +371,12 @@ export const TeammateListParams = Type.Object({
       description: 'View to return: "active" live agents except completed entries, "named" addressable agents, "all" tracked live entries, "roles" role definitions, "windows" available cross-session windows, or "inbox" persisted cross-window messages.',
     }),
   ),
+  scope: Type.Optional(Type.Unsafe<"local" | "remote" | "all">({
+    type: "string",
+    enum: ["local", "remote", "all"],
+    default: "local",
+    description: 'Windows-only discovery scope. "local" is the compatibility default; "remote" and "all" may open configured SSH workspace connections.',
+  })),
   session: Type.Optional(Type.String({
     minLength: 1,
     description: 'Inbox-only session id/name/prefix. Omit to aggregate recent workspace sessions; use "current" for the active session.',
@@ -373,10 +407,16 @@ export const TeammateListParams = Type.Object({
   })),
 }, {
   additionalProperties: false,
-  allOf: ["session", "peer", "direction", "status", "since", "limit"].map((field) => ({
-    if: { required: [field] },
-    then: { properties: { view: { const: "inbox" } }, required: ["view"] },
-  })),
+  allOf: [
+    {
+      if: { required: ["scope"] },
+      then: { properties: { view: { const: "windows" } }, required: ["view"] },
+    },
+    ...["session", "peer", "direction", "status", "since", "limit"].map((field) => ({
+      if: { required: [field] },
+      then: { properties: { view: { const: "inbox" } }, required: ["view"] },
+    })),
+  ],
 });
 
 export const TeammateWatchParams = Type.Object({
@@ -428,16 +468,21 @@ export const TeammateWaitParams = Type.Object({
 // ---------------------------------------------------------------------------
 
 export const ObserveParams = Type.Object({
-  action: Type.Unsafe<"status" | "wait" | "watch">({
+  action: Type.Unsafe<"status" | "diagnose" | "wait" | "watch">({
     type: "string",
-    enum: ["status", "wait", "watch"],
+    enum: ["status", "diagnose", "wait", "watch"],
     description:
-      '"status" takes a one-shot snapshot; "wait" blocks on a multi-target barrier; "watch" polls until timeoutMs and returns the full status-transition timeline.',
+      '"status" takes a one-shot snapshot; "diagnose" adds canonical runtime diagnosis; "wait" blocks on a multi-target barrier; "watch" polls until timeoutMs and returns the full status-transition timeline.',
   }),
   targets: Type.Array(
     Type.Object({
       kind: Type.String({ minLength: 1, description: 'Observation provider kind, such as "teammate" or "bash_bg".' }),
       id: Type.String({ minLength: 1, description: "Teammate targets use the correlation ID shown by teammate-list; full provider ids remain compatible." }),
+      cursor: Type.Optional(Type.String({
+        minLength: 1,
+        maxLength: 2_048,
+        description: "Opaque provider cursor for incremental views such as workspace session activity.",
+      })),
     }, { additionalProperties: false }),
     { minItems: 1, maxItems: 15, description: "Mixed targets to observe in the requested order." },
   ),
@@ -463,12 +508,12 @@ export const ObserveParams = Type.Object({
       "Wait-only completion threshold: first result (default) or full terminal completion.",
   })),
   timeoutMs: Type.Optional(Type.Integer({ minimum: 1, default: 600_000, description: "Request-level wait/watch timeout in milliseconds (default: 600000, 10 minutes)." })),
-  view: Type.Optional(Type.Unsafe<"live" | "turns">({
+  view: Type.Optional(Type.Unsafe<"live" | "turns" | "session" | "todos">({
     type: "string",
-    enum: ["live", "turns"],
+    enum: ["live", "turns", "session", "todos"],
     default: "live",
     description:
-      '"live" shows the current snapshot (default); "turns" lists the session turn history instead (status action only).',
+      '"live" shows the current snapshot; "turns" lists target history; "session" shows sanitized workspace root-session activity; "todos" shows the worker root-session Todo projections.',
   })),
   turn: Type.Optional(Type.Integer({
     minimum: 1,
@@ -478,7 +523,10 @@ export const ObserveParams = Type.Object({
   additionalProperties: false,
   allOf: [
     {
-      if: { properties: { action: { const: "status" } }, required: ["action"] },
+      if: {
+        properties: { action: { enum: ["status", "diagnose"] } },
+        required: ["action"],
+      },
       then: { not: { anyOf: [
         { required: ["waitMode"] },
         { required: ["waitCount"] },
@@ -506,6 +554,38 @@ export const ObserveParams = Type.Object({
       then: { properties: { action: { const: "status" } }, required: ["action"] },
     },
     {
+      if: { properties: { view: { const: "session" } }, required: ["view"] },
+      then: { properties: { action: { enum: ["status", "watch"] } }, required: ["action"] },
+    },
+    {
+      if: { properties: { view: { const: "todos" } }, required: ["view"] },
+      then: {
+        properties: {
+          action: { enum: ["status", "watch"] },
+          targets: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: { kind: { const: "workspace" } },
+              required: ["kind"],
+            },
+          },
+        },
+        required: ["action", "targets"],
+      },
+    },
+    {
+      if: {
+        properties: {
+          targets: {
+            contains: { type: "object", required: ["cursor"] },
+          },
+        },
+        required: ["targets"],
+      },
+      then: { properties: { view: { const: "session" } }, required: ["view"] },
+    },
+    {
       if: { required: ["turn"] },
       then: { properties: { view: { const: "turns" } }, required: ["view"] },
     },
@@ -519,10 +599,21 @@ export const ObserveParams = Type.Object({
   ],
 });
 
-export const LocalObserveParams = Type.Unsafe<Static<typeof ObserveParams>>({
+type LocalObserveParamsInput = Omit<Static<typeof ObserveParams>, "targets" | "view"> & {
+  targets: Array<{ kind: "teammate" | "bash_bg"; id: string }>;
+  view?: "live" | "turns";
+};
+
+export const LocalObserveParams = Type.Unsafe<LocalObserveParamsInput>({
   ...ObserveParams,
   properties: {
     ...ObserveParams.properties,
+    view: Type.Optional(Type.Unsafe<"live" | "turns">({
+      type: "string",
+      enum: ["live", "turns"],
+      default: "live",
+      description: 'Local observation supports only "live" and "turns" views.',
+    })),
     targets: Type.Array(
       Type.Object({
         kind: Type.Unsafe<"teammate" | "bash_bg">({
@@ -538,7 +629,69 @@ export const LocalObserveParams = Type.Unsafe<Static<typeof ObserveParams>>({
 });
 
 // ---------------------------------------------------------------------------
-// Monitor — teammate-compatible multi-agent observation and barrier wait
+// Monitor — normalized single-window domain state (root Monitor only)
+// ---------------------------------------------------------------------------
+
+export const MonitorQueryParams = Type.Object({
+  action: Type.Unsafe<"list" | "get" | "wait">({
+    type: "string",
+    enum: ["list", "get", "wait"],
+    description: 'List normalized visible windows, get one exact window state, or wait on one window-domain condition.',
+  }),
+  target: Type.Optional(Type.String({
+    minLength: 1,
+    maxLength: 2_048,
+    description: "Exact owner/remote-window target returned by list. Required for get and wait.",
+  })),
+  detail: Type.Optional(Type.Unsafe<"summary" | "full">({
+    type: "string",
+    enum: ["summary", "full"],
+    default: "summary",
+    description: 'Summary returns normalized state only. "full" adds the selected window\'s bounded grouped timeline and is unavailable for list.',
+  })),
+  cursor: Type.Optional(Type.String({
+    minLength: 1,
+    maxLength: 2_048,
+    description: "Opaque window-scoped cursor returned by get/wait. With until=change, a different current cursor returns immediately.",
+  })),
+  until: Type.Optional(Type.Unsafe<"change" | "attention" | "settled">({
+    type: "string",
+    enum: ["change", "attention", "settled"],
+    default: "change",
+    description: "Wait-only window condition: semantic change, attention, or settled lifecycle/completion.",
+  })),
+  timeoutMs: Type.Optional(Type.Integer({
+    minimum: 1,
+    maximum: MONITOR_QUERY_MAX_TIMEOUT_MS,
+    default: MONITOR_QUERY_DEFAULT_TIMEOUT_MS,
+    description: `Wait-only wall-clock timeout in milliseconds (default: ${MONITOR_QUERY_DEFAULT_TIMEOUT_MS}; maximum: ${MONITOR_QUERY_MAX_TIMEOUT_MS}).`,
+  })),
+}, {
+  additionalProperties: false,
+  allOf: [
+    {
+      if: { properties: { action: { enum: ["get", "wait"] } }, required: ["action"] },
+      then: { required: ["target"] },
+    },
+    {
+      if: { properties: { action: { const: "list" } }, required: ["action"] },
+      then: { not: { anyOf: [
+        { required: ["target"] },
+        { required: ["cursor"] },
+        { required: ["until"] },
+        { required: ["timeoutMs"] },
+        { properties: { detail: { const: "full" } }, required: ["detail"] },
+      ] } },
+    },
+    ...["until", "timeoutMs"].map((field) => ({
+      if: { required: [field] },
+      then: { properties: { action: { const: "wait" } }, required: ["action", "target"] },
+    })),
+  ],
+});
+
+// ---------------------------------------------------------------------------
+// Legacy teammate monitor — teammate-compatible multi-agent barrier wait
 // ---------------------------------------------------------------------------
 
 export const TeammateMonitorParams = Type.Object({
@@ -602,7 +755,7 @@ export const WorkspaceWindowParams = Type.Object({
   action: Type.Unsafe<"create" | "list" | "close">({
     type: "string",
     enum: ["create", "list", "close"],
-    description: "Create, list, or close worker windows owned by the active Monitor session.",
+    description: "Create, list, or close worker windows owned by the active Monitor session. Create returns an optional canonical completion handle whose agent:// resource remains readable after exit; close finalizes pending work as cancelled.",
   }),
   name: Type.Optional(Type.String({
     minLength: 1,
@@ -614,11 +767,24 @@ export const WorkspaceWindowParams = Type.Object({
     minLength: 1,
     description: "Task objective passed to the new Pi worker. Required for create.",
   })),
+  provider: Type.Optional(Type.Unsafe<"native" | "herdr">({
+    type: "string",
+    enum: ["native", "herdr"],
+    default: "native",
+    description: "Local window provider for create (default: native). Herdr supports interactive presentation only.",
+  })),
+  herdrSession: Type.Optional(Type.String({
+    minLength: 1,
+    maxLength: 64,
+    pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+    default: "default",
+    description: "Herdr session name for create with provider=herdr (default: default).",
+  })),
   presentation: Type.Optional(Type.Unsafe<"interactive" | "headless">({
     type: "string",
     enum: ["interactive", "headless"],
     default: "interactive",
-    description: "Open a visible interactive terminal by default; use headless only when no terminal UI is needed.",
+    description: "Open a visible interactive terminal by default; use headless only with the native provider when no terminal UI is needed.",
   })),
 }, {
   additionalProperties: false,
@@ -638,6 +804,21 @@ export const WorkspaceWindowParams = Type.Object({
     {
       if: { required: ["presentation"] },
       then: { properties: { action: { const: "create" } }, required: ["action"] },
+    },
+    {
+      if: { required: ["provider"] },
+      then: { properties: { action: { const: "create" } }, required: ["action"] },
+    },
+    {
+      if: { required: ["herdrSession"] },
+      then: {
+        properties: { action: { const: "create" }, provider: { const: "herdr" } },
+        required: ["action", "provider"],
+      },
+    },
+    {
+      if: { properties: { provider: { const: "herdr" } }, required: ["provider"] },
+      then: { properties: { presentation: { const: "interactive" } } },
     },
   ],
 });

@@ -9,7 +9,8 @@ import {
   type ObservationSnapshot,
   type ObservationWaitOptions,
 } from "pi-maestro-teammate/v1/observation";
-import { toolCallLine, toolResultLine, resultFirstLine } from "../quiet-render.ts";
+import { registerForegroundDetach } from "pi-maestro-teammate/v1/foreground-detach";
+import { sanitizeCardText, toolCallLine, toolResultCard, toolResultLine, resultFirstLine } from "pi-cockpit/src/quiet-tools.ts";
 import { Type } from "typebox";
 import { spawn, spawnSync } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
@@ -33,6 +34,14 @@ export const BASH_BG_QUERY_EVENT = "bash-bg:query";
 
 export type BashBgJobStatus = "running" | "stopping" | "completed" | "failed" | "killed";
 
+function isBashBgJobStatus(value: unknown): value is BashBgJobStatus {
+  return value === "running"
+    || value === "stopping"
+    || value === "completed"
+    || value === "failed"
+    || value === "killed";
+}
+
 export interface BashBgJobSnapshot {
   id: string;
   command: string;
@@ -48,6 +57,8 @@ export interface BashBgJobSnapshot {
   outputTail: string;
   outputBytes: number;
   logPath: string;
+  /** Present after a stop request; false means only the leader exit is known. */
+  treeCleanupConfirmed?: boolean;
 }
 
 export interface BashBgSnapshotPayload {
@@ -57,7 +68,7 @@ export interface BashBgSnapshotPayload {
 export const BashBgParams = Type.Object({
   action: Type.Union(
     [Type.Literal("run"), Type.Literal("start"), Type.Literal("status"), Type.Literal("wait"), Type.Literal("kill"), Type.Literal("list")],
-    { description: "run: block up to timeout then auto-background (recommended for uncertain-duration commands); start: background immediately; status: snapshot; wait: block until done/timeout; kill: terminate; list: all jobs" },
+    { description: "run: block up to timeout, or press Alt+B in the TUI to detach, then continue in background (recommended for uncertain-duration commands); start: background immediately; status: snapshot; wait: block until done/timeout; kill: terminate; list: all jobs" },
   ),
   command: Type.Optional(Type.String({ minLength: 1, description: "Shell command (required for run/start)" })),
   jobId: Type.Optional(Type.String({ description: "Job id returned by run/start (required for status/wait/kill)" })),
@@ -73,6 +84,17 @@ export interface BashBgDetails {
   running?: boolean;
   exitCode?: number | null;
   command?: string;
+  logPath?: string;
+  viewCommand?: string;
+  treeCleanupConfirmed?: boolean;
+}
+
+interface BashBgCompletionDetails {
+  jobId: string;
+  exitCode: number | null;
+  status?: BashBgJobStatus;
+  command?: string;
+  outputTail?: string;
   logPath?: string;
   viewCommand?: string;
 }
@@ -100,6 +122,7 @@ interface Job {
   completionNotified: boolean;
   outputFinalized: boolean;
   terminationInProgress: boolean;
+  treeCleanupConfirmed: boolean;
   terminationFailure?: string;
   termination?: Promise<void>;
   terminal: Promise<void>;
@@ -157,6 +180,7 @@ function jobSnapshot(job: Job): BashBgJobSnapshot {
     outputTail: tailOutput(job, MAX_SNAPSHOT_TAIL_LINES).text,
     outputBytes: job.outputBytes,
     logPath: job.outFile,
+    ...(job.stopRequested ? { treeCleanupConfirmed: job.treeCleanupConfirmed } : {}),
   };
   if (job.outputFinalized) job.cachedSnapshot = snapshot;
   return snapshot;
@@ -195,6 +219,7 @@ function jobDetails(job: Job, action: string, truncated = false): BashBgDetails 
     running: jobIsActive(job),
     exitCode: job.exitCode,
     command: job.command,
+    ...(job.stopRequested ? { treeCleanupConfirmed: job.treeCleanupConfirmed } : {}),
     ...(truncated ? { logPath: job.outFile, viewCommand: viewLogCommand(job) } : {}),
   };
 }
@@ -223,6 +248,46 @@ function processGroupRunning(pid: number): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code !== "ESRCH";
   }
+}
+
+/** @internal Exported for process-reclamation regression tests. */
+export interface WindowsTaskkillResult {
+  error?: Error;
+  signal: NodeJS.Signals | null;
+  status: number | null;
+}
+
+export interface WindowsTaskkillOutcome {
+  failure?: string;
+  treeCleanupConfirmed: boolean;
+}
+
+/** @internal Exported for process-reclamation regression tests. */
+export function classifyWindowsTaskkill(
+  result: WindowsTaskkillResult,
+  targetWasRunningBeforeCleanup = true,
+): WindowsTaskkillOutcome {
+  const error = result.error as NodeJS.ErrnoException | undefined;
+  if (error?.code === "ETIMEDOUT") return { failure: "taskkill timed out", treeCleanupConfirmed: false };
+  if (error) return { failure: `taskkill failed to start: ${error.message}`, treeCleanupConfirmed: false };
+  if (result.status === 0) return { treeCleanupConfirmed: true };
+  // Status 128 can be an idempotent leader-exit race, but it does not confirm
+  // that every descendant was reclaimed.
+  if (result.status === 128 && targetWasRunningBeforeCleanup) {
+    return { treeCleanupConfirmed: false };
+  }
+  const outcome = result.status === null
+    ? result.signal ? `signal ${result.signal}` : "unknown status"
+    : `exit ${result.status}`;
+  return { failure: `taskkill failed (${outcome})`, treeCleanupConfirmed: false };
+}
+
+/** @internal Backward-compatible failure projection for existing consumers. */
+export function windowsTaskkillFailure(
+  result: WindowsTaskkillResult,
+  targetWasRunningBeforeCleanup = true,
+): string | undefined {
+  return classifyWindowsTaskkill(result, targetWasRunningBeforeCleanup).failure;
 }
 
 function jobOwnsLiveProcessGroup(job: Job): boolean {
@@ -408,8 +473,11 @@ export function registerBashBg(pi: ExtensionAPI, options: RegisterBashBgOptions 
         details: {
           jobId: job.id,
           exitCode: job.exitCode,
+          status,
+          command: job.command,
+          outputTail: tail.text,
           ...(tail.truncated ? { logPath: job.outFile, viewCommand: viewLogCommand(job) } : {}),
-        },
+        } satisfies BashBgCompletionDetails,
       },
       { triggerTurn: true },
     );
@@ -427,7 +495,9 @@ export function registerBashBg(pi: ExtensionAPI, options: RegisterBashBgOptions 
   const terminateJob = (job: Job): Promise<void> => {
     if (job.termination) return job.termination;
     const includeProcessGroup = process.platform !== "win32";
-    const boundaryReached = job.done && (!includeProcessGroup || !processGroupRunning(job.pid));
+    const boundaryReached = job.done && (includeProcessGroup
+      ? !processGroupRunning(job.pid)
+      : job.treeCleanupConfirmed);
     if (boundaryReached) {
       if (job.stopRequested) job.finishTermination?.();
       return Promise.resolve();
@@ -442,17 +512,21 @@ export function registerBashBg(pi: ExtensionAPI, options: RegisterBashBgOptions 
 
     const termination = (async () => {
       let terminated = false;
-      let taskkillTimedOut = false;
+      let taskkillFailure: string | undefined;
+      let treeCleanupConfirmed = process.platform !== "win32";
       if (process.platform === "win32") {
         // spawnSync: async spawn of taskkill silently fails to complete under pi's jiti loader on Windows.
         if (job.pid > 0) {
+          const targetWasRunningBeforeCleanup = !job.done;
           const result = spawnSync("taskkill", ["/pid", String(job.pid), "/T", "/F"], {
             stdio: "ignore",
             windowsHide: true,
             timeout: WINDOWS_TASKKILL_TIMEOUT_MS,
             killSignal: "SIGKILL",
           });
-          taskkillTimedOut = (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
+          const taskkillOutcome = classifyWindowsTaskkill(result, targetWasRunningBeforeCleanup);
+          taskkillFailure = taskkillOutcome.failure;
+          treeCleanupConfirmed = taskkillOutcome.treeCleanupConfirmed;
         }
         terminated = await waitForTerminationBoundary(job, false, TERMINATION_GRACE_MS);
       } else {
@@ -464,11 +538,14 @@ export function registerBashBg(pi: ExtensionAPI, options: RegisterBashBgOptions 
         }
       }
 
+      if (taskkillFailure) {
+        throw new Error(`Failed to terminate bash job ${job.id}: ${taskkillFailure}; Windows process-tree cleanup is unconfirmed.`);
+      }
       if (!terminated) {
         const boundary = includeProcessGroup ? `POSIX process group ${job.pid}` : `process ${job.pid}`;
-        const timeout = taskkillTimedOut ? " (taskkill timed out)" : "";
-        throw new Error(`Failed to terminate bash job ${job.id}: ${boundary} is still alive${timeout}.`);
+        throw new Error(`Failed to terminate bash job ${job.id}: ${boundary} is still alive.`);
       }
+      job.treeCleanupConfirmed = treeCleanupConfirmed;
       job.finishTermination?.();
     })().catch((error: unknown) => {
       const failure = error instanceof Error ? error : new Error(String(error));
@@ -535,6 +612,7 @@ export function registerBashBg(pi: ExtensionAPI, options: RegisterBashBgOptions 
       completionNotified: false,
       outputFinalized: false,
       terminationInProgress: false,
+      treeCleanupConfirmed: false,
       terminal,
       resolveTerminal,
     };
@@ -659,12 +737,13 @@ export function registerBashBg(pi: ExtensionAPI, options: RegisterBashBgOptions 
     job: Job,
     timeoutMs: number,
     signal: AbortSignal | undefined,
-  ): Promise<"completed" | "timeout" | "aborted"> => {
+    manualDetach: Promise<void>,
+  ): Promise<"completed" | "timeout" | "manual" | "aborted"> => {
     if (signal?.aborted) return Promise.resolve("aborted");
     if (job.done) return Promise.resolve("completed");
     return new Promise((resolve) => {
       let settled = false;
-      const finish = (outcome: "completed" | "timeout" | "aborted"): void => {
+      const finish = (outcome: "completed" | "timeout" | "manual" | "aborted"): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -675,28 +754,72 @@ export function registerBashBg(pi: ExtensionAPI, options: RegisterBashBgOptions 
       const timer = setTimeout(() => finish("timeout"), timeoutMs);
       signal?.addEventListener("abort", onAbort, { once: true });
       void job.terminal.then(() => finish("completed"));
+      void manualDetach.then(() => finish("manual"));
     });
   };
 
   initializeRuntime();
   pi.on("session_start", initializeRuntime);
 
+  pi.registerMessageRenderer<BashBgCompletionDetails>("bash-bg-complete", (message, renderOptions, theme) => {
+    const details = message.details;
+    const content = typeof message.content === "string"
+      ? message.content
+      : message.content.map((entry) => entry.type === "text" ? entry.text : "").filter(Boolean).join("\n");
+    const status = isBashBgJobStatus(details?.status)
+      ? details.status
+      : ((details?.exitCode ?? 1) === 0 ? "completed" : "failed");
+    const failed = status !== "completed" || details?.exitCode !== 0;
+    const groups: string[][] = [];
+    const command = details?.command ? sanitizeCardText(details.command) : "";
+    if (command) groups.push([`command ${command}`]);
+
+    const outputLines = (details?.outputTail ?? "")
+      .split("\n")
+      .map((line) => sanitizeCardText(line))
+      .filter(Boolean);
+    if (outputLines.length > 0) {
+      const visible = renderOptions.expanded || outputLines.length <= 6
+        ? outputLines
+        : [`… ${outputLines.length - 6} earlier output lines`, ...outputLines.slice(-6)];
+      groups.push(visible);
+    }
+    const access = [
+      details?.logPath ? `log ${sanitizeCardText(details.logPath)}` : "",
+      details?.viewCommand ? `view ${sanitizeCardText(details.viewCommand)}` : "",
+    ].filter(Boolean);
+    if (access.length > 0) groups.push(access);
+    if (groups.length === 0) {
+      const fallback = content.split("\n").map((line) => sanitizeCardText(line)).filter(Boolean);
+      if (fallback.length > 0) groups.push(renderOptions.expanded ? fallback : fallback.slice(0, 8));
+    }
+
+    const exit = details?.exitCode === null || details?.exitCode === undefined ? "" : ` · exit ${details.exitCode}`;
+    return toolResultCard(theme, {
+      name: "bash-bg-complete",
+      ok: !failed,
+      summary: `${sanitizeCardText(details?.jobId ?? "job", 80)} · ${status}${exit}`,
+      groups,
+      maxBodyRows: renderOptions.expanded ? undefined : 8,
+    });
+  });
+
   pi.registerTool({
     name: "bash_bg",
     label: "Background Bash",
     description:
       "Run shell commands with adaptive foreground/background execution and job control. " +
-      "action=run (recommended) blocks like the bash tool for up to timeout seconds and returns the output inline if the command finishes in time; if it is still running, it automatically moves to the background and returns a jobId, with a bash-bg-complete notification (a new turn) on completion. " +
+      "action=run (recommended) blocks like the bash tool for up to timeout seconds and returns the output inline if the command finishes in time; press Alt+B in the TUI to detach sooner, otherwise a still-running command automatically moves to the background at timeout and returns a jobId, with a bash-bg-complete notification (a new turn) on completion. " +
       "action=start backgrounds immediately (ack now). action=status returns a live snapshot + output tail; action=wait blocks an existing job until done or timeout; action=kill terminates the job's process tree; action=list shows all jobs. " +
       "Example: { action: \"run\", command: \"npm run build\", timeout: 60 }.",
-    promptSnippet: "Run shell commands adaptively: action=run blocks like bash then auto-backgrounds on timeout; start/status/wait/kill/list for job control, with a completion notification that triggers a new turn.",
+    promptSnippet: "Run shell commands adaptively: action=run blocks like bash, Alt+B detaches it in the TUI, and timeout auto-backgrounds it; start/status/wait/kill/list provide job control, with a completion notification that triggers a new turn.",
     promptGuidelines: [
       "Default to the bash tool for ordinary commands — blocking for tens of seconds is fine. Reach for bash_bg when a command is unbounded (dev server, watcher, tail -f), expected to run for minutes, or you want to keep working concurrently.",
-      "When unsure how long a command will take, use bash_bg action=run: it blocks like bash for up to timeout seconds and returns output inline if fast, otherwise auto-backgrounds and notifies you (bash-bg-complete, a new turn) when done — no up-front guess required.",
+      "When unsure how long a command will take, use bash_bg action=run: it blocks like bash for up to timeout seconds and returns output inline if fast; Alt+B detaches it sooner in the TUI, otherwise it auto-backgrounds at timeout and notifies you (bash-bg-complete, a new turn) when done.",
       "Use action=start to background immediately without blocking. After a job backgrounds, do not poll; wait for the notification or call action=wait once. action=status peeks at output and action=kill stops a job.",
     ],
     parameters: BashBgParams,
-    async execute(_id, params, signal): Promise<AgentToolResult<BashBgDetails>> {
+    async execute(_id, params, signal, _onUpdate, ctx): Promise<AgentToolResult<BashBgDetails>> {
       const tailCount = params.tail ?? 20;
 
       if (params.action === "start") {
@@ -716,38 +839,50 @@ export function registerBashBg(pi: ExtensionAPI, options: RegisterBashBgOptions 
 
       if (params.action === "run") {
         if (!params.command) throw new Error("bash_bg run requires 'command'.");
-        const job = startJob(params.command, params.cwd || process.cwd(), false);
-        const windowMs = (params.timeout ?? 30) * 1000;
-        const outcome = await waitForRunBoundary(job, windowMs, signal);
-        if (outcome === "aborted") {
-          job.background = false;
-          await terminateJob(job);
-          throw new Error("aborted");
-        }
-        if (outcome === "completed" || job.done) {
-          const out = tailOutput(job, params.tail ?? 200);
+        let detachResolve: (() => void) | undefined;
+        const detachPromise = new Promise<void>((resolve) => { detachResolve = resolve; });
+        const removeDetach = ctx?.hasUI
+          ? registerForegroundDetach(() => detachResolve?.(), ctx.ui)
+          : undefined;
+        try {
+          const job = startJob(params.command, params.cwd || process.cwd(), false);
+          const windowMs = (params.timeout ?? 30) * 1000;
+          const outcome = await waitForRunBoundary(job, windowMs, signal, detachPromise);
+          if (outcome === "aborted") {
+            job.background = false;
+            await terminateJob(job);
+            throw new Error("aborted");
+          }
+          if (outcome === "completed" || job.done) {
+            const out = tailOutput(job, params.tail ?? 200);
+            return {
+              content: [{
+                type: "text",
+                text: appendLogAccess(`${out.text || "(no output)"}\n(exit ${job.exitCode})`, job, out.truncated),
+              }],
+              details: jobDetails(job, "run", out.truncated),
+            };
+          }
+          job.background = true;
+          job.updatedAt = Date.now();
+          job.cachedSnapshot = undefined;
+          publishSnapshot();
+          const transfer = outcome === "manual"
+            ? `Detached to background as job ${job.id} (pid ${job.pid}).`
+            : `Still running after ${Math.round(windowMs / 1000)}s — moved to background as job ${job.id} (pid ${job.pid}).`;
           return {
             content: [{
               type: "text",
-              text: appendLogAccess(`${out.text || "(no output)"}\n(exit ${job.exitCode})`, job, out.truncated),
+              text:
+                `${transfer}\ncommand: ${job.command}\n` +
+                `You will receive a bash-bg-complete notification when it finishes. ` +
+                `Use bash_bg action=status jobId=${job.id} to peek, or action=wait to block.`,
             }],
-            details: jobDetails(job, "run", out.truncated),
+            details: jobDetails(job, "run"),
           };
+        } finally {
+          removeDetach?.();
         }
-        job.background = true;
-        job.updatedAt = Date.now();
-        job.cachedSnapshot = undefined;
-        publishSnapshot();
-        return {
-          content: [{
-            type: "text",
-            text:
-              `Still running after ${Math.round(windowMs / 1000)}s — moved to background as job ${job.id} (pid ${job.pid}).\ncommand: ${job.command}\n` +
-              `You will receive a bash-bg-complete notification when it finishes. ` +
-              `Use bash_bg action=status jobId=${job.id} to peek, or action=wait to block.`,
-          }],
-          details: jobDetails(job, "run"),
-        };
       }
 
       if (params.action === "list") {
@@ -783,8 +918,11 @@ export function registerBashBg(pi: ExtensionAPI, options: RegisterBashBgOptions 
           && !job.terminationFailure
           && (process.platform === "win32" || !processGroupRunning(job.pid));
         await terminateJob(job);
+        const cleanupNote = process.platform === "win32" && !job.treeCleanupConfirmed
+          ? " Leader exited; Windows descendant cleanup is unconfirmed."
+          : "";
         return {
-          content: [{ type: "text", text: `${alreadyFinished ? "Job already finished" : job.done ? "Stopped job" : "Stopping job"} ${job.id} (pid ${job.pid}).` }],
+          content: [{ type: "text", text: `${alreadyFinished ? "Job already finished" : job.done ? "Stopped job" : "Stopping job"} ${job.id} (pid ${job.pid}).${cleanupNote}` }],
           details: jobDetails(job, "kill"),
         };
       }
@@ -865,19 +1003,33 @@ export function registerBashBg(pi: ExtensionAPI, options: RegisterBashBgOptions 
     const retiringBaseDir = baseDir;
     const retiringJobs = [...jobs.values()];
     for (const job of retiringJobs) job.background = false;
-    await Promise.all(retiringJobs.map((job) => terminateJob(job)));
+    const terminationTargets = retiringJobs.filter(jobIsActive);
+    const terminationResults = await Promise.allSettled(terminationTargets.map((job) => terminateJob(job)));
+    const shutdownFailures: unknown[] = terminationResults.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : []
+    );
 
     for (const job of retiringJobs) {
       if (job.outputDrainTimer) {
         clearTimeout(job.outputDrainTimer);
         job.outputDrainTimer = undefined;
       }
-      job.releaseProcess?.();
+      try {
+        job.releaseProcess?.();
+      } catch (error) {
+        shutdownFailures.push(error);
+      }
       job.releaseProcess = undefined;
       job.finishTermination = undefined;
       job.outputFinalized = true;
       job.cachedSnapshot = undefined;
-      for (const settle of [...(observationWaiters.get(job.id) ?? [])]) settle();
+      for (const settle of [...(observationWaiters.get(job.id) ?? [])]) {
+        try {
+          settle();
+        } catch (error) {
+          shutdownFailures.push(error);
+        }
+      }
     }
     publishSnapshot();
 
@@ -891,5 +1043,12 @@ export function registerBashBg(pi: ExtensionAPI, options: RegisterBashBgOptions 
     observationWaiters.clear();
     baseDir = "";
     try { fs.rmSync(retiringBaseDir, { recursive: true, force: true }); } catch { /* open Windows handles may finish after shutdown */ }
+    if (shutdownFailures.length > 0) {
+      const reasons = shutdownFailures.map((failure) => failure instanceof Error ? failure.message : String(failure));
+      throw new AggregateError(
+        shutdownFailures,
+        `Failed to fully reclaim ${shutdownFailures.length} bash background resource${shutdownFailures.length === 1 ? "" : "s"} during session shutdown: ${reasons.join("; ")}`,
+      );
+    }
   });
 }

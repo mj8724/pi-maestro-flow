@@ -1,7 +1,10 @@
 /** Dependency-free canonical session discovery and message routing primitives. */
+import { type MessageProvenanceV1 } from "../shared/types.ts";
 export declare const SESSION_ENDPOINT_VERSION: 1;
 export declare const SESSION_ENDPOINT_ID_PREFIX: "pi-session/v1";
 export declare const SESSION_HOST_REGISTRY_KEY: unique symbol;
+/** Process-global workspace-peer directory refresh hook; used by sibling packages (e.g. Flow schedule admission) to pull fresh peer state before concluding a target is unreachable. */
+export declare const SESSION_HOST_DIRECTORY_REFRESH_KEY: unique symbol;
 export declare const SESSION_SURFACE_ENV_VAR: "PI_TEAMMATE_SESSION_SURFACE";
 export declare const SESSION_HOST_REGISTRY_EVENT: "teammate:sessions";
 export declare const WINDOW_THREAD_EVENT: "teammate:window-thread";
@@ -10,20 +13,30 @@ export declare const DEFAULT_WINDOW_THREAD_LIMIT = 512;
 export type SessionSurfaceMode = "legacy" | "shadow" | "unified";
 export type SessionViewMode = "agents" | "windows";
 export type SessionWindowModeAction = "enter" | "exit";
-export interface SessionMonitorOptions {
-    mode?: "auto" | "custom";
-    customPrompt?: string;
-    goalId?: string;
-}
 export type SessionEndpointKind = "root" | "agent";
-export type SessionEndpointScope = "local" | "workspace-peer";
-export type SessionEndpointTransport = "local-root" | "local-agent-mailbox" | "workspace-peer-v1" | "child-ipc";
+export type SessionEndpointScope = "local" | "workspace-peer" | "ssh-window";
+export type SessionEndpointTransport = "local-root" | "local-agent-mailbox" | "workspace-peer-v1" | "remote-workspace-rpc-v1" | "child-ipc";
+export interface SessionRouteAuthority {
+    kind: "local" | "ssh";
+    authorityId: string;
+    instanceNonce?: string;
+}
+/** Discovery is transport-neutral; providers retain their own authority and lifecycle. */
+export interface SessionDiscoveryProvider {
+    readonly authority: SessionRouteAuthority;
+    refresh(signal?: AbortSignal): Promise<readonly SessionEndpoint[]>;
+    close(): Promise<void>;
+}
 export type SessionEndpointStatus = "running" | "sleeping" | "settled";
-export type SessionMessageMode = "steer" | "follow_up" | "abort";
+export type SessionMessageMode = "steer" | "follow_up" | "interrupt" | "abort";
 export type SessionMessageSource = "user" | "monitor" | "system";
 export type SessionMessageKind = "message" | "coordination" | "request" | "status" | "supervision";
-export type SessionDeliveryStage = "queued" | "injected";
-export type SessionEndpointCapability = "inspect" | "message" | "steer" | "follow_up" | "abort" | "wake";
+export type SessionDeliveryStage = "queued" | "injected" | "replied";
+/** Model-originated status is coordination; only trusted host telemetry stays context-only. */
+export declare function normalizeSessionMessageKind(kind: SessionMessageKind | undefined, trustedStatus?: boolean): SessionMessageKind | undefined;
+/** Status messages update context but never start a model turn by themselves. */
+export declare function sessionMessageTriggersTurn(kind: SessionMessageKind | undefined): boolean;
+export type SessionEndpointCapability = "inspect" | "message" | "steer" | "follow_up" | "interrupt" | "abort" | "wake" | "receipt" | "reply" | "monitor-workspace-aggregation" | "flow-schedule-todo-binding" | "flow-schedule-todo-projection" | "flow-schedule-todo-mutation" | "flow-schedule-report";
 export interface SessionEndpointIdentity {
     workspaceId: string;
     ownerId: string;
@@ -43,6 +56,14 @@ export interface SessionEndpoint extends SessionEndpointIdentity {
     /** Hash of semantic content; heartbeat-only timestamps are not projected. */
     contentRevision: string;
     sessionId?: string;
+    /** Projection producer and monotonic incarnation for local isolation. */
+    sourceId?: string;
+    generation?: number;
+    workspaceRef?: string;
+    /** Exact externally addressable selector, when distinct from the endpoint id. */
+    target?: string;
+    /** Transport authority and incarnation for local/SSH route isolation. */
+    routeAuthority?: SessionRouteAuthority;
     sessionName?: string;
     name?: string;
     agent?: string;
@@ -68,11 +89,22 @@ export interface SessionOwnerProjection extends Omit<SessionEndpointIdentity, "c
     /** Optional caller-side proxy transport; root hosts use the scope defaults. */
     transport?: SessionEndpointTransport;
     sessionId?: string;
+    /** Projection producer and monotonic incarnation for local isolation. */
+    sourceId?: string;
+    generation?: number;
     sessionName?: string;
+    workspaceRef?: string;
+    target?: string;
+    routeAuthority?: SessionRouteAuthority;
     contextPressure?: number;
+    agentCount?: number;
+    /** Exact capabilities advertised by this owner; defaults preserve the v1 local/workspace behavior. */
+    capabilities?: readonly SessionEndpointCapability[];
+    /** Extra root-endpoint capabilities this owner advertises (e.g. flow-schedule-todo-binding). */
+    extraCapabilities?: readonly SessionEndpointCapability[];
     agents: readonly SessionAgentProjection[];
 }
-export type SessionSelectorKind = "endpoint-id" | "owner-root" | "owner-agent" | "session-name" | "window-owner-prefix" | "name" | "name-id-prefix" | "correlation-id" | "correlation-prefix";
+export type SessionSelectorKind = "endpoint-id" | "remote-window" | "local-root" | "owner-root" | "owner-agent" | "session-name" | "window-owner-prefix" | "name" | "name-id-prefix" | "correlation-id" | "correlation-prefix";
 export type SessionResolutionCode = "resolved" | "invalid" | "not_found" | "ambiguous" | "not_routable";
 export interface SessionResolution {
     code: SessionResolutionCode;
@@ -94,6 +126,7 @@ export declare function sessionRootEndpointId(identity: Omit<SessionEndpointIden
 export declare function sessionAgentEndpointId(identity: SessionEndpointIdentity & {
     correlationId: string;
 }): string;
+export declare function sessionRemoteRootEndpointId(authority: SessionRouteAuthority, workspaceRef: string, identity: Omit<SessionEndpointIdentity, "correlationId">): string;
 /** Stable 64-bit FNV-1a; suitable for change detection, not security. */
 export declare function sessionContentRevision(value: unknown): string;
 export declare function projectSessionEndpoints(owners: readonly SessionOwnerProjection[]): readonly SessionEndpoint[];
@@ -110,15 +143,34 @@ export declare class EndpointDirectory {
     }): () => void;
     resolve(rawSelector: string, options?: SessionResolveOptions): SessionResolution;
 }
+export interface SessionRouteCapture extends SessionEndpointIdentity {
+    endpointId: string;
+    transport: SessionEndpointTransport;
+    /** Immutable capability decision made when the outgoing message is established. */
+    capabilities: readonly SessionEndpointCapability[];
+    generation?: number;
+    sourceId?: string;
+    workspaceRef?: string;
+    target?: string;
+    routeAuthority?: SessionRouteAuthority;
+}
 export interface SessionMessageRequest {
     selector: string;
     message: string;
     mode: SessionMessageMode;
+    /** Exact route/capability fence retained across retries; normally established by MessageRouter. */
+    routeCapture?: SessionRouteCapture;
     messageId?: string;
     source?: SessionMessageSource;
     messageKind?: SessionMessageKind;
+    /** Structured host attribution; absent on legacy callers. */
+    provenance?: MessageProvenanceV1;
+    /** Authorizes context-only status semantics; never serialized or model-controlled. */
+    trustedStatus?: boolean;
     traceId?: string;
     replyTo?: string;
+    /** Request one bounded terminal status reply from a root workspace worker. */
+    terminalResultRequested?: true;
     fromSessionName?: string;
     /** Pin delivery target; avoids TOCTOU when the selector is rebound between check and route. */
     targetCorrelationId?: string;
@@ -133,7 +185,8 @@ export interface SessionEndpointSnapshot {
     endpoints: readonly SessionEndpoint[];
 }
 export type WindowThreadDirection = "outgoing" | "incoming";
-export type WindowThreadStatus = "pending" | "queued" | "injected" | "accepted" | "rejected" | "timeout";
+export type WindowThreadStatus = "pending" | "queued" | "injected" | "replied" | "accepted" | "rejected" | "timeout";
+export declare const WINDOW_THREAD_TERMINAL_STATUSES: ReadonlySet<WindowThreadStatus>;
 export interface WindowThreadEntry {
     version: typeof SESSION_ENDPOINT_VERSION;
     messageId: string;
@@ -143,8 +196,12 @@ export interface WindowThreadEntry {
     direction: WindowThreadDirection;
     source: SessionMessageSource;
     messageKind?: SessionMessageKind;
+    /** Structured host attribution; absent on legacy journal entries. */
+    provenance?: MessageProvenanceV1;
     traceId?: string;
     replyTo?: string;
+    /** Opt-in terminal-result contract; absent on legacy journal entries. */
+    terminalResultRequested?: true;
     fromSessionName?: string;
     /** Receiving Pi session; prevents inherited fork entries from replaying into the child. */
     targetSessionId?: string;
@@ -163,7 +220,7 @@ export interface WindowThreadSnapshot {
     entries: readonly WindowThreadEntry[];
 }
 export type WindowThreadEntryInput = Omit<WindowThreadEntry, "version" | "revision" | "contentRevision">;
-/** Only injected/legacy-accepted entries prove model consumption; queued entries remain recoverable. */
+/** Injected/legacy-accepted/replied entries prove delivery; queued entries remain recoverable. */
 export declare function windowThreadReplayReceipt(entry: WindowThreadEntry | undefined): {
     status: "accepted" | "rejected";
     message: string;
@@ -194,6 +251,8 @@ export interface SessionRouteClassification {
     routable: boolean;
     reason?: string;
 }
+/** Capture the complete local endpoint fence and freeze its capability decision. */
+export declare function captureSessionRoute(endpoint: SessionEndpoint): SessionRouteCapture;
 export interface SessionMessageResult {
     delivered: boolean;
     endpointId?: string;
@@ -208,6 +267,7 @@ export interface SessionMessageResult {
         messageId?: string;
         traceId?: string;
         wasSleeping?: boolean;
+        contextDeferred?: boolean;
         terminatedCount?: number;
     };
 }
@@ -256,12 +316,13 @@ export declare class MessageRouter {
 }
 export interface SessionHostControls {
     requestWindowMode?: (action: SessionWindowModeAction) => void | Promise<void>;
-    setMonitored?: (endpointId: string, enabled: boolean, options?: SessionMonitorOptions) => void | Promise<void>;
 }
 export interface SessionHostRegistryOptions extends Omit<MessageRouterOptions, "directory"> {
     endpoints?: readonly SessionEndpoint[];
     thread?: WindowThreadStore;
     controls?: SessionHostControls;
+    /** Canonical host boundary applied to every public send entry point. */
+    prepareMessage?: (request: SessionMessageRequest) => SessionMessageRequest;
 }
 export interface SessionHostSnapshot {
     version: typeof SESSION_ENDPOINT_VERSION;
@@ -269,7 +330,6 @@ export interface SessionHostSnapshot {
     endpointContentRevision: string;
     threadContentRevision: string;
     viewMode: SessionViewMode;
-    monitoredEndpointIds: readonly string[];
     endpoints: readonly SessionEndpoint[];
     thread: readonly WindowThreadEntry[];
 }
@@ -282,16 +342,13 @@ export declare class SessionHostRegistry {
     constructor(options?: SessionHostRegistryOptions);
     get contentRevision(): string;
     get viewMode(): SessionViewMode;
-    get monitoredEndpointIds(): readonly string[];
     replaceEndpoints(endpoints: readonly SessionEndpoint[]): void;
     listEndpoints(): readonly SessionEndpoint[];
     resolve(selector: string, options?: SessionResolveOptions): SessionResolution;
     send(request: SessionMessageRequest): Promise<SessionMessageResult>;
     setControls(controls: SessionHostControls): void;
     setViewMode(mode: SessionViewMode): void;
-    setMonitoredEndpointIds(endpointIds: readonly string[]): void;
     requestWindowMode(action: SessionWindowModeAction): Promise<void>;
-    setMonitored(endpointId: string, enabled: boolean, options?: SessionMonitorOptions): Promise<void>;
     snapshot(): SessionHostSnapshot;
     subscribe(subscriber: (snapshot: SessionHostSnapshot) => void, options?: {
         emitCurrent?: boolean;
@@ -299,9 +356,14 @@ export declare class SessionHostRegistry {
 }
 export declare function getSessionHostRegistry(host?: typeof globalThis & Record<symbol, unknown>): SessionHostRegistry | undefined;
 export declare function publishSessionHostRegistry(registry: SessionHostRegistry | undefined, host?: typeof globalThis & Record<symbol, unknown>): void;
+/** Refreshes workspace-peer discovery and rebuilds the endpoint directory of the published session host registry. */
+export type SessionHostDirectoryRefresh = () => Promise<void>;
+export declare function getSessionHostDirectoryRefresh(host?: typeof globalThis & Record<symbol, unknown>): SessionHostDirectoryRefresh | undefined;
+export declare function publishSessionHostDirectoryRefresh(refresh: SessionHostDirectoryRefresh | undefined, host?: typeof globalThis & Record<symbol, unknown>): void;
 export type SessionTransportDelivery = (endpoint: SessionEndpoint, request: SessionMessageRequest) => Promise<SessionMessageResult>;
 export declare function createLocalRootTransportAdapter(deliver: SessionTransportDelivery): SessionTransportAdapter;
 export declare function createLocalAgentMailboxTransportAdapter(deliver: SessionTransportDelivery): SessionTransportAdapter;
 export declare function createWorkspacePeerV1TransportAdapter(deliver: SessionTransportDelivery): SessionTransportAdapter;
+export declare function createRemoteWorkspaceRpcV1TransportAdapter(deliver: SessionTransportDelivery): SessionTransportAdapter;
 /** Child callers proxy every target to the root; the root remains delivery authority. */
 export declare function createChildIpcTransportAdapter(deliver: SessionTransportDelivery): SessionTransportAdapter;

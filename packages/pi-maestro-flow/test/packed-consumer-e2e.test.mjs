@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -9,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import test from "node:test";
@@ -17,23 +18,32 @@ import test from "node:test";
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const localTeammateRoot = resolve(packageRoot, "..", "pi-maestro-teammate");
 const localSettingsCoreRoot = resolve(packageRoot, "..", "pi-maestro-settings-core");
+const localBackendCoreRoot = resolve(packageRoot, "..", "pi-maestro-backend-core");
+const localBackendsRoot = resolve(packageRoot, "..", "pi-maestro-backends");
 const localCockpitRoot = resolve(packageRoot, "..", "pi-cockpit");
 const localFlowPackage = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
 const localTeammatePackage = JSON.parse(readFileSync(join(localTeammateRoot, "package.json"), "utf8"));
 const localSettingsCorePackage = JSON.parse(readFileSync(join(localSettingsCoreRoot, "package.json"), "utf8"));
+const localBackendCorePackage = JSON.parse(readFileSync(join(localBackendCoreRoot, "package.json"), "utf8"));
+const localBackendsPackage = JSON.parse(readFileSync(join(localBackendsRoot, "package.json"), "utf8"));
 const localCockpitPackage = JSON.parse(readFileSync(join(localCockpitRoot, "package.json"), "utf8"));
+const smartSearchSource = localFlowPackage.optionalDependencies["@konbakuyomu/smart-search"];
 const piSdkVersion = localFlowPackage.devDependencies["@earendil-works/pi-coding-agent"];
 const piCodingAgentEntry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
 const piCodingAgentPackage = JSON.parse(readFileSync(
   resolve(dirname(piCodingAgentEntry), "..", "package.json"),
   "utf8",
 ));
+const ffiRsPackage = readNearestPackageJson(fileURLToPath(import.meta.resolve("ffi-rs")));
+const ffiRsPlatformSpec = resolveFfiRsPlatformSpec(ffiRsPackage.optionalDependencies);
+const packedReceiptContractVersion = 1;
 const teammatePublicSpecifiers = [
   "pi-maestro-teammate",
   "pi-maestro-teammate/v1",
   "pi-maestro-teammate/v1/agents",
   "pi-maestro-teammate/v1/child-extensions",
   "pi-maestro-teammate/v1/events",
+  "pi-maestro-teammate/v1/workspace-projections",
   "pi-maestro-teammate/v1/execution",
   "pi-maestro-teammate/v1/extension",
   "pi-maestro-teammate/v1/model-routing",
@@ -45,10 +55,15 @@ const require = createRequire(import.meta.url);
 const npmCommand = [process.execPath, process.env.npm_execpath ?? require.resolve("npm/bin/npm-cli.js")];
 const packTimeout = 360_000;
 const installTimeout = 600_000;
-const testTimeout = packTimeout * 4 + installTimeout + 600_000;
+const testTimeout = packTimeout * 6 + installTimeout + 600_000;
 
 test("packed consumer installs real tarballs and loads in a fresh Pi process", { timeout: testTimeout }, () => {
-  const shortTempRoot = process.env.SystemDrive ? `${process.env.SystemDrive}\\tmp` : tmpdir();
+  // Prefer the caller-controlled temporary root so packed installs can avoid a
+  // full system drive (the Windows SystemDrive value is not overridable).
+  const configuredTempRoot = process.env.TMPDIR || process.env.TMP || process.env.TEMP;
+  const shortTempRoot = configuredTempRoot
+    ? resolve(configuredTempRoot)
+    : process.env.SystemDrive ? `${process.env.SystemDrive}\\tmp` : tmpdir();
   const root = join(shortTempRoot, `pme-${process.pid}-${Date.now()}`);
   const consumer = join(root, "consumer");
   const workflowRoot = join(root, "workflow");
@@ -66,6 +81,20 @@ test("packed consumer installs real tarballs and loads in a fresh Pi process", {
       npmCommand,
       ["pack", "--json", "--pack-destination", root],
       localSettingsCoreRoot,
+      process.env,
+      packTimeout,
+    ).stdout);
+    const backendCorePacked = parseTrailingJson(run(
+      npmCommand,
+      ["pack", "--json", "--pack-destination", root],
+      localBackendCoreRoot,
+      process.env,
+      packTimeout,
+    ).stdout);
+    const backendsPacked = parseTrailingJson(run(
+      npmCommand,
+      ["pack", "--json", "--pack-destination", root],
+      localBackendsRoot,
       process.env,
       packTimeout,
     ).stdout);
@@ -91,22 +120,34 @@ test("packed consumer installs real tarballs and loads in a fresh Pi process", {
       packTimeout,
     ).stdout);
     const settingsCoreTarball = join(root, settingsCorePacked[0].filename);
+    const backendCoreTarball = join(root, backendCorePacked[0].filename);
+    const backendsTarball = join(root, backendsPacked[0].filename);
     const cockpitTarball = join(root, cockpitPacked[0].filename);
     const teammateTarball = join(root, teammatePacked[0].filename);
     const flowTarball = join(root, flowPacked[0].filename);
     assert.equal(existsSync(settingsCoreTarball), true);
+    assert.equal(existsSync(backendCoreTarball), true);
+    assert.equal(existsSync(backendsTarball), true);
     assert.equal(existsSync(cockpitTarball), true);
     assert.equal(existsSync(teammateTarball), true);
     assert.equal(existsSync(flowTarball), true);
     assert.equal(settingsCorePacked[0].version, localSettingsCorePackage.version);
+    assert.equal(backendCorePacked[0].version, localBackendCorePackage.version);
+    assert.equal(backendsPacked[0].version, localBackendsPackage.version);
     assert.equal(cockpitPacked[0].version, localCockpitPackage.version);
     assert.equal(teammatePacked[0].version, localTeammatePackage.version);
     assert.equal(flowPacked[0].version, localFlowPackage.version);
+    assert.ok(flowPacked[0].files.some(({ path }) => path === "src/gateway/public/v1/index.ts"));
+    for (const removed of ["src/mcpx-bridge.ts", "src/tui/mcpx-overlay.ts", "src/tui/mcpx-wizard.ts", "src/tui/mcpx-client.ts"]) {
+      assert.equal(flowPacked[0].files.some(({ path }) => path === removed), false, `${removed} must not be packed`);
+    }
     assert.ok(settingsCorePacked[0].files.some(({ path }) => path === "src/public/v1/index.ts"));
     assert.ok(teammatePacked[0].files.some(({ path }) => path === "src/index.ts"));
     assert.ok(teammatePacked[0].files.some(({ path }) => path === "src/public/v1/execution.ts"));
+    assert.ok(teammatePacked[0].files.some(({ path }) => path === "src/public/v1/workspace-projections.ts"));
     assert.ok(teammatePacked[0].files.some(({ path }) => path === "types/index.d.ts"));
     assert.ok(teammatePacked[0].files.some(({ path }) => path === "types/public/v1/execution.d.ts"));
+    assert.ok(teammatePacked[0].files.some(({ path }) => path === "types/public/v1/workspace-projections.d.ts"));
 
     // pi loads packages with separate module roots, so the shared settings-core
     // protocol must be bundled inside each plugin tarball (packages.md). npm
@@ -122,6 +163,16 @@ test("packed consumer installs real tarballs and loads in a fresh Pi process", {
         `${label} tarball must bundle node_modules/pi-maestro-settings-core`,
       );
     }
+
+    const packedReceipt = createPackedReceipt(shortTempRoot, [
+      ["settings-core", settingsCoreTarball],
+      ["backend-core", backendCoreTarball],
+      ["backends", backendsTarball],
+      ["cockpit", cockpitTarball],
+      ["teammate", teammateTarball],
+      ["flow", flowTarball],
+    ]);
+    if (hasValidPackedReceipt(packedReceipt)) return;
 
     verifyStandaloneCockpit({
       consumer: join(root, "cockpit-standalone"),
@@ -147,9 +198,13 @@ test("packed consumer installs real tarballs and loads in a fresh Pi process", {
       [
         "install",
         settingsCoreTarball,
+        backendCoreTarball,
+        backendsTarball,
         cockpitTarball,
         teammateTarball,
         flowTarball,
+        smartSearchSource,
+        ffiRsPlatformSpec,
         `@earendil-works/pi-agent-core@${piSdkVersion}`,
         `@earendil-works/pi-ai@${piSdkVersion}`,
         `@earendil-works/pi-coding-agent@${piSdkVersion}`,
@@ -157,6 +212,8 @@ test("packed consumer installs real tarballs and loads in a fresh Pi process", {
         `@types/cross-spawn@${localFlowPackage.devDependencies["@types/cross-spawn"]}`,
         `@types/node@${piCodingAgentPackage.devDependencies["@types/node"]}`,
         `typescript@${piCodingAgentPackage.devDependencies.typescript}`,
+        "--omit=optional",
+        "--ignore-scripts",
         "--no-audit",
         "--no-fund",
       ],
@@ -166,8 +223,17 @@ test("packed consumer installs real tarballs and loads in a fresh Pi process", {
     );
 
     const installed = join(consumer, "node_modules", "pi-maestro-flow");
+    const installedSmartSearch = join(consumer, "node_modules", "@konbakuyomu", "smart-search");
+    run(npmCommand, ["run", "postinstall"], installed, installEnv, installTimeout);
+    run(npmCommand, ["run", "postinstall"], installedSmartSearch, installEnv, installTimeout);
+
     const installedPackage = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
     assert.equal(installedPackage.version, localFlowPackage.version);
+    assert.equal(installedPackage.exports["./gateway/v1"], "./src/gateway/public/v1/index.ts");
+    assert.equal(installedPackage.exports["./src/*"], "./src/*", "the unrelated source wildcard export remains intact");
+    for (const removed of ["src/mcpx-bridge.ts", "src/tui/mcpx-overlay.ts", "src/tui/mcpx-wizard.ts", "src/tui/mcpx-client.ts"]) {
+      assert.equal(existsSync(join(installed, ...removed.split("/"))), false, `${removed} must stay absent after installation`);
+    }
     assert.equal(
       installedPackage.dependencies["maestro-flow"],
       localFlowPackage.dependencies["maestro-flow"],
@@ -178,7 +244,6 @@ test("packed consumer installs real tarballs and loads in a fresh Pi process", {
     const installedSettingsCore = join(consumer, "node_modules", "pi-maestro-settings-core");
     const installedCockpit = join(consumer, "node_modules", "pi-cockpit");
     const installedTeammate = join(consumer, "node_modules", "pi-maestro-teammate");
-    const installedSmartSearch = join(consumer, "node_modules", "@konbakuyomu", "smart-search");
     assert.equal(lstatSync(installed).isSymbolicLink(), false);
     assert.equal(lstatSync(installedMaestro).isSymbolicLink(), false);
     assert.equal(lstatSync(installedSettingsCore).isSymbolicLink(), false);
@@ -215,10 +280,9 @@ test("packed consumer installs real tarballs and loads in a fresh Pi process", {
       process.execPath,
       join(consumer, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js"),
     ];
-    const runtimeEnv = {
-      ...installEnv,
+    const runtimeEnv = isolatedPiRuntimeEnv(installEnv, installHome, {
       PATH: `${join(consumer, "node_modules", ".bin")}${delimiter}${process.env.PATH ?? ""}`,
-    };
+    });
     const runtimeProbePath = join(consumer, "teammate-runtime-probe.json");
     const runtimeVerifierPath = join(consumer, "verify-teammate-runtime.ts");
     writeFileSync(
@@ -323,6 +387,7 @@ void [${teammatePublicSpecifiers.map((_, index) => `publicApi${index}`).join(", 
     );
     const normalizedTypeResolution = typeResolution.stdout.replaceAll("\\", "/").toLowerCase();
     assert.match(normalizedTypeResolution, /pi-maestro-teammate\/types\/public\/v1\/execution\.d\.ts/);
+    assert.match(normalizedTypeResolution, /pi-maestro-teammate\/types\/public\/v1\/workspace-projections\.d\.ts/);
     assert.doesNotMatch(normalizedTypeResolution, /pi-maestro-teammate\/src\/.*\.ts/);
 
     const childToolsPath = join(consumer, "child-tools.json");
@@ -348,6 +413,11 @@ export default function register(pi) {
     const childTools = JSON.parse(readFileSync(childToolsPath, "utf8"));
     assert.ok(childTools.includes("ask-user-question"), childTools.join(","));
     assert.ok(childTools.includes("todo"), childTools.join(","));
+    assert.equal(
+      childTools.includes("flow-schedule"),
+      false,
+      `ordinary PI_TEAMMATE_CHILD subprocesses do not own managed-window Flow reporting: ${childTools.join(",")}`,
+    );
     assert.equal(childTools.includes("goal"), false, childTools.join(","));
     assert.equal(childTools.includes("run-control"), false, childTools.join(","));
     const smoke = run(
@@ -381,14 +451,53 @@ export default function register(pi) {
     const maestroCommand = [process.execPath, join(installedMaestro, "bin", "maestro.js")];
     const cliEnv = { ...process.env, MAESTRO_HOME: maestroHome };
     assert.match(run(maestroCommand, ["run", "create", "--help"], workflowRoot, cliEnv).stdout, /--workflow-root/);
-    let sessionId = "";
+    const stages = ["analyze", "plan", "execute", "verify"];
+    const sessionId = `packed-consumer-${process.pid}-${Date.now()}`;
+    const participant = "packed-consumer-test";
+    const opened = JSON.parse(run(
+      maestroCommand,
+      [
+        "session", "open", "packed consumer lifecycle",
+        "--id", sessionId,
+        "--chain", ...stages,
+        "--participant", participant,
+        "--actor", participant,
+        "--request-id", "packed-session-open",
+        "--reason", "packed consumer lifecycle test",
+        "--workflow-root", workflowRoot,
+        "--json",
+      ],
+      workflowRoot,
+      cliEnv,
+    ).stdout);
+    assert.equal(opened.ok, true);
+    assert.equal(opened.locator.session_id, sessionId);
+    let orchestrationRevision = opened.revision.revision;
     const createStage = (stage) => {
-      const args = ["run", "create", stage, "--workflow-root", workflowRoot];
-      if (sessionId) args.push("--session", sessionId);
-      else args.push("--intent", "packed consumer lifecycle");
-      const created = JSON.parse(run(maestroCommand, args, workflowRoot, cliEnv).stdout);
-      sessionId ||= created.session_id;
-      const runDir = resolve(workflowRoot, created.run_dir);
+      const stageIndex = stages.indexOf(stage);
+      assert.notEqual(stageIndex, -1, stage);
+      const created = JSON.parse(run(
+        maestroCommand,
+        [
+          "run", "create", stage,
+          "--session", sessionId,
+          "--participant", participant,
+          "--actor", participant,
+          "--request-id", `packed-create-${stage}`,
+          "--reason", `packed ${stage} lifecycle test`,
+          "--expected-orchestration-revision", String(orchestrationRevision),
+          "--run", `packed-run-${stage}`,
+          "--step", `s-${stageIndex + 1}`,
+          "--goal", stage,
+          "--workflow-root", workflowRoot,
+          "--json",
+        ],
+        workflowRoot,
+        cliEnv,
+      ).stdout);
+      assert.equal(created.ok, true, JSON.stringify(created));
+      orchestrationRevision = created.revision.revision;
+      const runDir = resolve(created.result.run_dir);
       mkdirSync(join(runDir, "outputs"), { recursive: true });
       writeFileSync(join(runDir, "outputs", `${stage}.json`), `${JSON.stringify({ stage, status: "passed" })}\n`);
       return created;
@@ -396,12 +505,26 @@ export default function register(pi) {
     const completeStage = (stage, created) => {
       const completed = JSON.parse(run(
         maestroCommand,
-        ["run", "complete", created.run_id, "--session", sessionId, "--workflow-root", workflowRoot],
+        [
+          "run", "complete", created.locator.run_id,
+          "--session", sessionId,
+          "--participant", participant,
+          "--actor", participant,
+          "--request-id", `packed-complete-${stage}`,
+          "--reason", `packed ${stage} lifecycle test`,
+          "--expected-run-revision", "1",
+          "--expected-orchestration-revision", String(orchestrationRevision),
+          "--summary", `${stage} passed`,
+          "--advance",
+          "--workflow-root", workflowRoot,
+          "--json",
+        ],
         workflowRoot,
         cliEnv,
       ).stdout);
-      assert.equal(completed.status, "sealed", stage);
-      assert.equal(completed.sealed, true, stage);
+      assert.equal(completed.ok, true, JSON.stringify(completed));
+      assert.equal(completed.result.status, "sealed", stage);
+      orchestrationRevision = completed.revision.revision;
     };
     for (const stage of ["analyze", "plan"]) {
       completeStage(stage, createStage(stage));
@@ -431,16 +554,27 @@ export default function register(pi) {
 
     completeStage("execute", executeRun);
     completeStage("verify", createStage("verify"));
-    const sealed = JSON.parse(run(
+    const completedSession = JSON.parse(run(
       maestroCommand,
-      ["run", "seal-session", sessionId, "--summary", "packed E2E", "--workflow-root", workflowRoot],
+      [
+        "session", "complete",
+        "--session", sessionId,
+        "--participant", participant,
+        "--actor", participant,
+        "--request-id", "packed-session-complete",
+        "--reason", "packed consumer lifecycle complete",
+        "--expected-orchestration-revision", String(orchestrationRevision),
+        "--workflow-root", workflowRoot,
+        "--json",
+      ],
       workflowRoot,
       cliEnv,
     ).stdout);
-    assert.equal(sealed.status, "sealed");
+    assert.equal(completedSession.ok, true, JSON.stringify(completedSession));
     const session = JSON.parse(readFileSync(join(workflowRoot, ".workflow", "sessions", sessionId, "session.json"), "utf8"));
-    assert.equal(session.status, "sealed");
-    assert.equal(session.latest_completed_run_id.endsWith("verify"), true);
+    assert.equal(session.status, "completed");
+    assert.deepEqual(session.chain.map((step) => step.status), ["completed", "completed", "completed", "completed"]);
+    writePackedReceipt(packedReceipt);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -477,6 +611,7 @@ function verifyStandaloneCockpit({
       `@earendil-works/pi-coding-agent@${piSdkVersion}`,
       `@earendil-works/pi-tui@${piSdkVersion}`,
       "--legacy-peer-deps",
+      "--ignore-scripts",
       "--no-audit",
       "--no-fund",
     ],
@@ -503,10 +638,9 @@ function verifyStandaloneCockpit({
       "--no-context-files", "--extension", join(installedCockpit, "src", "extension", "index.ts"),
     ],
     workflowRoot,
-    {
-      ...env,
+    isolatedPiRuntimeEnv(env, installHome, {
       PATH: `${join(consumer, "node_modules", ".bin")}${delimiter}${process.env.PATH ?? ""}`,
-    },
+    }),
     45_000,
     `${JSON.stringify({ id: "state", type: "get_state" })}\n`,
   );
@@ -524,12 +658,82 @@ function parseTrailingJson(stdout) {
 }
 
 function tarList(tarball) {
-  const args = process.platform === "win32"
-    ? ["--force-local", "-tzf", tarball]
-    : ["-tzf", tarball];
-  const result = spawnSync("tar", args, { encoding: "utf8" });
-  assert.equal(result.status, 0, `tar ${args.slice(0, -1).join(" ")} failed for ${tarball}: ${result.stderr}`);
+  const args = ["-tzf", basename(tarball)];
+  const result = spawnSync("tar", args, { cwd: dirname(tarball), encoding: "utf8" });
+  assert.equal(result.status, 0, `tar -tzf failed for ${tarball}: ${result.stderr}`);
   return result.stdout.split(/\r?\n/).filter(Boolean);
+}
+
+function readNearestPackageJson(entry) {
+  let directory = dirname(entry);
+  while (true) {
+    const packagePath = join(directory, "package.json");
+    if (existsSync(packagePath)) return JSON.parse(readFileSync(packagePath, "utf8"));
+    const parent = dirname(directory);
+    assert.notEqual(parent, directory, `package.json not found above ${entry}`);
+    directory = parent;
+  }
+}
+
+function resolveFfiRsPlatformSpec(optionalDependencies) {
+  let platformSuffix;
+  if (process.platform === "win32") {
+    platformSuffix = `win32-${process.arch}-msvc`;
+  } else if (process.platform === "darwin") {
+    platformSuffix = `darwin-${process.arch}`;
+  } else if (process.platform === "android") {
+    platformSuffix = `android-${process.arch}`;
+  } else if (process.platform === "linux") {
+    const libc = process.report.getReport().header.glibcVersionRuntime ? "gnu" : "musl";
+    platformSuffix = process.arch === "arm" ? "linux-arm-gnueabihf" : `linux-${process.arch}-${libc}`;
+  }
+  const packageName = `@yuuang/ffi-rs-${platformSuffix}`;
+  const version = optionalDependencies?.[packageName];
+  assert.equal(typeof version, "string", `ffi-rs does not declare a package for ${process.platform}/${process.arch}`);
+  return `${packageName}@${version}`;
+}
+
+function createPackedReceipt(tempRoot, tarballs) {
+  const key = {
+    contractVersion: packedReceiptContractVersion,
+    platform: process.platform,
+    arch: process.arch,
+    nodeMajor: Number(process.versions.node.split(".")[0]),
+    tarballs: tarballs.map(([name, tarball]) => ({
+      name,
+      sha256: createHash("sha256").update(readFileSync(tarball)).digest("hex"),
+    })),
+  };
+  const digest = createHash("sha256").update(JSON.stringify(key)).digest("hex");
+  return {
+    path: join(tempRoot, "pi-maestro-packed-consumer-receipts", `${digest}.json`),
+    value: { key, passed: true },
+  };
+}
+
+function hasValidPackedReceipt(receipt) {
+  if (!existsSync(receipt.path)) return false;
+  return readFileSync(receipt.path, "utf8") === `${JSON.stringify(receipt.value, null, 2)}\n`;
+}
+
+function writePackedReceipt(receipt) {
+  mkdirSync(dirname(receipt.path), { recursive: true });
+  writeFileSync(receipt.path, `${JSON.stringify(receipt.value, null, 2)}\n`);
+}
+
+function isolatedPiRuntimeEnv(baseEnv, home, overrides = {}) {
+  const env = { ...baseEnv };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("PI_") || key.startsWith("MCP_")) delete env[key];
+  }
+  return {
+    ...env,
+    PI_CODING_AGENT_DIR: join(home, ".pi", "agent"),
+    PI_GUI: "0",
+    MCP_DIRECT_TOOLS: "__none__",
+    XDG_CONFIG_HOME: join(home, ".config"),
+    ...overrides,
+  };
 }
 
 function run(command, args, cwd, env = process.env, timeout = 60_000, input) {

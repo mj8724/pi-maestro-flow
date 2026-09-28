@@ -66,7 +66,7 @@ const resultReadyTurnEnd = (text: string): Record<string, unknown> => ({
 // REL-4 — a published result must still confirm its lifecycle
 // ---------------------------------------------------------------------------
 
-test("interrupting steer waits for Pi abort acknowledgement and restarts the same session", async () => {
+test("interrupt waits for Pi abort acknowledgement and restarts the same session", async () => {
   let handle: FakeChildHandle | undefined;
   const commands: Array<Record<string, unknown>> = [];
   let stdinBuffer = "";
@@ -143,7 +143,7 @@ test("interrupting steer waits for Pi abort acknowledgement and restarts the sam
       onProgress: (progress) => {
         if (steerSent || progress.phase !== "tool-execution" || !stdin) return;
         steerSent = true;
-        assert.equal(sendRpcMessage(stdin, "replace the current work", "steer"), true);
+        assert.equal(sendRpcMessage(stdin, "replace the current work", "interrupt"), true);
       },
     },
   );
@@ -158,7 +158,7 @@ test("interrupting steer waits for Pi abort acknowledgement and restarts the sam
   assert.equal(commands[2].message, "replace the current work");
 });
 
-test("late structured output from the aborted turn cannot settle an accepted steer", async () => {
+test("late structured output from the aborted turn cannot settle an accepted interrupt", async () => {
   let handle: FakeChildHandle | undefined;
   const commandTypes: string[] = [];
   let stdinBuffer = "";
@@ -257,7 +257,7 @@ test("late structured output from the aborted turn cannot settle an accepted ste
       onProgress: (progress) => {
         if (steerSent || progress.phase !== "tool-execution" || !stdin) return;
         steerSent = true;
-        assert.equal(sendRpcMessage(stdin, "replace the structured result", "steer"), true);
+        assert.equal(sendRpcMessage(stdin, "replace the structured result", "interrupt"), true);
       },
     },
   );
@@ -268,7 +268,7 @@ test("late structured output from the aborted turn cannot settle an accepted ste
   assert.deepEqual(commandTypes, ["prompt", "abort", "prompt"]);
 });
 
-test("managed steer fails when the child exits before the correction starts", async () => {
+test("managed interrupt fails when the child exits before the correction starts", async () => {
   let handle: FakeChildHandle | undefined;
   const commandTypes: string[] = [];
   let stdinBuffer = "";
@@ -319,7 +319,7 @@ test("managed steer fails when the child exits before the correction starts", as
       onProgress: (progress) => {
         if (steerSent || progress.phase !== "tool-execution" || !stdin) return;
         steerSent = true;
-        assert.equal(sendRpcMessage(stdin, "replace the current work", "steer"), true);
+        assert.equal(sendRpcMessage(stdin, "replace the current work", "interrupt"), true);
       },
     },
   );
@@ -330,7 +330,7 @@ test("managed steer fails when the child exits before the correction starts", as
   assert.deepEqual(commandTypes, ["prompt", "abort", "prompt"]);
 });
 
-test("unacknowledged steer abort degrades to follow_up and the task continues", async () => {
+test("unacknowledged interrupt degrades to follow_up and the task continues", async () => {
   let handle: FakeChildHandle | undefined;
   const commands: Array<Record<string, unknown>> = [];
   let stdinBuffer = "";
@@ -391,7 +391,7 @@ test("unacknowledged steer abort degrades to follow_up and the task continues", 
         onProgress: (progress) => {
           if (steerSent || progress.phase !== "tool-execution" || !stdin) return;
           steerSent = true;
-          assert.equal(sendRpcMessage(stdin, "scope correction", "steer"), true);
+          assert.equal(sendRpcMessage(stdin, "scope correction", "interrupt"), true);
         },
       },
     );
@@ -406,12 +406,12 @@ test("unacknowledged steer abort degrades to follow_up and the task continues", 
   assert.equal(commands[2].message, "scope correction");
   assert.equal(result.messages.at(-1)?.content, "TASK_CONTINUED");
   assert.ok(
-    result.messages.some((entry) => entry.role === "system" && /Steer degraded to follow_up/.test(entry.content)),
+    result.messages.some((entry) => entry.role === "system" && /Interrupt degraded to follow_up/.test(entry.content)),
     "the control error must stay visible in the transcript",
   );
 });
 
-test("rejected steer abort degrades to follow_up instead of failing the task", async () => {
+test("rejected interrupt degrades to follow_up instead of failing the task", async () => {
   let handle: FakeChildHandle | undefined;
   const commands: Array<Record<string, unknown>> = [];
   let stdinBuffer = "";
@@ -478,7 +478,7 @@ test("rejected steer abort degrades to follow_up instead of failing the task", a
         onProgress: (progress) => {
           if (steerSent || progress.phase !== "tool-execution" || !stdin) return;
           steerSent = true;
-          assert.equal(sendRpcMessage(stdin, "scope correction", "steer"), true);
+          assert.equal(sendRpcMessage(stdin, "scope correction", "interrupt"), true);
         },
       },
     );
@@ -498,7 +498,7 @@ test("rejected steer abort degrades to follow_up instead of failing the task", a
   );
 });
 
-test("steer degrades when a new turn starts before abort acknowledgement", async () => {
+test("interrupt degrades when a new turn starts before abort acknowledgement", async () => {
   let handle: FakeChildHandle | undefined;
   const commands: Array<Record<string, unknown>> = [];
   let stdinBuffer = "";
@@ -564,7 +564,7 @@ test("steer degrades when a new turn starts before abort acknowledgement", async
       onProgress: (progress) => {
         if (steerSent || progress.phase !== "tool-execution" || !stdin) return;
         steerSent = true;
-        assert.equal(sendRpcMessage(stdin, "scope correction", "steer"), true);
+        assert.equal(sendRpcMessage(stdin, "scope correction", "interrupt"), true);
       },
     },
   );
@@ -581,7 +581,7 @@ test("steer degrades when a new turn starts before abort acknowledgement", async
   );
 });
 
-test("swallowed settlement during an unacknowledged steer converges on degrade", async () => {
+test("swallowed settlement during an unacknowledged interrupt converges on degrade", async () => {
   let handle: FakeChildHandle | undefined;
   const commands: Array<Record<string, unknown>> = [];
   let stdinBuffer = "";
@@ -641,7 +641,7 @@ test("swallowed settlement during an unacknowledged steer converges on degrade",
         onProgress: (progress) => {
           if (steerSent || progress.phase !== "tool-execution" || !stdin) return;
           steerSent = true;
-          assert.equal(sendRpcMessage(stdin, "scope correction", "steer"), true);
+          assert.equal(sendRpcMessage(stdin, "scope correction", "interrupt"), true);
         },
       },
     );
@@ -655,7 +655,7 @@ test("swallowed settlement during an unacknowledged steer converges on degrade",
   assert.deepEqual(commands.map((command) => command.type), ["prompt", "abort", "follow_up"]);
   assert.ok(result.messages.some((entry) => entry.content === "NATURAL_COMPLETION"));
   assert.ok(
-    result.messages.some((entry) => entry.role === "system" && /Steer degraded to follow_up/.test(entry.content)),
+    result.messages.some((entry) => entry.role === "system" && /Interrupt degraded to follow_up/.test(entry.content)),
   );
 });
 
@@ -765,7 +765,7 @@ test("each warm turn gets its own lifecycle confirmation deadline", async () => 
 
 test("agent_settled waits through retry and compaction phases", async () => {
   const completions: SingleResult[] = [];
-  const phases: Array<AgentProgress["phase"]> = [];
+  const progress: Array<Pick<AgentProgress, "phase" | "lastMessage">> = [];
   let handle: FakeChildHandle | undefined;
   const spawnChildProcess = (() => {
     handle = createFakeChild();
@@ -789,16 +789,23 @@ test("agent_settled waits through retry and compaction phases", async () => {
       baseCwd: process.cwd(),
       spawnChildProcess,
       resultReadyGraceMs: 100,
-      onProgress: (entry) => phases.push(entry.phase),
+      onProgress: (entry) => progress.push({ phase: entry.phase, lastMessage: entry.lastMessage }),
       onTurnComplete: (entry) => completions.push(entry),
     },
   );
 
   assert.equal(result.lifecyclePending, true);
   assert.equal(completions.length, 0);
-  assert.ok(phases.includes("retrying"));
-  assert.ok(phases.includes("compacting"));
-  assert.ok(phases.includes("continuing"));
+  const retryIndex = progress.findIndex((entry) => entry.phase === "retrying");
+  assert.ok(retryIndex >= 0);
+  assert.match(progress[retryIndex].lastMessage ?? "", /Pi retry 1\/3: rate limited/);
+  assert.deepEqual(
+    progress[retryIndex + 1],
+    { phase: "continuing", lastMessage: undefined },
+    "a completed retry must not leak its message into later progress updates",
+  );
+  assert.ok(progress.some((entry) => entry.phase === "compacting"));
+  assert.ok(progress.some((entry) => entry.phase === "continuing"));
   await delay(80);
   assert.equal(completions.length, 1);
   assert.equal(completions[0].exitCode, 0);
@@ -998,6 +1005,576 @@ test("output-limit: a child exit during recovery is not a success", async () => 
   assert.ok(result.messages.some((message) => message.content === "partial response"));
   assert.match(result.messages.at(-1)?.content ?? "", /not accepted as success/);
   assert.equal(handle!.killed(), false, "an already-exited child needs no kill");
+});
+
+test("compaction recovery: each advanced phase gets a full deadline for the continuation turn", async () => {
+  const parentSession = path.join(os.tmpdir(), `teammate-compaction-parent-${Date.now()}.jsonl`);
+  fs.writeFileSync(parentSession, "{}\n");
+  let handle: FakeChildHandle | undefined;
+  const completions: SingleResult[] = [];
+  const spawnChildProcess = (() => {
+    handle = createFakeChild();
+    queueMicrotask(() => {
+      handle!.child.emit("message", {
+        type: "teammate_compaction_state",
+        recoveryId: "session:loop-critical",
+        generation: 2,
+        phase: "pending",
+      });
+      handle!.stdout.write(line({ type: "agent_end", willRetry: false }));
+      handle!.stdout.write(line({ type: "agent_settled" }));
+      setTimeout(() => {
+        handle!.child.emit("message", {
+          type: "teammate_compaction_state",
+          recoveryId: "session:loop-critical",
+          generation: 2,
+          phase: "completed",
+        });
+        handle!.child.emit("message", {
+          type: "teammate_compaction_state",
+          recoveryId: "session:loop-critical",
+          generation: 2,
+          phase: "continuation",
+        });
+      }, 60);
+      setTimeout(() => {
+        handle!.stdout.write(line({ type: "agent_start" }));
+        handle!.stdout.write(line({ type: "turn_start" }));
+        handle!.child.emit("message", {
+          type: "teammate_compaction_state",
+          recoveryId: "session:loop-critical",
+          generation: 2,
+          phase: "pending",
+        });
+        handle!.child.emit("message", {
+          type: "teammate_compaction_state",
+          recoveryId: "session:older-recovery",
+          generation: 1,
+          phase: "pending",
+        });
+        handle!.stdout.write(line(resultReadyTurnEnd("continued after compaction")));
+        handle!.stdout.write(line({ type: "agent_end", willRetry: false }));
+        handle!.stdout.write(line({ type: "agent_settled" }));
+      }, 120);
+    });
+    return handle!.child;
+  }) as unknown as SpawnSeam;
+
+  try {
+    const result = await runSingleTeammate(
+      { agent: "general", task: "recover context", context: "fork" },
+      {
+        baseCwd: process.cwd(),
+        parentSessionFile: parentSession,
+        spawnChildProcess,
+        outputLimitRecoveryTimeoutMs: 100,
+        onTurnComplete: (entry) => completions.push(entry),
+      },
+    );
+
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.messages.at(-1)?.content, "continued after compaction");
+    assert.equal(completions.length, 1, "the interrupted empty boundary must not publish a result");
+    assert.equal(handle!.killed(), true, "the non-wakeable fork is reclaimed only after the continuation settles");
+  } finally {
+    fs.rmSync(parentSession, { force: true });
+  }
+});
+
+test("receipt-capable compaction ignores unrelated turns and closes only on the matching wake", async () => {
+  let handle: FakeChildHandle | undefined;
+  const deadlineAt = Date.now() + 500;
+  const spawnChildProcess = (() => {
+    handle = createFakeChild();
+    queueMicrotask(() => {
+      handle!.child.emit("message", {
+        type: "teammate_compaction_state", producer: "auto", recoveryId: "receipt-recovery",
+        generation: 3, phase: "pending",
+      });
+      handle!.child.emit("message", {
+        type: "teammate_compaction_wake_receipt", version: 99, producer: "auto",
+        recoveryId: "receipt-recovery", generation: 3, wakeId: "bad-version",
+        state: "prepared", sequence: 0, deadlineAt, runtimeGeneration: 0,
+      });
+      handle!.stdout.write(line({ type: "agent_end", willRetry: false }));
+      handle!.stdout.write(line({ type: "agent_settled" }));
+      setTimeout(() => {
+        // Flow announces pending before a wake exists. The first same-core v1
+        // state upgrades that legacy wait exactly once before stdout can race it.
+        handle!.child.emit("message", {
+          type: "teammate_compaction_state", producer: "auto", recoveryId: "receipt-recovery",
+          generation: 3, phase: "continuation", wakeProtocolVersion: 1,
+          wakeId: "wake-1", wakeDeadlineAt: deadlineAt,
+        });
+        // Neither this arbitrary boundary nor foreign/stale receipts discharge
+        // the correlated recovery obligation.
+        handle!.stdout.write(line({ type: "agent_start" }));
+        handle!.stdout.write(line({ type: "turn_start" }));
+        // IPC and stdout are distinct channels. Even when the authoritative
+        // receipt arrives after the turn boundary, the advertised protocol
+        // prevents the boundary from being mistaken for legacy completion.
+        handle!.child.emit("message", {
+          type: "teammate_compaction_state", producer: "auto", recoveryId: "receipt-recovery",
+          generation: 3, phase: "cancelled", wakeProtocolVersion: 1, wakeId: "other-wake", wakeDeadlineAt: deadlineAt,
+        });
+        handle!.child.emit("message", {
+          type: "teammate_compaction_state", producer: "auto", recoveryId: "receipt-recovery",
+          generation: 3, phase: "cancelled",
+        });
+        handle!.child.emit("message", {
+          type: "teammate_compaction_wake_receipt", version: 1, producer: "auto",
+          recoveryId: "receipt-recovery", generation: 3, wakeId: "other-wake",
+          state: "turn-started", sequence: 1, deadlineAt, runtimeGeneration: 0,
+        });
+        handle!.child.emit("message", {
+          type: "teammate_compaction_wake_receipt", version: 1, producer: "auto",
+          recoveryId: "receipt-recovery", generation: 3, wakeId: "wake-1",
+          state: "turn-started", sequence: 1, deadlineAt, runtimeGeneration: 0,
+        });
+        handle!.child.emit("message", {
+          type: "teammate_compaction_wake_receipt", version: 1, producer: "auto",
+          recoveryId: "receipt-recovery", generation: 3, wakeId: "wake-1",
+          state: "prepared", sequence: 1, deadlineAt, runtimeGeneration: 0,
+        });
+        handle!.child.emit("message", {
+          type: "teammate_compaction_wake_receipt", version: 1, producer: "auto",
+          recoveryId: "other", generation: 3, wakeId: "wake-1",
+          state: "turn-started", sequence: 9, deadlineAt: deadlineAt + 10_000, runtimeGeneration: 0,
+        });
+        handle!.child.emit("message", {
+          type: "teammate_compaction_wake_receipt", version: 1, producer: "auto",
+          recoveryId: "receipt-recovery", generation: 3, wakeId: "wake-1",
+          state: "queued", sequence: 1, deadlineAt: deadlineAt + 10_000, runtimeGeneration: 0,
+        });
+        handle!.child.emit("message", {
+          type: "teammate_compaction_wake_receipt", version: 1, producer: "auto",
+          recoveryId: "receipt-recovery", generation: 3, wakeId: "wake-1",
+          state: "consumed", sequence: 2, deadlineAt: deadlineAt + 10_000,
+          runtimeGeneration: 0, messageId: "message-wake-1",
+        });
+        handle!.child.emit("message", {
+          type: "teammate_compaction_wake_receipt", version: 1, producer: "auto",
+          recoveryId: "receipt-recovery", generation: 3, wakeId: "wake-1",
+          state: "turn-started", sequence: 3, deadlineAt: deadlineAt + 10_000,
+          runtimeGeneration: 0, turnId: "turn-wake-1",
+        });
+        handle!.stdout.write(line(resultReadyTurnEnd("continued from matching wake")));
+        handle!.stdout.write(line({ type: "agent_end", willRetry: false }));
+        handle!.stdout.write(line({ type: "agent_settled" }));
+      }, 20);
+    });
+    return handle!.child;
+  }) as unknown as SpawnSeam;
+
+  const result = await runSingleTeammate(
+    { agent: "general", task: "receipt recovery", context: "fresh" },
+    { baseCwd: process.cwd(), spawnChildProcess, outputLimitRecoveryTimeoutMs: 2_000 },
+  );
+
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.messages.at(-1)?.content, "continued from matching wake");
+  assert.equal(result.recoveryWakeReceipt?.state, "turn-started");
+  assert.equal(result.recoveryWakeReceipt?.wakeId, "wake-1");
+  assert.equal(result.recoveryWakeReceipt?.deadlineAt, deadlineAt);
+  assert.ok(result.replayEvidence?.entries.some((entry) =>
+    entry.source === "unknown-ipc" && entry.reasonCode === "unrecognized-child-ipc"));
+});
+
+test("receipt-capable settlement drains state IPC that arrives after stdout agent_settled", async () => {
+  let handle: FakeChildHandle | undefined;
+  const deadlineAt = Date.now() + 2_000;
+  const spawnChildProcess = (() => {
+    handle = createFakeChild();
+    queueMicrotask(() => {
+      handle!.child.emit("message", {
+        type: "teammate_compaction_capability", version: 1,
+        wakeProtocolVersion: 1, runtimeGeneration: 0,
+      });
+      handle!.stdout.write(line({ type: "agent_end", willRetry: false }));
+      handle!.stdout.write(line({ type: "agent_settled" }));
+      setImmediate(() => {
+        handle!.child.emit("message", {
+          type: "teammate_compaction_state", producer: "auto", recoveryId: "late-state",
+          generation: 1, phase: "pending", wakeProtocolVersion: 1, wakeId: "late-wake", wakeDeadlineAt: deadlineAt,
+        });
+        handle!.child.emit("message", {
+          type: "teammate_compaction_wake_receipt", version: 1, producer: "auto",
+          recoveryId: "late-state", generation: 1, wakeId: "late-wake",
+          state: "prepared", sequence: 1, deadlineAt, runtimeGeneration: 0,
+        });
+        handle!.child.emit("message", {
+          type: "teammate_compaction_state", producer: "auto", recoveryId: "late-state",
+          generation: 1, phase: "continuation", wakeProtocolVersion: 1, wakeId: "late-wake", wakeDeadlineAt: deadlineAt,
+        });
+        handle!.child.emit("message", {
+          type: "teammate_compaction_wake_receipt", version: 1, producer: "auto",
+          recoveryId: "late-state", generation: 1, wakeId: "late-wake",
+          state: "consumed", sequence: 2, deadlineAt, runtimeGeneration: 0,
+        });
+        handle!.child.emit("message", {
+          type: "teammate_compaction_wake_receipt", version: 1, producer: "auto",
+          recoveryId: "late-state", generation: 1, wakeId: "late-wake",
+          state: "turn-started", sequence: 3, deadlineAt, runtimeGeneration: 0,
+        });
+        handle!.stdout.write(line({ type: "agent_start" }));
+        handle!.stdout.write(line(resultReadyTurnEnd("continued after late state IPC")));
+        handle!.stdout.write(line({ type: "agent_end", willRetry: false }));
+        handle!.stdout.write(line({ type: "agent_settled" }));
+      });
+    });
+    return handle!.child;
+  }) as unknown as SpawnSeam;
+
+  const result = await runSingleTeammate(
+    { agent: "general", task: "late state ordering", context: "fresh" },
+    { baseCwd: process.cwd(), spawnChildProcess, outputLimitRecoveryTimeoutMs: 2_000 },
+  );
+
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.messages.at(-1)?.content, "continued after late state IPC");
+  assert.equal(result.recoveryWakeReceipt?.state, "turn-started");
+});
+
+test("receipt-capable compaction keeps the first absolute deadline despite later receipts", async () => {
+  let handle: FakeChildHandle | undefined;
+  const startedAt = Date.now();
+  const deadlineAt = startedAt + 80;
+  const spawnChildProcess = (() => {
+    handle = createFakeChild();
+    queueMicrotask(() => {
+      handle!.child.emit("message", {
+        type: "teammate_compaction_state", producer: "auto", recoveryId: "deadline-recovery",
+        generation: 1, phase: "pending", wakeProtocolVersion: 1, wakeId: "wake-deadline", wakeDeadlineAt: deadlineAt,
+      });
+      handle!.child.emit("message", {
+        type: "teammate_compaction_wake_receipt", version: 1, producer: "auto",
+        recoveryId: "deadline-recovery", generation: 1, wakeId: "wake-deadline",
+        state: "prepared", sequence: 1, deadlineAt, runtimeGeneration: 0,
+      });
+      handle!.stdout.write(line({ type: "agent_end", willRetry: false }));
+      handle!.stdout.write(line({ type: "agent_settled" }));
+      setTimeout(() => handle!.child.emit("message", {
+        type: "teammate_compaction_wake_receipt", version: 1, producer: "auto",
+        recoveryId: "deadline-recovery", generation: 1, wakeId: "wake-deadline",
+        state: "queued", sequence: 2, deadlineAt: deadlineAt + 5_000, runtimeGeneration: 0,
+      }), 25);
+    });
+    return handle!.child;
+  }) as unknown as SpawnSeam;
+
+  const result = await runSingleTeammate(
+    { agent: "general", task: "deadline recovery", context: "fresh" },
+    { baseCwd: process.cwd(), spawnChildProcess, outputLimitRecoveryTimeoutMs: 2_000 },
+  );
+  assert.equal(result.exitCode, 1);
+  assert.match(result.messages.at(-1)?.content ?? "", /compaction recovery did not continue/);
+  assert.ok(Date.now() - startedAt < 1_000, "later receipts must not extend the first absolute deadline");
+});
+
+test("compaction recovery: a settled continuation provider failure bypasses the watchdog", async () => {
+  let handle: FakeChildHandle | undefined;
+  const spawnChildProcess = (() => {
+    handle = createFakeChild();
+    queueMicrotask(() => {
+      handle!.child.emit("message", {
+        type: "teammate_compaction_state",
+        recoveryId: "session:failed-continuation",
+        generation: 1,
+        phase: "pending",
+      });
+      handle!.stdout.write(line({ type: "agent_end", willRetry: false }));
+      handle!.stdout.write(line({ type: "agent_settled" }));
+      handle!.child.emit("message", {
+        type: "teammate_compaction_state",
+        recoveryId: "session:failed-continuation",
+        generation: 1,
+        phase: "completed",
+      });
+      handle!.child.emit("message", {
+        type: "teammate_compaction_state",
+        recoveryId: "session:failed-continuation",
+        generation: 1,
+        phase: "continuation",
+      });
+      handle!.stdout.write(line({
+        type: "message_end",
+        message: { role: "assistant", stopReason: "error", errorMessage: "WebSocket error" },
+      }));
+      handle!.stdout.write(line({ type: "agent_end", willRetry: false }));
+      handle!.stdout.write(line({ type: "agent_settled" }));
+    });
+    return handle!.child;
+  }) as unknown as SpawnSeam;
+
+  const keepAlive = setInterval(() => {}, 25);
+  try {
+    const result = await runSingleTeammate(
+      { agent: "general", task: "recover context", context: "fresh" },
+      { baseCwd: process.cwd(), spawnChildProcess, outputLimitRecoveryTimeoutMs: 100 },
+    );
+
+    assert.equal(result.exitCode, 1);
+    assert.ok(result.messages.some((message) => /WebSocket error/.test(message.content)));
+    assert.equal(result.recoveryFailureChain?.initiating?.sanitizedMessage, "WebSocket error");
+    assert.equal(result.recoveryFailureChain?.initiating?.layer, "transport");
+    assert.equal(result.recoveryFailureChain?.terminal?.phase, "fallback-terminal");
+    assert.ok((result.recoveryFailureChain?.terminal?.sequence ?? 0)
+      > (result.recoveryFailureChain?.initiating?.sequence ?? 0));
+    assert.equal(
+      result.messages.some((message) => /compaction recovery did not continue/.test(message.content)),
+      false,
+      "an authoritative failed continuation must settle through provider failure handling",
+    );
+    assert.equal(handle!.killed(), true);
+  } finally {
+    clearInterval(keepAlive);
+  }
+});
+
+test("replay evidence is finalized after reclamation and retains late stderr risk", async () => {
+  let handle: FakeChildHandle | undefined;
+  const spawnChildProcess = (() => {
+    handle = createFakeChild();
+    queueMicrotask(() => {
+      handle!.stdout.write(line({ type: "agent_start" }));
+      handle!.stdout.write(line({
+        type: "message_end",
+        message: { role: "assistant", stopReason: "error", errorMessage: "WebSocket error" },
+      }));
+      handle!.stdout.write(line({ type: "agent_end", willRetry: false }));
+      handle!.stdout.write(line({ type: "agent_settled" }));
+      setTimeout(() => {
+        handle!.stderr.write("late shutdown diagnostic\n");
+        handle!.close(1, null);
+      }, 15);
+    });
+    return handle!.child;
+  }) as unknown as SpawnSeam;
+
+  const keepAlive = setInterval(() => {}, 10);
+  const result = await runSingleTeammate(
+    { agent: "general", task: "late risk", context: "fresh", model: "provider/primary" },
+    {
+      baseCwd: process.cwd(), spawnChildProcess,
+      modelCapabilities: [{ id: "provider/primary" }], enableRetryBackoff: false,
+    },
+  ).finally(() => clearInterval(keepAlive));
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.replayEvidence?.finalized, true);
+  assert.ok(result.replayEvidence?.entries.some((entry) =>
+    entry.source === "stderr" && entry.reasonCode === "raw-stderr"));
+});
+
+test("compaction recovery: a failed phase settles without a lifecycle boundary", async () => {
+  let handle: FakeChildHandle | undefined;
+  let spawnCount = 0;
+  const spawnChildProcess = (() => {
+    spawnCount += 1;
+    handle = createFakeChild();
+    queueMicrotask(() => {
+      handle!.child.emit("message", {
+        type: "teammate_compaction_state",
+        recoveryId: "session:failed-compaction",
+        generation: 1,
+        phase: "pending",
+      });
+      handle!.child.emit("message", {
+        type: "teammate_compaction_state",
+        recoveryId: "session:failed-compaction",
+        generation: 1,
+        phase: "failed",
+        reason: "compaction prompt rejected",
+      });
+    });
+    return handle!.child;
+  }) as unknown as SpawnSeam;
+
+  const result = await runSingleTeammate(
+    { agent: "general", task: "recover context", context: "fresh" },
+    { baseCwd: process.cwd(), spawnChildProcess, outputLimitRecoveryTimeoutMs: 2_000 },
+  );
+
+  assert.equal(result.exitCode, 1);
+  const diagnostic = result.messages.find((message) => /compaction recovery failed/.test(message.content));
+  assert.ok(diagnostic, "the prompt failure diagnostic must be preserved in the transcript");
+  assert.match(diagnostic.content, /compaction prompt rejected/);
+  assert.equal(spawnCount, 1, "a terminal compaction failure must not replay the task in a fresh child");
+  assert.equal(handle!.killed(), true, "the child must be reclaimed after terminal compaction failure");
+});
+
+test("compaction recovery: a missing continuation fails instead of publishing empty success", async () => {
+  let handle: FakeChildHandle | undefined;
+  let spawnCount = 0;
+  const spawnChildProcess = (() => {
+    spawnCount += 1;
+    handle = createFakeChild();
+    queueMicrotask(() => {
+      handle!.child.emit("message", {
+        type: "teammate_compaction_state",
+        recoveryId: "session:stalled-compaction",
+        generation: 1,
+        phase: "pending",
+      });
+      handle!.stdout.write(line({ type: "agent_end", willRetry: false }));
+      handle!.stdout.write(line({ type: "agent_settled" }));
+    });
+    return handle!.child;
+  }) as unknown as SpawnSeam;
+
+  const result = await runSingleTeammate(
+    { agent: "general", task: "recover context", context: "fresh" },
+    { baseCwd: process.cwd(), spawnChildProcess, outputLimitRecoveryTimeoutMs: 40 },
+  );
+
+  assert.equal(result.exitCode, 1);
+  assert.match(result.messages.at(-1)?.content ?? "", /compaction recovery did not continue/);
+  assert.equal(spawnCount, 1, "a lifecycle recovery timeout must not replay the task in a fresh child");
+  assert.equal(handle!.killed(), true);
+});
+
+test("compaction recovery: cancelled explicit reset clears the parent wait without failing", async () => {
+  let handle: FakeChildHandle | undefined;
+  const spawnChildProcess = (() => {
+    handle = createFakeChild();
+    queueMicrotask(() => {
+      handle!.child.emit("message", {
+        type: "teammate_compaction_state",
+        recoveryId: "session:explicit-reset",
+        generation: 1,
+        phase: "pending",
+      });
+      handle!.stdout.write(line({ type: "agent_end", willRetry: false }));
+      handle!.stdout.write(line({ type: "agent_settled" }));
+      setTimeout(() => {
+        handle!.child.emit("message", {
+          type: "teammate_compaction_state",
+          recoveryId: "session:explicit-reset",
+          generation: 1,
+          phase: "cancelled",
+          reason: "a newer message is pending",
+        });
+        handle!.stdout.write(line({ type: "agent_start" }));
+        handle!.stdout.write(line({ type: "turn_start" }));
+        handle!.stdout.write(line(resultReadyTurnEnd("continued in the current context")));
+        handle!.stdout.write(line({ type: "agent_end", willRetry: false }));
+        handle!.stdout.write(line({ type: "agent_settled" }));
+      }, 10);
+    });
+    return handle!.child;
+  }) as unknown as SpawnSeam;
+
+  const result = await runSingleTeammate(
+    { agent: "general", task: "cancel explicit reset", context: "fresh" },
+    { baseCwd: process.cwd(), spawnChildProcess, outputLimitRecoveryTimeoutMs: 100 },
+  );
+
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.messages.at(-1)?.content, "continued in the current context");
+  assert.equal(result.messages.some((message) => /compaction recovery did not continue/.test(message.content)), false);
+  assert.equal(handle!.killed(), false, "a wakeable child remains available after cancellation");
+});
+
+test("compaction recovery: generations are compared only within their producer", async () => {
+  let handle: FakeChildHandle | undefined;
+  const phases: string[] = [];
+  const spawnChildProcess = (() => {
+    handle = createFakeChild();
+    queueMicrotask(() => {
+      handle!.child.emit("message", {
+        type: "teammate_compaction_state",
+        producer: "auto",
+        recoveryId: "session:auto:active",
+        generation: 7,
+        phase: "pending",
+      });
+      handle!.stdout.write(line({ type: "agent_end", willRetry: false }));
+      handle!.stdout.write(line({ type: "agent_settled" }));
+      setTimeout(() => {
+        handle!.child.emit("message", {
+          type: "teammate_compaction_state",
+          producer: "new-context",
+          recoveryId: "session:new-context:deferred",
+          generation: 99,
+          phase: "pending",
+        });
+        handle!.child.emit("message", {
+          type: "teammate_compaction_state",
+          producer: "auto",
+          recoveryId: "session:auto:active",
+          generation: 7,
+          phase: "completed",
+        });
+        handle!.child.emit("message", {
+          type: "teammate_compaction_state",
+          producer: "auto",
+          recoveryId: "session:auto:active",
+          generation: 7,
+          phase: "continuation",
+        });
+        handle!.stdout.write(line({ type: "agent_start" }));
+        handle!.stdout.write(line({ type: "turn_start" }));
+        handle!.stdout.write(line(resultReadyTurnEnd("continued after the auto recovery")));
+        handle!.stdout.write(line({ type: "agent_end", willRetry: false }));
+        handle!.stdout.write(line({ type: "agent_settled" }));
+      }, 10);
+    });
+    return handle!.child;
+  }) as unknown as SpawnSeam;
+
+  const result = await runSingleTeammate(
+    { agent: "general", task: "keep producer generations isolated", context: "fresh" },
+    {
+      baseCwd: process.cwd(),
+      spawnChildProcess,
+      outputLimitRecoveryTimeoutMs: 100,
+      onProgress(progress) {
+        if (progress.phase) phases.push(progress.phase);
+      },
+    },
+  );
+
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.messages.at(-1)?.content, "continued after the auto recovery");
+  assert.ok(phases.includes("continuing"), "the active auto recovery advances despite a higher new-context generation");
+});
+
+test("compaction recovery: cancelled after a swallowed settlement settles without another turn", async () => {
+  let handle: FakeChildHandle | undefined;
+  const spawnChildProcess = (() => {
+    handle = createFakeChild();
+    queueMicrotask(() => {
+      handle!.child.emit("message", {
+        type: "teammate_compaction_state",
+        producer: "new-context",
+        recoveryId: "session:cancelled-without-turn",
+        generation: 4,
+        phase: "pending",
+      });
+      handle!.stdout.write(line(resultReadyTurnEnd("completed before reset cancellation")));
+      handle!.stdout.write(line({ type: "agent_end", willRetry: false }));
+      handle!.stdout.write(line({ type: "agent_settled" }));
+      setTimeout(() => {
+        handle!.child.emit("message", {
+          type: "teammate_compaction_state",
+          producer: "new-context",
+          recoveryId: "session:cancelled-without-turn",
+          generation: 4,
+          phase: "cancelled",
+          reason: "a newer message is pending",
+        });
+      }, 10);
+    });
+    return handle!.child;
+  }) as unknown as SpawnSeam;
+
+  const result = await runSingleTeammate(
+    { agent: "general", task: "cancel reset without continuation", context: "fresh" },
+    { baseCwd: process.cwd(), spawnChildProcess, outputLimitRecoveryTimeoutMs: 100 },
+  );
+
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.messages.at(-1)?.content, "completed before reset cancellation");
+  assert.equal(result.messages.some((message) => /compaction recovery did not continue/.test(message.content)), false);
 });
 
 // ---------------------------------------------------------------------------
@@ -1306,6 +1883,77 @@ const structuredToolEvents = (value: unknown): Array<Record<string, unknown>> =>
   { type: "tool_execution_start", toolName: "structured_output" },
   { type: "tool_execution_end", toolName: "structured_output", isError: false },
 ];
+
+test("structured_output success never overrides an existing runtime failure", async () => {
+  const runScenario = async (lane: "tool-shortcut" | "result-ready-grace"): Promise<SingleResult> => {
+    const spawnChildProcess = ((
+      _command: string,
+      _args: readonly string[],
+      spawnOptions: { env?: NodeJS.ProcessEnv },
+    ) => {
+      const handle = createFakeChild();
+      const outputPath = spawnOptions.env?.PI_TEAMMATE_STRUCTURED_OUTPUT_PATH;
+      if (lane === "result-ready-grace" && typeof outputPath !== "string") {
+        throw new Error("structured output path missing from child environment");
+      }
+      queueMicrotask(() => {
+        if (lane === "result-ready-grace") {
+          fs.writeFileSync(outputPath!, JSON.stringify({ value: lane }), "utf8");
+        }
+        handle.stdout.write(line({ type: "agent_start" }));
+        handle.stdout.write(line({ type: "turn_start" }));
+        handle.stdout.write(line({
+          type: "assistant",
+          message: {
+            role: "assistant",
+            content: [{
+              type: "toolCall",
+              name: "structured_output",
+              arguments: { value: lane },
+            }],
+          },
+        }));
+        if (lane === "tool-shortcut") {
+          handle.stdout.write(line({ type: "tool_execution_start", toolName: "structured_output" }));
+        }
+        handle.stdout.write(line({ type: "error", error: "Authentication failed: token expired" }));
+        if (lane === "tool-shortcut") {
+          handle.stdout.write(line({ type: "tool_execution_end", toolName: "structured_output", isError: false }));
+          handle.stdout.write(line({ type: "agent_end", willRetry: false }));
+          handle.stdout.write(line({ type: "agent_settled" }));
+        } else {
+          handle.stdout.write(line(resultReadyTurnEnd("schema result is ready")));
+        }
+      });
+      return handle.child;
+    }) as unknown as SpawnSeam;
+
+    return runSingleTeammate(
+      {
+        agent: "general",
+        task: "return structured output",
+        context: "fresh",
+        outputSchema: valueSchema,
+      },
+      { baseCwd: process.cwd(), spawnChildProcess, resultReadyGraceMs: 30 },
+    );
+  };
+
+  const keepAlive = setInterval(() => {}, 10);
+  try {
+    for (const lane of ["tool-shortcut", "result-ready-grace"] as const) {
+      const result = await runScenario(lane);
+      assert.equal(result.exitCode, 1, `${lane} published false success`);
+      assert.deepEqual(result.structuredOutput, { value: lane });
+      assert.ok(
+        result.messages.some((message) => /Authentication failed: token expired/.test(message.content)),
+        `${lane} lost the runtime failure diagnostic: ${JSON.stringify(result.messages)}`,
+      );
+    }
+  } finally {
+    clearInterval(keepAlive);
+  }
+});
 
 test("missing structured_output resumes the child once and accepts the resubmitted value", async () => {
   let handle: FakeChildHandle | undefined;

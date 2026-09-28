@@ -1,6 +1,11 @@
 import { existsSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { parse as parseYaml } from "yaml";
+import { normalizeGatewayConfig } from "../gateway/config.ts";
+import { gatewayConfigPath } from "../gateway/state-paths.ts";
 import { resolveOwnPackageJson, resolvePackageOrWorkspaceResource } from "../resources/maestro-package.ts";
 
 /** An optional install item surfaced by `/install`. Mirrors the `OptionalSkill` pattern. */
@@ -24,6 +29,7 @@ export interface ResolvedInstallItem extends InstallItem {
 }
 
 const AGENT_DIR = join(homedir(), ".pi", "agent");
+const optionalRequire = createRequire(import.meta.url);
 
 /** Built-in install registry. Ordered core → optional → external. */
 export const INSTALL_ITEMS: readonly InstallItem[] = [
@@ -46,6 +52,15 @@ export const INSTALL_ITEMS: readonly InstallItem[] = [
       "配置 teammate 模型路由。请参考文档和当前可用模型清单，交互式确认每个 taskType 的主模型与 fallback，写入 .pi/teammate-models.json。",
   },
   {
+    id: "computer-use",
+    title: "Computer Use 原生桌面能力",
+    description: "配置 Windows、macOS 和 Linux X11 的窗口、截图、鼠标、键盘与剪贴板 provider。",
+    docFile: "COMPUTER-USE-SETUP.md",
+    category: "optional",
+    promptIntro:
+      "配置 Computer Use 原生桌面能力。必须先向用户确认系统级安装和权限授予，再按文档探测当前平台；不要绕过 Wayland、macOS 隐私设置或 Windows UIA 依赖缺失的 fail-closed 语义。",
+  },
+  {
     id: "computer-use-weights",
     title: "Computer Use 视觉权重",
     description: "下载 OmniParser-v2 icon_detect 权重并转换为 ONNX，启用真实 UI 检测。",
@@ -62,6 +77,15 @@ export const INSTALL_ITEMS: readonly InstallItem[] = [
     category: "optional",
     promptIntro:
       "配置 self-evolve 自进化。按文档交互式确认启用、模式（dry-run/auto-deposit）、评审模型、captureMode（heuristic/hybrid），写入 .pi/self-evolve.json，最后验证采集与评审流程。",
+  },
+  {
+    id: "browser-bridge",
+    title: "浏览器扩展桥（显式 extension 通道）",
+    description: "安装 Chrome 扩展，为 browser 工具提供保留登录态的有限 extension adapter；需显式选择，不会自动接管或回退。",
+    docFile: "BROWSER-BRIDGE-SETUP.md",
+    category: "optional",
+    promptIntro:
+      "安装浏览器扩展桥。先用 browser status 启动并读取 pi 侧实际端口，再引导用户从 ~/.pi/browser-bridge.json 复制端口和 token、在 chrome://extensions 加载 optional/browser-bridge 目录，最后用 browser status 验证认证连接。extension 仅在 app.channel='extension' 时使用，断连不回退 managed。",
   },
   {
     id: "smart-search",
@@ -81,10 +105,106 @@ export const INSTALL_ITEMS: readonly InstallItem[] = [
     promptIntro:
       "配置 MCP 服务器。按文档交互式询问要注册的 server，写入配置后用 /mcp auth 完成 OAuth。",
   },
+  {
+    id: "openai-tunnel",
+    title: "OpenAI Secure MCP Tunnel（实验性）",
+    description: "配置 tunnel-client 发现（binaryPath/PATH/managed）和仅含环境变量名的 Gateway OpenAI tunnel 引用；可选 auto_install 启用固定版本+SHA256 校验的托管下载，绝不预配 tunnel。",
+    docFile: "OPENAI-TUNNEL-SETUP.md",
+    category: "external",
+    promptIntro:
+      "配置实验性的 OpenAI Secure MCP Tunnel。只在原生 ~/.pi/agent/gateway/config.yaml 中写环境变量名称，绝不写入或索取 secret 值；不得创建或预配 tunnel。client 解析顺序为 binaryPath → PATH → managed install；只有用户显式确认后才可写 auto_install: true 启用固定版本+SHA256 校验的托管下载，否则不得自动下载 tunnel-client。按文档验证外部 client、Gateway doctor/start/status，并保留显式 opt-in 语义。",
+  },
 ];
+
+function probeComputerUseStatus(): InstallStatus {
+  const nodeProviders = ["@nut-tree-fork/nut-js", "active-win", "screenshot-desktop"];
+  if (process.platform !== "linux") nodeProviders.push("node-window-manager");
+  const nodeReady = nodeProviders.filter((name) => {
+    try { optionalRequire.resolve(name); return true; } catch { return false; }
+  }).length;
+  if (nodeReady === 0) return "not-installed";
+  const bridgePath = resolvePackageOrWorkspaceResource(["optional", "computer-use-windows-bridge.py"], resolveOwnPackageJson());
+  if (process.platform === "win32") {
+    if (!bridgePath || !probePythonBridge(bridgePath)) return "partial";
+    return nodeReady === nodeProviders.length ? "installed" : "partial";
+  }
+  if (process.platform === "darwin") return nodeReady === nodeProviders.length ? "installed" : "partial";
+  if (process.platform === "linux") {
+    if ((process.env.XDG_SESSION_TYPE ?? "").toLowerCase() === "wayland" || process.env.WAYLAND_DISPLAY) return "partial";
+    return nodeReady === nodeProviders.length && probeExecutable("xdotool") ? "installed" : "partial";
+  }
+  return "partial";
+}
+
+function probePythonBridge(scriptPath: string): boolean {
+  try {
+    const executable = process.env.PI_COMPUTER_USE_PYTHON?.trim() || "python";
+    const result = spawnSync(executable, [scriptPath, "--action", "probe"], { encoding: "utf8", shell: false, windowsHide: true, timeout: 5_000, stdio: ["ignore", "pipe", "ignore"] });
+    if (result.status !== 0 || typeof result.stdout !== "string") return false;
+    const output = result.stdout.trim().split(/\r?\n/).filter(Boolean).at(-1);
+    return output ? (JSON.parse(output) as { ok?: unknown }).ok === true : false;
+  } catch {
+    return false;
+  }
+}
+
+function probeExecutable(executable: string): boolean {
+  try {
+    return spawnSync(executable, ["--version"], { encoding: "utf8", shell: false, windowsHide: true, timeout: 750, stdio: ["ignore", "ignore", "ignore"] }).status === 0;
+  } catch {
+    return false;
+  }
+}
+function probeOpenAiTunnelStatus(): InstallStatus {
+  const configPath = gatewayConfigPath();
+  if (!existsSync(configPath)) return "not-installed";
+  const raw = parseYaml(readFileSync(configPath, "utf8")) as unknown;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "unknown";
+  const tunnels = (raw as { tunnels?: unknown }).tunnels;
+  if (!tunnels || typeof tunnels !== "object" || Array.isArray(tunnels)
+    || !Object.prototype.hasOwnProperty.call(tunnels, "openai")) return "not-installed";
+
+  const openai = normalizeGatewayConfig(raw).tunnels.openai;
+  if (!openai.enabled) return "partial";
+  const tunnelId = process.env[openai.tunnelIdEnv]?.trim();
+  const runtimeKey = process.env[openai.runtimeKeyEnv]?.trim();
+  return tunnelId && runtimeKey ? "installed" : "partial";
+}
 
 function resolveDocPath(docFile: string): string | undefined {
   return resolvePackageOrWorkspaceResource(["optional", docFile], resolveOwnPackageJson());
+}
+
+interface BrowserBridgeConfig {
+  version?: unknown;
+  port?: unknown;
+  token?: unknown;
+}
+
+interface BrowserBridgeVerifiedMarker {
+  version?: unknown;
+  protocol?: unknown;
+  port?: unknown;
+  verifiedAt?: unknown;
+}
+
+function isValidBridgePort(value: unknown): value is number {
+  return Number.isInteger(value) && Number(value) > 0 && Number(value) <= 65_535;
+}
+
+function isValidBrowserBridgeConfig(value: BrowserBridgeConfig | null): boolean {
+  return value?.version === 1
+    && isValidBridgePort(value.port)
+    && typeof value.token === "string"
+    && /^[A-Za-z0-9_-]{32,}$/.test(value.token);
+}
+
+function isValidBrowserBridgeVerifiedMarker(value: BrowserBridgeVerifiedMarker | null): boolean {
+  return value?.version === 1
+    && (value.protocol === "first-frame-token-v1" || value.protocol === "challenge-hmac-sha256-v1")
+    && isValidBridgePort(value.port)
+    && typeof value.verifiedAt === "string"
+    && Number.isFinite(Date.parse(value.verifiedAt));
 }
 
 /** Probe an item's install status from its config files. */
@@ -114,6 +234,8 @@ export function probeInstallStatus(id: string): InstallStatus {
         const hasMappings = (mappings && typeof mappings === "object" && Object.keys(mappings ?? {}).length > 0) || profileMappings;
         return hasMappings ? "installed" : "partial";
       }
+      case "computer-use":
+        return probeComputerUseStatus();
       case "computer-use-weights": {
         const manifestPath = resolvePackageOrWorkspaceResource(["optional", "computer-use-manifest.json"], resolveOwnPackageJson());
         if (!manifestPath || !existsSync(manifestPath)) return "not-installed";
@@ -165,6 +287,21 @@ export function probeInstallStatus(id: string): InstallStatus {
         const hasMode = cfg.mode === "dry-run" || cfg.mode === "auto-deposit";
         return hasMode ? "installed" : "partial";
       }
+      case "browser-bridge": {
+        // Static install state is historical/configuration evidence only. The
+        // legacy port file merely proves that a server once bound; it never
+        // proves that an extension authenticated. Live state belongs solely to
+        // browser action=status.
+        const directory = process.env.PI_BROWSER_BRIDGE_DIR?.trim() || join(homedir(), ".pi");
+        const markerPath = join(directory, "browser-bridge.verified");
+        if (!existsSync(markerPath)) return "not-installed";
+        const marker = readJson(markerPath) as BrowserBridgeVerifiedMarker | null;
+        if (!isValidBrowserBridgeVerifiedMarker(marker)) return "partial";
+        const config = readJson(join(directory, "browser-bridge.json")) as BrowserBridgeConfig | null;
+        return isValidBrowserBridgeConfig(config) ? "installed" : "partial";
+      }
+      case "openai-tunnel":
+        return probeOpenAiTunnelStatus();
       default:
         return "unknown";
     }

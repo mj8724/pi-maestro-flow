@@ -162,6 +162,16 @@ export const guideRegistry: Array<{
     icon: 'send',
     category: 'core',
   },
+  {
+    slug: 'gateway-board',
+    file: 'gateway-board.md',
+    title: 'Gateway Board Shared Tasks',
+    description: 'Workspace-shared board: claims, transitions, and Session/Plan/Todo links over local IPC',
+    title_zh: 'Gateway Board 工作区共享任务',
+    description_zh: '工作区共享任务：认领、流转与 Session/Plan/Todo 链接，经本地 IPC 访问',
+    icon: 'pin',
+    category: 'core',
+  },
   // ─── Orchestration ─────────────────────────────────────────────────────────
   {
     slug: 'agents',
@@ -325,6 +335,16 @@ export const guideRegistry: Array<{
     title_zh: 'Compaction 容量管理',
     description_zh: '硬/软压缩阈值、Token 预留、链接阈值推导、去重',
     icon: 'gauge',
+    category: 'configuration',
+  },
+  {
+    slug: 'new-context',
+    file: 'new-context.md',
+    title: 'New Context & Compact History',
+    description: 'Deterministic same-session reset, current-session compact recovery, pressure guidance, and Todo handoff',
+    title_zh: 'New Context 与 Compact History',
+    description_zh: '同会话确定性重置、当前会话恢复历史、压力提示与 Todo 阶段交接',
+    icon: 'refresh-cw',
     category: 'configuration',
   },
   {

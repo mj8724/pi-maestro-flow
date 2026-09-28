@@ -7,7 +7,22 @@
 
 import { Type } from "typebox";
 import { MAX_ACCEPTANCE_COMMAND_CHARS } from "../tools/goal-verification.ts";
-import { TODO_UPDATE_FIELDS } from "../tools/todo-contract.ts";
+import {
+  TODO_ADVANCE_TRANSITIONS,
+  TODO_GET_FIELDS,
+  TODO_GET_DEFAULT_LIMIT,
+  TODO_GET_MAX_LIMIT,
+  TODO_LIST_DEFAULT_LIMIT,
+  TODO_LIST_MAX_LIMIT,
+  TODO_HANDOFF_FILE_VALUES,
+  TODO_MAX_HANDOFF_FILES,
+  TODO_MAX_HANDOFF_NEXT_STEPS,
+  TODO_MAX_HANDOFF_PATH_BYTES,
+  TODO_MAX_HANDOFF_TEXT_BYTES,
+  TODO_MAX_RESOURCE_URI_BYTES,
+  TODO_MAX_RESOURCE_URIS,
+  TODO_UPDATE_FIELDS,
+} from "../tools/todo-contract.ts";
 
 function StringEnum<T extends string[]>(values: [...T], description?: string) {
   return Type.Unsafe<T[number]>({
@@ -127,7 +142,7 @@ export const GoalToolParams = Type.Object({
   acceptance: Type.Optional(
     Type.Array(Type.String({ maxLength: MAX_ACCEPTANCE_COMMAND_CHARS }), {
       maxItems: 5,
-      description: `Acceptance commands (max 5, ${MAX_ACCEPTANCE_COMMAND_CHARS} characters each), configurable on create or update. During completion the extension reruns them and their exit status directly determines verification; without commands, completion uses the agent verifier.`,
+      description: `Acceptance commands (max 5, ${MAX_ACCEPTANCE_COMMAND_CHARS} characters each), configurable on create or update. During completion the extension reruns them from the workspace with the platform system shell, so commands must be focused and cross-platform; exit status directly determines verification; without commands, completion uses the agent verifier.`,
     }),
   ),
 }, { additionalProperties: false });
@@ -179,6 +194,60 @@ const TodoSkillBindingSchema = Type.Object({
   ),
 }, { additionalProperties: false });
 
+const TodoResourceUrisSchema = Type.Array(
+  Type.String({
+    minLength: 1,
+    maxLength: TODO_MAX_RESOURCE_URI_BYTES,
+    description: "Trimmed resource URI; runtime enforces the UTF-8 byte limit",
+  }),
+  {
+    maxItems: TODO_MAX_RESOURCE_URIS,
+    description: `Durable resource references (max ${TODO_MAX_RESOURCE_URIS}; ${TODO_MAX_RESOURCE_URI_BYTES} UTF-8 bytes each)`,
+  },
+);
+
+export function createTodoHandoffSchema(
+  description = "Durable next-step and task-relative file loading annotations; omitted children preserve existing values on update and empty arrays clear them",
+) {
+  return Type.Object({
+    nextSteps: Type.Optional(Type.Array(Type.String({
+      minLength: 1,
+      maxLength: TODO_MAX_HANDOFF_TEXT_BYTES,
+      description: "Ordered recommendations for the next phase; runtime enforces UTF-8 byte limits",
+    }), {
+      maxItems: TODO_MAX_HANDOFF_NEXT_STEPS,
+    })),
+    files: Type.Optional(Type.Array(Type.Object({
+      path: Type.String({
+        minLength: 1,
+        maxLength: TODO_MAX_HANDOFF_PATH_BYTES,
+        description: "Exact local file path or supported durable resource URI",
+      }),
+      value: StringEnum(
+        [...TODO_HANDOFF_FILE_VALUES],
+        "Loading value: required=needed for the next action; conditional=load only when 'when' applies; skip=no incremental value by default; unknown=relevance is not established",
+      ),
+      reason: Type.String({
+        minLength: 1,
+        maxLength: TODO_MAX_HANDOFF_TEXT_BYTES,
+        description: "Task-relative reason for the loading value",
+      }),
+      when: Type.Optional(Type.String({
+        minLength: 1,
+        maxLength: TODO_MAX_HANDOFF_TEXT_BYTES,
+        description: "Reload condition or smallest useful symbol/line range; required for conditional",
+      })),
+    }, { additionalProperties: false }), {
+      maxItems: TODO_MAX_HANDOFF_FILES,
+    })),
+  }, {
+    additionalProperties: false,
+    description,
+  });
+}
+
+export const TodoHandoffSchema = createTodoHandoffSchema();
+
 const TodoFilterSchema = Type.Object({
   status: Type.Optional(
     StringEnum(["pending", "in_progress", "completed", "blocked"]),
@@ -202,6 +271,8 @@ const TodoBatchTaskSchema = Type.Object({
   skills: Type.Optional(
     Type.Array(TodoSkillBindingSchema, { description: "Ordered Pi skill bindings; exactly one primary when present" }),
   ),
+  resourceUris: Type.Optional(TodoResourceUrisSchema),
+  handoff: Type.Optional(TodoHandoffSchema),
   assignee: Type.Optional(
     Type.String({ description: "Assignee selector; defaults to the calling actor" }),
   ),
@@ -218,6 +289,25 @@ const TodoBatchTaskSchema = Type.Object({
   ),
 }, { additionalProperties: false });
 
+const TodoBatchUpdateSchema = Type.Object({
+  id: Type.String({ minLength: 1, description: "Task ID to update" }),
+  subject: Type.Optional(Type.String({ minLength: 1, description: "Replacement task title" })),
+  description: Type.Optional(Type.String({ description: "Replacement description; empty clears it" })),
+  status: Type.Optional(StringEnum(["pending", "in_progress", "completed", "blocked"])),
+  blockedBy: Type.Optional(Type.Array(Type.String(), { description: "Replacement dependency task IDs" })),
+  context: Type.Optional(Type.String({ description: "Replacement context; empty clears it" })),
+  skills: Type.Optional(Type.Array(TodoSkillBindingSchema, { description: "Replacement ordered skill bindings; empty clears them" })),
+  summary: Type.Optional(Type.String({ description: "Replacement completion summary; empty clears it" })),
+  resourceUris: Type.Optional(TodoResourceUrisSchema),
+  handoff: Type.Optional(TodoHandoffSchema),
+  updateFields: Type.Optional(Type.Array(StringEnum([...TODO_UPDATE_FIELDS]), {
+    description: "Fields changed by this update; listed values must be present",
+    uniqueItems: true,
+  })),
+  assignee: Type.Optional(Type.String({ description: "Replacement assignee selector" })),
+  goalId: Type.Optional(Type.String({ description: "Replacement Goal quality gate; empty clears it" })),
+}, { additionalProperties: false });
+
 // The top level remains permissive for the legacy `skill` input normalized by todo.ts.
 export const TodoToolParams = Type.Object({
   action: StringEnum([
@@ -228,6 +318,7 @@ export const TodoToolParams = Type.Object({
     "delete",
     "clear",
     "next",
+    "advance",
   ]),
 
   subject: Type.Optional(
@@ -250,6 +341,8 @@ export const TodoToolParams = Type.Object({
       description: "Ordered Pi skill bindings. Omit when no skill is needed; on update, an empty array clears the stored skills",
     }),
   ),
+  resourceUris: Type.Optional(TodoResourceUrisSchema),
+  handoff: Type.Optional(TodoHandoffSchema),
   summary: Type.Optional(
     Type.String({ description: "Short completion summary carried into later todo steps" }),
   ),
@@ -266,12 +359,28 @@ export const TodoToolParams = Type.Object({
   tasks: Type.Optional(
     Type.Array(TodoBatchTaskSchema, {
       minItems: 1,
-      description: "Non-empty batch for create. Inside tasks[i].blockedBy, each integer N means tasks[N] in this same array and must satisfy 0 <= N < i. Cannot be combined with single-task fields (subject, description, blockedBy, assignee, context, skills, goalId)",
+      description: "Non-empty batch for create. Inside tasks[i].blockedBy, each integer N means tasks[N] in this same array and must satisfy 0 <= N < i. Cannot be combined with single-task fields (subject, description, blockedBy, assignee, context, skills, resourceUris, handoff, goalId)",
     }),
   ),
 
+  field: Type.Optional(StringEnum([...TODO_GET_FIELDS], "Get only: field to page; omit all read options for a bounded overview. Structured fields/all are JSON; text fields are raw text")),
+  offset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Get/list only: 0-based offset (get: Unicode code points; list: filtered task entries in creation order). Defaults to 0; get without field pages all" })),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: TODO_GET_MAX_LIMIT, description: `Get/list only: page size. Get: Unicode code points (default ${TODO_GET_DEFAULT_LIMIT}, max ${TODO_GET_MAX_LIMIT}); list: tasks (default ${TODO_LIST_DEFAULT_LIMIT}, max ${TODO_LIST_MAX_LIMIT}). Follow Continue for the rest` })),
   id: Type.Optional(
-    Type.String({ description: "Task ID (required for get/update/delete)" }),
+    Type.String({ description: "Task ID (required for get and single update/delete)" }),
+  ),
+  ids: Type.Optional(
+    Type.Array(Type.String({ minLength: 1 }), {
+      minItems: 1,
+      uniqueItems: true,
+      description: "Task IDs for atomic batch delete; cannot be combined with id",
+    }),
+  ),
+  updates: Type.Optional(
+    Type.Array(TodoBatchUpdateSchema, {
+      minItems: 1,
+      description: "Atomic batch updates; cannot be combined with id or top-level update fields",
+    }),
   ),
   filter: Type.Optional(TodoFilterSchema),
   planHandoffKey: Type.Optional(
@@ -280,4 +389,28 @@ export const TodoToolParams = Type.Object({
   goalId: Type.Optional(
     Type.String({ description: "Id of the Goal acting as this task's quality gate (bind sparingly, only for tasks with verifiable acceptance); empty string clears it on update" }),
   ),
+  transition: Type.Optional(
+    StringEnum([...TODO_ADVANCE_TRANSITIONS], "Request-only context transition. Completion-form advance supports keep_context or new_context; a single active update supports only new_context. It is never persisted in Todo state"),
+  ),
+}, {
+  allOf: [{
+    if: { required: ["field"] },
+    then: { properties: { action: { const: "get" } }, required: ["action"] },
+  }, {
+    if: { anyOf: [{ required: ["offset"] }, { required: ["limit"] }] },
+    then: { properties: { action: { enum: ["get", "list"] } }, required: ["action"] },
+  }, {
+    if: { properties: { action: { const: "list" } }, required: ["action"] },
+    then: { properties: { limit: { maximum: TODO_LIST_MAX_LIMIT } } },
+  }, {
+    if: { required: ["transition"] },
+    then: { properties: { action: { enum: ["advance", "update"] } }, required: ["action"] },
+  }, {
+    if: { properties: { action: { const: "update" } }, required: ["action", "transition"] },
+    then: {
+      properties: { transition: { const: "new_context" } },
+      required: ["id"],
+      not: { required: ["updates"] },
+    },
+  }],
 });

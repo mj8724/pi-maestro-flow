@@ -7,12 +7,14 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { logDiagnosticError, logDiagnosticWarn } from "../shared/diagnostic-log.ts";
+
 import { altKey } from "pi-maestro-settings-core/v1";
+import { registerForegroundDetach, setPersistentUi } from "../public/v1/foreground-detach.ts";
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
   ExtensionContext,
-  ExtensionUIContext,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
@@ -42,23 +44,8 @@ import {
   MONITOR_STATUS_KEY,
   MONITOR_DEFAULT_TIMEOUT_MS,
   MONITOR_DEFAULT_LINES,
-  createEngineState,
-  startEngine,
-  stopEngine,
-  addBinding,
-  removeBinding,
-  clearBindings,
-  formatEngineStatusBar,
-  buildAutoAnalysisPrompt,
-  buildCustomAnalysisPrompt,
-  parseAnalysisResult,
-  ENGINE_TICK_MS,
   type MonitorTargetSnapshot,
   type MonitorParams,
-  type MonitorEngineState,
-  type MonitorSupervisionMode,
-  type EngineAgentInfo,
-  type AnalysisResult,
 } from "./monitor.ts";
 import {
   createWorkspacePeerCommandConsumer,
@@ -66,8 +53,6 @@ import {
   discoverWorkspacePeers,
   resolveWorkspaceTarget,
   sendWorkspacePeerCommand,
-  SETTLED_RESULT_BYTES,
-  SETTLED_RESULT_MAX,
   type WorkspaceAgentSnapshot,
   type WorkspaceBackgroundJobSnapshot,
   type WorkspaceOwnerSnapshot,
@@ -139,7 +124,6 @@ import {
   type DecodedInputToken,
 } from "../tui/input-text.ts";
 import { showModelMappingOverlay } from "../tui/model-mapping-overlay.ts";
-import { showMonitorOverlay, type MonitorSessionRow } from "../tui/monitor-overlay.ts";
 import { tuiT } from "../tui/locale.ts";
 import type {
   Details,
@@ -149,6 +133,7 @@ import type {
   AgentRunPhase,
   ChildAgentCallSnapshot,
   ActiveAgent,
+  DeferredContextMessage,
   AgentStatus,
   AgentTerminalStatus,
   MessageEnvelope,
@@ -156,6 +141,8 @@ import type {
   SingleResult,
   StructuredResult,
   TeammateInteractionRecord,
+  TeammateResultPublicationResult,
+  TeammateResultPublicationWorkKind,
   TeammateResultPublishedEvent,
 } from "../shared/types.ts";
 import { isAgentStalled, projectAgentActivity } from "../shared/agent-status.ts";
@@ -207,7 +194,7 @@ import {
   getTeammatePermissionBroker,
   registerTeammateChildProxyCaller,
 } from "../runs/child-extensions.ts";
-import { setQuietMode } from "../quiet-state.ts";
+import { setQuietMode } from "pi-maestro-settings-core/ui";
 import { agentActiveMs, progressDurationMs } from "./teammate-helpers.ts";
 
 
@@ -241,6 +228,112 @@ export function terminalStatusForResult(
 
 export function resultIsError(result: SingleResult): boolean {
   return terminalStatusForResult(result) === "failed";
+}
+
+const DEFERRED_AGENT_CONTEXT_MAX_MESSAGES = 16;
+const DEFERRED_AGENT_CONTEXT_MAX_CHARS = 32_000;
+const DEFERRED_AGENT_CONTEXT_TRUNCATION = "\n[status context truncated]";
+
+function boundedDeferredContext(message: string, maxChars: number): string {
+  if (message.length <= maxChars) return message;
+  if (maxChars <= DEFERRED_AGENT_CONTEXT_TRUNCATION.length) {
+    return DEFERRED_AGENT_CONTEXT_TRUNCATION.slice(-maxChars);
+  }
+  return `${message.slice(0, maxChars - DEFERRED_AGENT_CONTEXT_TRUNCATION.length)}${DEFERRED_AGENT_CONTEXT_TRUNCATION}`;
+}
+
+function deferredContextMessageIds(message: DeferredContextMessage): string[] {
+  return [
+    ...(message.messageId === undefined ? [] : [message.messageId]),
+    ...(message.messageIds ?? []),
+  ];
+}
+
+function boundedDeferredContextMessages(
+  messages: readonly DeferredContextMessage[],
+): DeferredContextMessage[] {
+  let retained: DeferredContextMessage[];
+  if (messages.length <= DEFERRED_AGENT_CONTEXT_MAX_MESSAGES) {
+    retained = [...messages];
+  } else {
+    const recentCount = DEFERRED_AGENT_CONTEXT_MAX_MESSAGES - 1;
+    const collapsed = messages.slice(0, -recentCount);
+    const collapsedIds = [...new Set(collapsed.flatMap(deferredContextMessageIds))];
+    retained = [
+      {
+        content: `[${collapsed.length} older status update${collapsed.length === 1 ? "" : "s"} omitted]`,
+        ...(collapsedIds.length === 0 ? {} : { messageIds: collapsedIds }),
+      },
+      ...messages.slice(-recentCount),
+    ];
+  }
+  if (retained.length === 0) return [];
+  const perMessage = Math.floor(DEFERRED_AGENT_CONTEXT_MAX_CHARS / retained.length);
+  return retained.map((message) => ({
+    ...message,
+    content: boundedDeferredContext(message.content, perMessage),
+  }));
+}
+
+/** Hold status-only context without starting an otherwise empty agent turn. */
+export function deferAgentContextMessage(agent: ActiveAgent, content: string, messageId?: string): void {
+  agent.deferredContextMessages = boundedDeferredContextMessages([
+    ...(agent.deferredContextMessages ?? []),
+    { content, ...(messageId === undefined ? {} : { messageId }) },
+  ]);
+}
+
+/** Atomically reserve deferred context for one substantive delivery. */
+export function takeDeferredAgentContext(agent: ActiveAgent): DeferredContextMessage[] {
+  const pending = agent.deferredContextMessages ?? [];
+  agent.deferredContextMessages = undefined;
+  return pending;
+}
+
+/** Restore a failed delivery ahead of status messages that arrived meanwhile. */
+export function restoreDeferredAgentContext(
+  agent: ActiveAgent,
+  messages: readonly DeferredContextMessage[],
+): void {
+  if (messages.length === 0) return;
+  agent.deferredContextMessages = boundedDeferredContextMessages([
+    ...messages,
+    ...(agent.deferredContextMessages ?? []),
+  ]);
+}
+
+/** Attach one reserved status-context snapshot to a substantive delivery. */
+export function messageWithDeferredAgentContext(
+  context: readonly DeferredContextMessage[],
+  message: string,
+): string {
+  if (context.length === 0) return message;
+  return [
+    "[deferred teammate status context]",
+    context.map((entry) => entry.content).join("\n\n"),
+    "[current teammate message]",
+    message,
+  ].join("\n\n");
+}
+
+/** Empty successful follow-up turns update lifecycle state but need no model notification. */
+export function shouldPublishAdditionalTurn(
+  result: SingleResult,
+  knownWarnings?: Set<string>,
+): boolean {
+  if (terminalStatusForResult(result) !== "completed" || result.exitCode !== 0) return true;
+  if (result.structuredOutput !== undefined) return true;
+  let newWarning = false;
+  for (const warning of result.warnings ?? []) {
+    const normalized = warning.trim();
+    if (normalized.length === 0) continue;
+    if (!knownWarnings?.has(normalized)) newWarning = true;
+    knownWarnings?.add(normalized);
+  }
+  if (newWarning) return true;
+  return result.messages.some((message) =>
+    message.role !== "user" && message.content.trim().length > 0
+  );
 }
 
 export function aggregateTerminalStatus(results: readonly SingleResult[]): AgentTerminalStatus {
@@ -527,57 +620,78 @@ export function toStructuredResults(
   return entries.length > 0 ? entries : undefined;
 }
 
-/** Publish one consumable result and await durable work claimed by listeners. */
+/** Publish one consumable result and await work claimed by listeners. */
 export async function emitTeammateResultPublished(
   pi: ExtensionAPI,
   result: SingleResult,
   originCwd: string,
-): Promise<void> {
+): Promise<TeammateResultPublicationResult> {
   const projected = toStructuredResults([result], originCwd)?.[0];
-  if (!projected) return;
+  if (!projected) {
+    const captureError = new Error(
+      `Canonical teammate result ${result.correlationId} has no persistable output projection.`,
+    );
+    return { resourceAcknowledged: false, observerErrors: [], captureError };
+  }
 
-  const pending: Promise<unknown>[] = [];
-  const canonicalResource = `agent://${result.correlationId}`;
+  const pending: Array<{ promise: Promise<unknown>; kind: TeammateResultPublicationWorkKind }> = [];
+  const canonicalResource = `agent://${result.publicationId ?? result.correlationId}`;
   let acknowledgedResource: string | undefined;
   const event: TeammateResultPublishedEvent = {
     result: projected,
-    waitUntil(promise) {
-      pending.push(Promise.resolve(promise));
+    waitUntil(promise, options) {
+      pending.push({
+        promise: Promise.resolve(promise),
+        kind: options?.kind === "canonical" ? "canonical" : "observer",
+      });
     },
     acknowledgeResource(uri) {
       if (uri === canonicalResource) acknowledgedResource = uri;
     },
   };
-  let emissionError: unknown;
+  const observerErrors: unknown[] = [];
   try {
     pi.events.emit(TEAMMATE_RESULT_PUBLISHED_EVENT, event);
   } catch (error) {
-    emissionError = error;
+    // EventBus emission failures are observer failures. The canonical listener
+    // may have claimed and committed work before an unrelated listener threw.
+    observerErrors.push(error);
   }
 
-  const outcomes = await Promise.allSettled(pending);
-  for (const outcome of outcomes) {
-    if (outcome.status === "rejected") {
-      console.warn(
-        `[pi-maestro-teammate] result publication observer failed for ${result.correlationId}: `
-        + `${outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason)}`,
-      );
-    }
+  const outcomes = await Promise.allSettled(pending.map((entry) => entry.promise));
+  let captureError: unknown;
+  for (const [index, outcome] of outcomes.entries()) {
+    if (outcome.status !== "rejected") continue;
+    const claimed = pending[index];
+    if (claimed?.kind === "canonical" && captureError === undefined) captureError = outcome.reason;
+    else observerErrors.push(outcome.reason);
   }
-  if (emissionError !== undefined) throw emissionError;
-  if (
-    result.publicationId
+  const canonicalWorkClaimed = pending.some((entry) => entry.kind === "canonical");
+  const resourceAcknowledged = canonicalWorkClaimed
     && acknowledgedResource === canonicalResource
-    && outcomes.every((outcome) => outcome.status === "fulfilled")
-  ) {
+    && captureError === undefined;
+  if (!resourceAcknowledged && captureError === undefined) {
+    captureError = new Error(
+      `Canonical teammate result ${result.correlationId} was not acknowledged by a durable capture listener.`,
+    );
+  }
+  if (resourceAcknowledged && result.publicationId) {
     rememberAcknowledgedPublication(result.publicationId);
   }
+  for (const error of observerErrors) {
+    logDiagnosticWarn(
+      `[pi-maestro-teammate] result publication observer failed for ${result.correlationId}: `
+      + `${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  return { resourceAcknowledged, observerErrors, ...(captureError === undefined ? {} : { captureError }) };
 }
 
 /** Replace the retained turn value; undefined intentionally clears stale data. */
 export function setAgentStructuredOutput(agent: ActiveAgent, output: unknown): void {
   agent.structuredOutput = output === undefined ? undefined : structuredClone(output);
 }
+
 
 export type TeammateRuntimeOptions = Pick<
   RunTeammateOptions,
@@ -595,8 +709,8 @@ export function buildTeammateToolDescription(
   // Nested contexts (child agents) do not need the per-cwd routing table —
   // execution is proxied to the parent root process, which owns routing.
   const modelRoutingSection = nested
-    ? "Model routing inherits the parent agent's resolved model; pass an explicit model id only when the user requests a specific provider. An id outside the catalog fails fast at dispatch with \"Unknown teammate model specifier\"."
-    : `When neither the top-level model nor a task-level model is set, teammates inherit the main session's current model by default — but only if that model is present in this catalog (otherwise inheritance is skipped and the child uses its own default). Configured task-type/role mappings, then the agent frontmatter model, take precedence over main-session inheritance when present; with none set, the child uses its own default plus the authenticated catalog as implicit fallback. An explicit model id that is not in the current catalog fails fast at dispatch with "Unknown teammate model specifier".
+    ? "Without an explicit model or taskType, model routing uses the selected role's model configuration before inheriting the parent agent's resolved model. Pass taskType only when the dispatch actively selects that route, and pass an explicit model id only when the user requests a specific provider. An id outside the catalog fails fast at dispatch with \"Unknown teammate model specifier\"."
+    : `When neither the top-level model nor a task-level model is set, an explicitly supplied taskType mapping takes precedence over the selected role's mapping and frontmatter model. Without an explicit taskType, no role or prompt inference assigns one: routing uses the selected role's model configuration before inheriting the main session's current model. Inheritance applies only when that model is present in this catalog; otherwise the child uses its own default plus the authenticated catalog as implicit fallback. An explicit model id that is not in the current catalog fails fast at dispatch with "Unknown teammate model specifier".
 
 Configured task-type model routing for ${cwd}:
 ${formatModelRoutingConfig(cwd, discoverAgents(cwd))}`;
@@ -629,17 +743,18 @@ export const LOCAL_TEAMMATE_LIST_GUIDELINES = [
   'Use teammate-list with view="roles" when an available builtin, project, or user-defined agent name is needed; use active/named/all for local running work.',
 ];
 
-export const TEAMMATE_SEND_DESCRIPTION = `Send a typed message to a running or sleeping teammate agent, addressed by name, @name, displayed name#correlation-id-prefix, correlation ID (or prefix), or a cross-session target such as owner:<ownerId> for a window or owner:<ownerId>:<correlationId> for a remote agent. Cross-session targets do not require Monitor mode to send: discovering windows (and their agent correlation IDs) through teammate-list view=windows does, and an incoming workspace message carries its sender address, which is a valid reply target.
+export const TEAMMATE_SEND_DESCRIPTION = `Send a typed message to a running or sleeping teammate agent, addressed by name, @name, displayed name#correlation-id-prefix, correlation ID (or prefix), or a cross-session target such as owner:<ownerId> for a window or owner:<ownerId>:<correlationId> for a remote agent. A child agent may address its dispatching root session as root or @root. Cross-session targets do not require Monitor mode to send: discovering windows (and their agent correlation IDs) through teammate-list view=windows does, and an incoming workspace message carries its sender address, which is a valid reply target.
 
-Modes: "steer" | "follow_up" (default) | "abort". Steer requests cancellation of the active agent turn and, after cancellation is acknowledged, delivers the message as the replacement or next prompt; it is never inserted into the middle of a running tool call. Use it only when the target must see a correction or constraint before the active turn completes. Follow_up does not interrupt and is consumed only when the target AgentSession would otherwise stop: the active model response plus every tool call, continuation, native retry, and compaction in that turn must finish first. A tool returning is not a delivery boundary; earlier queued input is consumed first, and a session that never reaches its stop point can delay follow_up indefinitely. An unacknowledged steer degrades to queued follow_up. Cross-session targets support only "steer" and "follow_up".
+Modes: "steer" (default) | "follow_up" | "interrupt" | "abort". Steer does NOT interrupt: it is queued on the target AgentSession steer queue and injected at the turn boundary (after the current model response and any tool calls finish); multiple steers can be queued and, with steeringMode "all", co-injected into one assistant turn. Interrupt requests cancellation of the active agent turn and, after cancellation is acknowledged, delivers the message as the replacement or next prompt; it is never inserted into the middle of a running tool call, and a second interrupt while one is pending is rejected. Omit mode only when interruption is NOT intended (steer/follow_up); use interrupt when the target must see a correction before active work continues. Follow_up does not interrupt and must be selected explicitly when the target should finish its current turn first; it is consumed only when the target AgentSession would otherwise stop: the active model response plus every tool call, continuation, native retry, and compaction in that turn must finish first. A tool returning is not a delivery boundary; earlier queued input is consumed first, and a session that never reaches its stop point can delay follow_up indefinitely. An unacknowledged interrupt degrades to queued follow_up. Abort terminates the agent. Cross-session targets support only "steer" and "follow_up" (interrupt/abort are local-only).
 
-Cross-session kinds: "coordination" (default, execution constraints only), "request" (a peer request without human authorization), "status" (informational and always queued), or "supervision" (safety/lifecycle constraints). The kind does not alter local-agent direct-message behavior. A queued or accepted cross-session receipt confirms enqueueing only, not that the target model consumed the message; do not resend it without new evidence.`;
-export const TEAMMATE_SEND_SNIPPET = "Send a typed coordination, request, status, or supervision message to a teammate target.";
+Message kinds: "coordination" (default, execution constraints only), "request" (a peer request without human authorization), or "supervision" (safety/lifecycle constraints). Informational status is reserved for trusted host telemetry and is not model-selectable. A queued or accepted cross-session receipt confirms enqueueing only, not that the target model consumed the message; do not resend it without new evidence.`;
+export const TEAMMATE_SEND_SNIPPET = "Send a typed coordination, request, or supervision message to a teammate target.";
 export const TEAMMATE_SEND_GUIDELINES = [
-  "Use teammate-send only for new information, a correction, an explicitly requested response, a safety/lifecycle constraint, or termination; use steer only when the target must see it before the active turn completes, follow_up when current work must not be interrupted, and abort only to terminate work.",
+  "Use teammate-send only for new information, a correction, an explicitly requested response, a safety/lifecycle constraint, or termination. Omitted mode defaults to steer (queued, non-interrupting); pass interrupt when the target must see a correction before active work continues, follow_up when current work must not be interrupted and the message should wait until the session would otherwise stop, and abort only to terminate work.",
   "follow_up is consumed only when the target AgentSession would otherwise stop. A tool returning is not a delivery boundary: the active model response, all tool calls and continuations, native retries, compaction, and earlier queued input finish first.",
+  "Use root or @root from a child agent to report findings to the dispatching root session only when the dispatch prompt names an explicit reply target; batch all findings into that single teammate-send result instead of streaming them one at a time. Routine intermediate findings belong in your final result, not in incremental steer messages. Informational status is a trusted host-only channel; model-originated legacy status is treated as coordination.",
   "Do not send routine acknowledgements or status pings. A queued or accepted receipt means persisted or enqueued, not consumed by the target model; never resend that message unless new evidence requires a correction.",
-  "For cross-session messages, use kind=coordination for execution constraints, request for work the peer must evaluate, status for explicitly requested information only, and supervision for safety/lifecycle constraints. Internal messages never replace the human user's active objective.",
+  "For cross-session messages, use kind=coordination for execution constraints, request for work the peer must evaluate, and supervision for safety/lifecycle constraints. Internal messages never replace the human user's active objective.",
   "For another Pi window, teammate-list view=windows (Monitor mode only) provides targets (owner:<ownerId> for the window or owner:<ownerId>:<correlationId> for one of its agents); use the correlation ID shown by the listing consistently across teammate-send, observe, and resource.",
   'To verify delivery or read the message later, use teammate-list with view="inbox"; persisted messages stay readable after the target window is closed.',
 ];
@@ -675,37 +790,47 @@ export const TEAMMATE_WAIT_GUIDELINES = [
   "Treat result-ready as a usable teammate result; do not continue waiting only for agent_end lifecycle confirmation.",
 ];
 
-export const LOCAL_OBSERVE_DESCRIPTION = `Observe local teammate and background Bash targets through one status/wait/watch interface.
+export const LOCAL_OBSERVE_DESCRIPTION = `Observe local teammate and background Bash targets through one status/diagnose/wait/watch interface.
 
 - "status": one-shot snapshot of every target
+- "diagnose": one-shot canonical runtime diagnosis for supported teammate targets; it does not wait
 - "wait": block on an all/any/count barrier with one request-level timeout
 - "watch": poll targets until a bounded timeout and return status transitions
 - view="turns" with status lists local teammate session turns
 
 Targets use { kind, id }, where the supported local kinds are "teammate" and "bash_bg". Use detail=full only when recent output or a settled result is required.`;
-export const LOCAL_OBSERVE_SNIPPET = "Observe, wait for, or watch local teammate and background Bash targets.";
+export const LOCAL_OBSERVE_SNIPPET = "Observe, diagnose, wait for, or watch local teammate and background Bash targets.";
 export const LOCAL_OBSERVE_GUIDELINES = [
   "Use observe for mixed or multi-target local status and waits; use one bounded wait instead of polling status.",
+  "Use action=diagnose for a one-shot teammate runtime diagnosis; it is not a wait.",
   "Use action=watch only with a bounded timeoutMs, and action=wait until=completed only when full termination is required.",
   "Use detail=full only when recent output is required; summary is the compact default.",
   "Use view=turns with action=status to inspect a local teammate session history.",
 ];
 
-export const OBSERVE_DESCRIPTION = `Observe mixed teammate and background Bash targets through one status/wait/watch interface.
+export const OBSERVE_DESCRIPTION = `Observe mixed teammate and background Bash targets through one status/diagnose/wait/watch interface.
 
 - "status": one-shot snapshot of every target
+- "diagnose": one-shot canonical runtime diagnosis for supported teammate targets; it does not wait
 - "wait": block on an all/any/count barrier with one request-level timeout; set until="completed" to block until agents fully terminate instead of first result
 - "watch": poll every target until the bounded timeoutMs you provide, returning the full status-transition timeline (richer than status, no barrier required); omitted timeoutMs defaults to 600000 (10 minutes)
 - view="turns" (status only): list the target's session turn history instead of the live snapshot; add turn=<n> to expand one 1-based turn into its messages, tool calls, and results
+- view="session" (workspace/remote status/watch): inspect sanitized root-session or remote-run progress (assistant text, tool-status, and lifecycle activity); target.cursor continues after a prior page
+- view="todos" (workspace status/watch): inspect sanitized Todo projections from the worker root session; summary reports counts, while detail=full or tail includes structured items and rendered rows
 
-Targets use { kind, id }, where kind is currently "teammate" or "bash_bg". Use detail=full (or tail) to include a settled teammate's captured result — including the structured_output value for schema tasks. kind="workspace" accepts owner:<ownerId> or a window name and returns the peer snapshot (view="turns" lists its agent runs, snapshot-limited because peers do not publish full transcripts). Persisted cross-window message bodies are not published by peers; read them with teammate-list view="inbox". Legacy teammate observation tools remain available internally but are hidden from the default LLM tool catalog.`;
-export const OBSERVE_SNIPPET = "Observe, wait for, or watch mixed teammate and background Bash targets; view='turns' lists session turn history.";
+Targets use { kind, id, cursor? }, where kind is currently "teammate", "bash_bg", "workspace", or "remote". Use detail=full (or tail) to include a settled teammate's captured result — including the structured_output value for schema tasks. kind="workspace" accepts owner:<ownerId> or a window name and returns the peer snapshot: view="turns" groups the peer's published root-session progress into turns (assistant text, tool calls, and tool results) with turn=<n> expansion, falling back to the bounded agent run list when the peer published no session progress; view="session" is the cursor-paginated stream view of the same progress; view="todos" reports the peer's bounded, sanitized worker-root Todo projection (summary counts only; detail=full or tail includes Todo rows). kind="remote" accepts a remote:<runId> id returned by remote-worker and returns the owned remote/ACP run: view="turns" groups the run's retained driver events (assistant text, tool calls/results, usage) into turns with turn=<n> expansion, and view="session" cursor-paginates the same event ring. Persisted cross-window message bodies are not published by peers; read them with teammate-list view="inbox". Legacy teammate observation tools remain available internally but are hidden from the default LLM tool catalog.`;
+export const OBSERVE_SNIPPET = "Observe, diagnose, wait for, or watch mixed teammate and background Bash targets; view='turns' lists history and view='todos' shows workspace Todo projections.";
 export const OBSERVE_GUIDELINES = [
   "Use observe for mixed or multi-target status and waits; use one bounded wait instead of polling status.",
+  "Use action=diagnose for a one-shot canonical runtime diagnosis on supported teammate targets; it is not a wait. The workspace projection does not add diagnosis; use status/session/todos for workspace supervision.",
   "Use action=watch to follow status transitions over time; always pass a bounded timeoutMs — omitted defaults to 600000 (10 minutes). Use action=wait until=completed to block until agents fully terminate.",
   "Use detail=full only when recent output is required; summary is the compact default. detail=full includes a settled agent's captured result and structured_output value.",
   "Use view=turns with action=status to read a session's history: list all turns first, then repeat with turn=<n> to expand one turn. view=turns is not supported by wait or watch.",
-  "For a workspace window use kind=workspace with owner:<ownerId> or its window name; its turn history is snapshot-limited to the agent runs the peer publishes.",
+  "For a workspace window or remote run, use view=session with status or watch to inspect its sanitized progress. Reuse the returned nextCursor as target.cursor for incremental reads; a gap means older bounded events were evicted.",
+  "For a workspace window, use view=todos with status or watch to inspect its worker-root Todo projection. summary reports total/active/bound counts; detail=full or tail includes the sanitized structured Todo items and rendered rows.",
+  "Workspace session lifecycle events are telemetry only: agent_settled does not prove business-work completion.",
+  "For a workspace window use kind=workspace with owner:<ownerId> or its window name; view=turns groups the peer's published root-session progress into turns (assistant text, tool calls, tool results) with turn=<n> expansion. The ring is bounded to the last few events, so older turns may be evicted; use view=session for the full cursor-paginated stream. When the peer published no session progress, view=turns falls back to the bounded agent run list.",
+  "For a remote/ACP run use kind=remote with the remote:<runId> id from remote-worker; view=turns groups the run's retained driver events (assistant text, tool calls/results, usage) into turns with turn=<n> expansion, and view=session cursor-paginates the same event ring. The ring is bounded; ACP carries no turn_start/turn_end, so turns open at each assistant text segment.",
   'For persisted cross-window message bodies, use teammate-list with view="inbox".',
 ];
 
@@ -771,81 +896,7 @@ export function backgroundWaitGuidance(correlationId: string): string {
  */
 export const FOREGROUND_DETACH_HINT = `${altKey("B")} detaches a foreground call to background.`;
 
-/**
- * One session-scoped Alt+B listener dispatches to the oldest active foreground
- * owner. This makes nested calls detach layer by layer from the outermost call
- * instead of relying on TUI listener registration order.
- */
-type ForegroundDetachOwner = {
-  active: boolean;
-  detach(): void;
-};
-
-let persistentUi: ExtensionUIContext | undefined;
-let persistentUiUnsubscribe: (() => void) | undefined;
-const foregroundDetachOwners: ForegroundDetachOwner[] = [];
-
-function uninstallForegroundDetachListener(): void {
-  const unsubscribe = persistentUiUnsubscribe;
-  persistentUiUnsubscribe = undefined;
-  unsubscribe?.();
-}
-
-function installForegroundDetachListener(): void {
-  if (!persistentUi || persistentUiUnsubscribe || foregroundDetachOwners.length === 0) return;
-  persistentUiUnsubscribe = persistentUi.onTerminalInput((data: string) => {
-    if (data !== "\x1bb") return undefined;
-    const owner = foregroundDetachOwners.shift();
-    if (!owner) return undefined;
-    owner.active = false;
-    if (foregroundDetachOwners.length === 0) uninstallForegroundDetachListener();
-    owner.detach();
-    return { consume: true };
-  });
-}
-
-export function setPersistentUi(
-  ui: ExtensionUIContext | undefined,
-  resetOwners = false,
-): void {
-  if (persistentUi !== ui || resetOwners) {
-    uninstallForegroundDetachListener();
-    persistentUi = ui;
-  }
-  if (!ui || resetOwners) {
-    for (const owner of foregroundDetachOwners) owner.active = false;
-    foregroundDetachOwners.length = 0;
-    if (!ui) return;
-  }
-  installForegroundDetachListener();
-}
-
-/** Registers one foreground owner; unregister is idempotent on every race path. */
-export function registerForegroundDetach(
-  detach: () => void,
-  ui?: ExtensionUIContext,
-): () => void {
-  if (ui) setPersistentUi(ui);
-  const owner: ForegroundDetachOwner = { active: true, detach };
-  foregroundDetachOwners.push(owner);
-  try {
-    installForegroundDetachListener();
-  } catch (error) {
-    owner.active = false;
-    const index = foregroundDetachOwners.indexOf(owner);
-    if (index >= 0) foregroundDetachOwners.splice(index, 1);
-    if (foregroundDetachOwners.length === 0) uninstallForegroundDetachListener();
-    throw error;
-  }
-
-  return () => {
-    if (!owner.active) return;
-    owner.active = false;
-    const index = foregroundDetachOwners.indexOf(owner);
-    if (index >= 0) foregroundDetachOwners.splice(index, 1);
-    if (foregroundDetachOwners.length === 0) uninstallForegroundDetachListener();
-  };
-}
+export { registerForegroundDetach, setPersistentUi };
 
 export function foregroundWaitWindowMs(
   tasks: ReadonlyArray<{ timeoutMs?: number }>,
@@ -960,10 +1011,18 @@ export const TEAMMATE_INTERACTION_TIMEOUT_MS = 5 * 60_000;
  */
 export const TEAMMATE_INTERACTION_QUEUE_LIMIT = 16;
 
+function positiveIntegerEnvironment(name: string, fallback: number, minimum = 1): number {
+  const parsed = Number.parseInt(process.env[name] ?? "", 10);
+  return Number.isFinite(parsed) && parsed >= minimum ? parsed : fallback;
+}
+
 export const WAKEABLE_AGENT_BUDGET = Object.freeze({
-  maxSleepingAgents: 12,
-  anonymousTtlMs: 15 * 60_000,
-  namedTtlMs: 60 * 60_000,
+  // Sleeping agents retain a full Pi runtime. Keep the default small so a
+  // completed search fan-out cannot leave enough resident runtimes to pressure
+  // Windows; checkpoints still allow cold resume after eviction.
+  maxSleepingAgents: positiveIntegerEnvironment("PI_TEAMMATE_MAX_SLEEPING_AGENTS", 4),
+  anonymousTtlMs: positiveIntegerEnvironment("PI_TEAMMATE_ANONYMOUS_SLEEP_TTL_MS", 2 * 60_000, 1_000),
+  namedTtlMs: positiveIntegerEnvironment("PI_TEAMMATE_NAMED_SLEEP_TTL_MS", 10 * 60_000, 1_000),
 });
 
 export const AGENT_WIDGET_IDLE_HIDE_MS = 60_000;
@@ -999,7 +1058,6 @@ export function buildWorkspaceOwnerState(
 ): WorkspaceOwnerState {
   const agents: WorkspaceAgentSnapshot[] = [];
   const settledById = new Map<string, WorkspaceSettledSnapshot>();
-  const resultCandidates: Array<{ correlationId: string; settledAt: number; result: string }> = [];
   for (const agent of state.activeRuns.values()) {
     const summary = agent.lastResult?.split("\n", 1)[0]
       ?? [...agent.outputLog].reverse().find((line) => typeof line === "string" && line.trim().length > 0);
@@ -1013,9 +1071,6 @@ export function buildWorkspaceOwnerState(
         settledAt,
         ...(summary ? { summary: truncateUtf8Tail(summary, 8_192) } : {}),
       });
-      if (agent.lastResult) {
-        resultCandidates.push({ correlationId: agent.correlationId, settledAt, result: agent.lastResult });
-      }
       continue;
     }
     agents.push({
@@ -1038,6 +1093,18 @@ export function buildWorkspaceOwnerState(
     });
   }
   for (const record of state.recentlySettled?.values() ?? []) {
+    const currentProjection = state.currentWorkspaceId && state.currentSessionId && state.currentSourceId && state.sessionGeneration
+      ? {
+        workspaceId: state.currentWorkspaceId,
+        sessionId: state.currentSessionId,
+        sourceId: state.currentSourceId,
+        generation: state.sessionGeneration,
+      }
+      : undefined;
+    if (currentProjection && (record.workspaceId !== currentProjection.workspaceId
+      || record.sessionId !== currentProjection.sessionId
+      || record.sourceId !== currentProjection.sourceId
+      || record.sessionGeneration !== currentProjection.generation)) continue;
     if (agents.some((agent) => agent.correlationId === record.correlationId)) continue;
     settledById.set(record.correlationId, {
       correlationId: record.correlationId,
@@ -1047,18 +1114,6 @@ export function buildWorkspaceOwnerState(
       settledAt: record.settledAt,
       ...(record.lastResult ? { summary: truncateUtf8Tail(record.lastResult.split("\n", 1)[0], 8_192) } : {}),
     });
-    if (record.lastResult) {
-      resultCandidates.push({ correlationId: record.correlationId, settledAt: record.settledAt, result: record.lastResult });
-    }
-  }
-  // Bound the result bodies: most recent SETTLED_RESULT_MAX records, each
-  // truncated to SETTLED_RESULT_BYTES (byte-based) so a CJK-heavy payload
-  // cannot push the owner snapshot past MAX_OWNER_FILE_BYTES.
-  for (const candidate of resultCandidates
-    .sort((left, right) => right.settledAt - left.settledAt)
-    .slice(0, SETTLED_RESULT_MAX)) {
-    const record = settledById.get(candidate.correlationId);
-    if (record) settledById.set(candidate.correlationId, { ...record, result: truncateUtf8Tail(candidate.result, SETTLED_RESULT_BYTES) });
   }
   return {
     agents,
@@ -1180,6 +1235,7 @@ export interface ProgressFlushGate {
 export function createProgressFlushGate(
   onFlush: () => void,
   intervalMs = 300,
+  ownsGeneration: () => boolean = () => true,
 ): ProgressFlushGate {
   let dirty = false;
   let lastFlushAt = Number.NEGATIVE_INFINITY;
@@ -1193,10 +1249,12 @@ export function createProgressFlushGate(
     cancelTimer();
     if (!dirty) return;
     dirty = false;
+    if (!ownsGeneration()) return;
     lastFlushAt = Date.now();
     onFlush();
   };
   const mark = (terminal = false) => {
+    if (!ownsGeneration()) return;
     dirty = true;
     if (terminal || Date.now() - lastFlushAt >= intervalMs) {
       flush();
@@ -1207,7 +1265,14 @@ export function createProgressFlushGate(
       timer.unref?.();
     }
   };
-  return { mark, flush, dispose: cancelTimer };
+  return {
+    mark,
+    flush,
+    dispose() {
+      dirty = false;
+      cancelTimer();
+    },
+  };
 }
 
 export function flushProgressBatch<T>(
@@ -1408,6 +1473,7 @@ export function emitTeammateStarted(
     correlationId: agent.correlationId,
     agent: agent.agent,
     name: agent.name,
+    ...(agent.task ? { task: agent.task } : {}),
     spawnedBy: agent.spawnedBy,
     startedAt: agent.startedAt,
     lastActivityAt: agent.lastActivityAt,
@@ -1416,6 +1482,8 @@ export function emitTeammateStarted(
     status: agent.status,
     activity: projectAgentActivity(agent),
     ...(agent.phase ? { phase: agent.phase } : {}),
+    ...(agent.runtime ? { runtime: agent.runtime } : {}),
+    ...(agent.turn ? { turn: agent.turn } : {}),
     ...(agent.lastOutcome ? { lastOutcome: { ...agent.lastOutcome } } : {}),
     ...(agent.todos && agent.todos.length > 0 ? { todos: [...agent.todos], todo: agent.todos[0] } : {}),
   });
@@ -1505,6 +1573,7 @@ export function wakeSleepingAgent(
   pi: ExtensionAPI,
   agent: ActiveAgent,
   now = Date.now(),
+  projection?: import("../shared/types.ts").SessionProjectionIdentity,
 ): boolean {
   if (agent.status !== "sleeping") return false;
   agent.status = "running";
@@ -1514,7 +1583,7 @@ export function wakeSleepingAgent(
     agent.sleptAt = undefined;
   }
   agent.lastActivityAt = now;
-  emitTeammateStarted(pi, agent);
+  emitTeammateStarted(pi, agent, projection ? { projection } : {});
   return true;
 }
 
@@ -1863,8 +1932,12 @@ export function renderAgentStatusWidget(
   agents: ActiveAgent[],
   width: number,
   theme: AgentWidgetTheme,
+  height?: number,
 ): string[] {
-  const safeWidth = Math.max(1, width);
+  const viewportWidth = Math.max(1, width);
+  // Keep the last terminal column empty so live row updates cannot trigger
+  // auto-wrap and move the differential renderer's hardware cursor.
+  const safeWidth = Math.max(1, viewportWidth - 1);
   const activityOrder = (a: AgentWidgetRow, b: AgentWidgetRow): number =>
     b.lastActivityAt - a.lastActivityAt || a.correlationId.localeCompare(b.correlationId);
   const unorderedRows = agentWidgetRows(agents);
@@ -1895,7 +1968,15 @@ export function renderAgentStatusWidget(
   for (const row of [...unorderedRows].sort(activityOrder)) append(row);
   if (rows.length === 0) return [];
 
-  const maxVisible = safeWidth < 20 ? 3 : safeWidth < 40 ? 4 : 6;
+  const legacyMaxVisible = viewportWidth < 20 ? 3 : viewportWidth < 40 ? 4 : 6;
+  const widgetRows = widgetRowBudget(height);
+  const detailRows = widgetRows === undefined
+    ? undefined
+    : Math.max(1, widgetRows - (viewportWidth < 20 ? 0 : 1));
+  const selectionCapacity = detailRows ?? legacyMaxVisible;
+  const maxVisible = detailRows !== undefined && rows.length > selectionCapacity
+    ? Math.max(1, selectionCapacity - 1)
+    : selectionCapacity;
   const selected = new Set<string>();
   const liveEdge = rows.find((row) => LIVE_AGENT_STATUSES.has(row.status));
   if (liveEdge) selected.add(liveEdge.correlationId);
@@ -1918,7 +1999,7 @@ export function renderAgentStatusWidget(
     return theme.fg("dim", "□");
   };
 
-  if (safeWidth < 20) {
+  if (viewportWidth < 20) {
     const compact = visible.map((row) => truncateToWidth(
       `${icon(row)} @${row.label} ${row.action}`,
       safeWidth,
@@ -1995,8 +2076,8 @@ export function renderAgentStatusWidget(
         : "",
     ].filter(Boolean).join(" · ");
     const relationshipText = relationship ? ` · ${relationship}` : "";
-    const agentText = safeWidth < 40 ? "" : ` ${theme.fg("muted", row.agent)}`;
-    const rowContent = safeWidth < 40
+    const agentText = viewportWidth < 40 ? "" : ` ${theme.fg("muted", row.agent)}`;
+    const rowContent = viewportWidth < 40
       ? `${theme.fg("accent", `@${row.label}`)} · ${state} · ${theme.fg("dim", duration)}`
       : `${theme.fg("accent", `@${row.label}`)}${agentText} · ${theme.fg("dim", metrics)} · ${state}${theme.fg("dim", relationshipText)}`;
     lines.push(truncateToWidth(
@@ -2009,6 +2090,11 @@ export function renderAgentStatusWidget(
     lines.push(truncateToWidth(theme.fg("dim", tuiT("widget.inspectMore", { count: hidden })), safeWidth, "…"));
   }
   return lines;
+}
+
+function widgetRowBudget(height: number | undefined): number | undefined {
+  if (!height || height <= 0) return undefined;
+  return Math.max(3, Math.min(10, Math.floor(height * 0.15)));
 }
 
 export function handleChildLifecycleEvent(

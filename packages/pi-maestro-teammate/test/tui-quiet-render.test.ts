@@ -2,8 +2,24 @@ import { altKey } from "pi-maestro-settings-core/v1";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test, { afterEach } from "node:test";
-import { isQuietMode, setQuietMode } from "../src/quiet-state.ts";
-import { auxToolCallFallback, auxToolResultFallback, renderQuietTeammateAux, renderTeammateCall, renderTeammateListCall, renderTeammateListResult, renderTeammateResult } from "../src/tui/render.ts";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { isQuietMode, setQuietMode } from "pi-maestro-settings-core/ui";
+import {
+  auxToolCallFallback,
+  auxToolResultFallback,
+  renderCompletionOutboxMessage,
+  renderMonitorResult,
+  renderObserveResult,
+  renderQuietTeammateAux,
+  renderTeammateCompletionFallbackMessage,
+  renderTeammateCompletionMessage,
+  renderTeammateStalledMessage,
+  renderTeammateCall,
+  renderTeammateListCall,
+  renderTeammateListResult,
+  renderTeammateResult,
+  renderTeammateSendResult,
+} from "../src/tui/render.ts";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Details, SingleResult } from "../src/shared/types.ts";
 
@@ -63,6 +79,12 @@ test("quiet auxiliary teammate surfaces use lifecycle rows without message bodie
     assert.ok((rendered?.[0] ?? "").includes(rest));
   }
 
+  for (const width of [20, 40, 80, 120]) {
+    const rendered = renderQuietTeammateAux("teammate-send", "@" + "child".repeat(50), "running", theme as never)?.render(width) ?? [];
+    assert.equal(rendered.length, 1);
+    assert.ok(visibleWidth(rendered[0]) <= width - 1, `width ${width}: ${visibleWidth(rendered[0])}`);
+  }
+
   setQuietMode(false);
   assert.equal(renderQuietTeammateAux("teammate-send", "SECRET_MESSAGE", "running", theme as never), undefined);
 });
@@ -80,6 +102,93 @@ test("auxiliary tool fallbacks are total Components mirroring host default rende
   const empty = auxToolResultFallback({ content: [] } as never, theme as never);
   assert.equal(typeof empty.render, "function");
   assert.deepEqual(empty.render(80), []);
+});
+
+test("completion and stalled custom messages render bounded full-width cards", () => {
+  const details: Details = { mode: "single", results: [okResult()] };
+  const completionComponent = renderTeammateCompletionMessage(
+    "raw completion body",
+    details,
+    false,
+    theme as never,
+  );
+  const collapsed = completionComponent.render(80);
+  assert.match(collapsed[0], /^╭ ✓ teammate-complete · 1 result · completed.*╮$/);
+  assert.match(collapsed.join("\n"), /@inspection.*done/);
+  assert.doesNotMatch(collapsed.join("\n"), /complete output/, "collapsed completion hides message bodies");
+  assert.ok(collapsed.every((line) => visibleWidth(line) === 79));
+  assert.deepEqual(completionComponent.render(1), [], "width one must not occupy the autowrap column");
+
+  const expanded = renderTeammateCompletionMessage(
+    "raw completion body",
+    details,
+    true,
+    theme as never,
+  ).render(80);
+  assert.match(expanded.join("\n"), /complete output/);
+
+  const multiResult = renderTeammateCompletionMessage(
+    "raw multi completion body",
+    {
+      mode: "parallel",
+      results: [
+        okResult(),
+        { ...okResult(), agent: "reviewer", name: "review", correlationId: "review-correlation" },
+      ],
+    },
+    false,
+    theme as never,
+  ).render(80);
+  assert.match(multiResult[0], /^╭ ✓ teammate-complete · 2 results · completed.*╮$/);
+  assert.ok(multiResult.some((line) => line.includes("@inspection")));
+  assert.ok(multiResult.some((line) => line.includes("@review")));
+  assert.doesNotMatch(multiResult.join("\n"), /^├─+┤$/m, "completion results share one uninterrupted outer box");
+
+  const failedComponent = renderTeammateCompletionMessage(
+    "failure body",
+    { mode: "single", results: [failedResult()] },
+    false,
+    theme as never,
+  );
+  const failed = failedComponent.render(80);
+  assert.match(failed[0], /^╭ ✕ teammate-complete · 1 result · 1 failed.*╮$/);
+  const failedNarrow = failedComponent.render(24);
+  assert.match(failedNarrow[0], /^╭ ✕ teammate-complet/);
+  assert.ok(failedNarrow.every((line) => visibleWidth(line) === 23));
+
+  const replayed = renderCompletionOutboxMessage(
+    `restored\tresult\u001b[31m ${"detail".repeat(700)}\nFull result: agent://publication`,
+    { replayed: true, resources: ["agent://publication"] },
+    false,
+    theme as never,
+  ).render(80);
+  assert.match(replayed[0], /^╭ ✓ teammate-complete · replayed · 1 publication.*╮$/);
+  assert.doesNotMatch(replayed.join(""), /\x1b\[31m/);
+  assert.ok(replayed.length <= 10, "collapsed outbox completion is capped at 8 body rows plus borders");
+  assert.ok(replayed.every((line) => visibleWidth(line) === 79));
+
+  const fallbackComponent = renderTeammateCompletionFallbackMessage(
+    `Agent failed\t\u001b[31m ${"failure".repeat(700)}`,
+    false,
+    theme as never,
+  );
+  const fallback = fallbackComponent.render(24);
+  assert.match(fallback[0], /^╭ ✕ teammate-complet/);
+  assert.doesNotMatch(fallback.join(""), /\x1b\[31m/);
+  assert.ok(fallback.length <= 10);
+  assert.ok(fallback.every((line) => visibleWidth(line) === 23));
+  assert.deepEqual(fallbackComponent.render(1), []);
+
+  const stalled = renderTeammateStalledMessage(
+    "agent\tstalled\u001b[31m",
+    { name: "worker", agent: "general", mode: "single", diagnosis: { status: "stalled" } },
+    true,
+    theme as never,
+  ).render(80);
+  assert.match(stalled[0], /^╭ ✕ teammate-stalled · @worker · general · single.*╮$/);
+  assert.match(stalled.join("\n"), /status stalled/);
+  assert.doesNotMatch(stalled.join(""), /[\r\n\t\x00-\x1f\x7f]/);
+  assert.ok(stalled.every((line) => visibleWidth(line) === 79));
 });
 
 test("quiet single-task call leaves all rendering to the result component", () => {
@@ -137,6 +246,77 @@ test("quiet streaming progress keeps agent and child trees but hides stream cont
   assert.doesNotMatch(rendered.join("\n"), new RegExp(`${altRe("R")}`));
 });
 
+test("quiet in-flight rows stay stable while live telemetry changes", () => {
+  setQuietMode(true);
+  const render = (toolCount: number, inputTokens: number, outputTokens: number, durationMs: number) => renderTeammateResult({
+    content: [{ type: "text", text: "working" }],
+    details: {
+      mode: "single",
+      results: [],
+      progress: [{
+        agent: "reviewer",
+        name: "review",
+        correlationId: "review-agent",
+        taskIndex: 0,
+        dependencies: [],
+        status: "running",
+        toolCount,
+        inputTokens,
+        outputTokens,
+        durationMs,
+      }],
+      childCalls: [{
+        agent: "explorer",
+        name: "nested",
+        correlationId: "nested-agent",
+        parentCorrelationId: "review-agent",
+        status: "running",
+        inputTokens,
+        outputTokens,
+        durationMs,
+      }],
+    },
+  }, { expanded: false }, theme as never).render(160);
+
+  const first = render(3, 12_500, 315, 13_000);
+  const second = render(15, 51_900, 1_100, 77_000);
+
+  assert.deepEqual(second, first);
+  assert.doesNotMatch(first.join("\n"), /3 tools|12\.5k|315|13s/);
+});
+
+test("quiet streaming progress leaves the final terminal column empty", () => {
+  setQuietMode(true, "dot");
+  const now = Date.now();
+  const width = 80;
+  const rendered = renderTeammateResult({
+    content: [{ type: "text", text: "working" }],
+    details: {
+      mode: "single",
+      results: [],
+      progress: [{
+        agent: "scholar-ralph-executor",
+        name: "scholar-ralph-executor",
+        correlationId: "125d198c-live",
+        taskIndex: 0,
+        dependencies: [],
+        status: "running",
+        startedAt: new Date(now - 65_000).toISOString(),
+        toolCount: 15,
+        inputTokens: 377_100,
+        outputTokens: 8_000,
+        cacheReadTokens: 128,
+        cacheWriteTokens: 0,
+        lastActivityAt: now,
+      }],
+    },
+  }, { expanded: false }, theme as never).render(width);
+
+  assert.equal(rendered.length, 2);
+  assert.ok(Math.max(...rendered.map(visibleWidth)) <= width - 1);
+  for (const line of rendered) assert.ok(visibleWidth(line) < width);
+});
+
 test("quiet streaming progress retains a structural row on a narrow viewport", () => {
   setQuietMode(true);
   const rendered = renderTeammateResult({
@@ -153,6 +333,7 @@ test("quiet streaming progress retains a structural row on a narrow viewport", (
 });
 
 test("teammate-list call and result own mutually exclusive unbacked phases", () => {
+  setQuietMode(true);
   const call = renderTeammateListCall({ view: "active" }, theme as never, { isPartial: true }).render(80);
   const settledCall = renderTeammateListCall({ view: "active" }, theme as never, { isPartial: false }).render(80);
   const partialResult = renderTeammateListResult({
@@ -160,14 +341,122 @@ test("teammate-list call and result own mutually exclusive unbacked phases", () 
     details: { agents: [] },
   }, { isPartial: true }, theme as never).render(80);
   const result = renderTeammateListResult({
-    content: [{ type: "text", text: "@worker running" }],
-    details: { agents: [] },
-  }, { isPartial: false }, theme as never).render(80);
+    content: [{ type: "text", text: "@worker running\n@review sleeping" }],
+    details: { agents: [{
+      agent: "general",
+      name: "worker",
+      correlationId: "worker-correlation",
+      status: "running",
+      durationMs: 5_000,
+      idleMs: 1_000,
+      inboxSize: 0,
+      phase: "prompting",
+      resolvedModel: "test-model",
+    }, {
+      agent: "reviewer",
+      name: "review",
+      correlationId: "review-correlation",
+      status: "sleeping",
+    }] },
+  }, { isPartial: false }, theme as never, { view: "active" }).render(80);
 
   assert.match(call[0], /teammate-list active/);
   assert.deepEqual(settledCall, []);
   assert.deepEqual(partialResult, []);
-  assert.deepEqual(result, ["@worker running"]);
+  assert.match(result[0], /^╭ ✓ teammate-list · active · 2 items.*─╮$/);
+  assert.match(result[1], /^│ ● @worker · running\s+│$/);
+  assert.match(result[2], /^│ role general · id worker-c\s+│$/);
+  assert.match(result[3], /^│ active 5s · phase prompting\s+│$/);
+  assert.match(result[4], /^│ model test-model\s+│$/);
+  assert.ok(result.some((line) => /^│ ○ @review · sleeping\s+│$/.test(line)));
+  assert.doesNotMatch(result.join("\n"), /^├─+┤$/m, "list items share one uninterrupted outer box");
+  assert.match(result.at(-1) ?? "", /^╰─+╯$/);
+  assert.ok(result.every((line) => visibleWidth(line) === 79), "card must leave the terminal's final column empty");
+
+  const narrow = renderTeammateListResult({
+    content: [{ type: "text", text: "@worker running" }],
+    details: { agents: [{ agent: "general", name: "worker", correlationId: "worker-correlation", status: "running" }] },
+  }, { isPartial: false }, theme as never, { view: "active" }).render(24);
+  assert.ok(narrow.every((line) => visibleWidth(line) === 23), "narrow cards must not trigger terminal autowrap");
+  assert.match(narrow[0], /^╭.*╮$/);
+  assert.match(narrow.at(-1) ?? "", /^╰─+╯$/);
+
+  setQuietMode(false);
+  const fallback = renderTeammateListResult({
+    content: [{ type: "text", text: "@worker running" }],
+    details: { agents: [{ name: "worker" }] },
+  }, { isPartial: false }, theme as never, { view: "active" }).render(80);
+  assert.deepEqual(fallback, ["@worker running"]);
+});
+
+test("communication and Monitor results use bounded structured cards", () => {
+  setQuietMode(true);
+  const sent = renderTeammateSendResult({
+    content: [{ type: "text", text: "Message queued for worker." }],
+    details: { delivered: true },
+  }, { isPartial: false, expanded: false }, theme as never, { to: "worker", mode: "follow_up" }).render(80);
+  assert.match(sent[0], /^╭ ✓ teammate-send · @worker · follow_up · delivered.*╮$/);
+  assert.match(sent[1], /^│ Message queued for worker\.\s+│$/);
+  assert.ok(sent.every((line) => visibleWidth(line) === 79));
+
+  const failedSent = renderTeammateSendResult({
+    content: [{ type: "text", text: "Delivery rejected." }],
+    details: { delivered: true },
+  }, { isPartial: false, expanded: false }, theme as never, { to: "worker", mode: "steer" }, true).render(80);
+  assert.match(failedSent[0], /^╭ ✕ teammate-send · @worker · steer · delivery failed.*╮$/);
+
+  const observed = renderObserveResult({
+    content: [{ type: "text", text: "2 targets: snapshot" }],
+    details: {
+      output: ["2 targets: snapshot", "teammate:a\trunning\tworking", "bash_bg:b\tcompleted\tdone"],
+      result: {
+        action: "status",
+        reason: "snapshot",
+        observations: [
+          { target: { kind: "teammate", id: "a" }, nativeStatus: "running", summary: "working", phase: "prompting" },
+          { target: { kind: "bash_bg", id: "b" }, nativeStatus: "completed", summary: "done" },
+        ],
+      },
+    },
+  }, { isPartial: false, expanded: false }, theme as never).render(80);
+  assert.match(observed[0], /^╭ ✓ observe · status · 2 targets · snapshot.*╮$/);
+  assert.ok(observed.some((line) => /^│ ● teammate:a · running\s+│$/.test(line)));
+  assert.ok(observed.some((line) => /^│ ✓ bash_bg:b · completed\s+│$/.test(line)));
+  assert.doesNotMatch(observed.join("\n"), /^├─+┤$/m, "observations share one uninterrupted outer box");
+  assert.ok(observed.every((line) => visibleWidth(line) === 79));
+
+  const monitored = renderMonitorResult({
+    content: [{ type: "text", text: "MONITOR list ok · 1 window\n· · owner:abc · running" }],
+    details: {
+      action: "list",
+      status: "ok",
+      windows: [{
+        target: "owner:abc",
+        window: {
+          window: { name: "worker-a", lifecycle: { status: "running" } },
+          work: { status: "active" },
+          attention: [],
+        },
+        timeline: [{
+          group: "activity",
+          entries: [{ at: 1_000, label: "FULL TIMELINE DETAIL", detail: "expanded" }],
+        }],
+      }],
+    },
+  }, { isPartial: false, expanded: true }, theme as never).render(80);
+  assert.match(monitored[0], /^╭ ✓ monitor · list · ok · 1 window.*╮$/);
+  assert.ok(monitored.some((line) => /^│ ● worker-a · running\s+│$/.test(line)));
+  assert.ok(monitored.some((line) => /^│ target owner:abc\s+│$/.test(line)));
+  assert.ok(monitored.some((line) => line.includes("FULL TIMELINE DETAIL · expanded")));
+  assert.ok(monitored.every((line) => visibleWidth(line) === 79));
+  assert.match(monitored.at(-1) ?? "", /^╰─+╯$/);
+
+  const windows = renderTeammateListResult({
+    content: [{ type: "text", text: "window" }],
+    details: { agents: [{ kind: "window", displayName: "peer", status: "running", target: "owner:peer", agentCount: 1, contextPressure: 42 }] },
+  }, { isPartial: false }, theme as never, { view: "windows" }).render(80);
+  assert.ok(windows.some((line) => line.includes("1 agent · context 42%")));
+  assert.doesNotMatch(windows.join("\n"), /4200%/);
 });
 
 test("quiet completed single result is one concise named line without its message body", () => {
@@ -332,17 +621,30 @@ test("dot symbol mode applies to teammate running, success, and failure rows", (
   assert.match(failure[0], /^\s*!\s+@inspection/);
 });
 
-test("started, send, observe, wait, watch, and monitor are wired to the shared quiet renderer", () => {
+test("auxiliary teammate surfaces are wired to quiet rows or shared result cards", () => {
   const source = readFileSync(new URL("../src/extension/index.ts", import.meta.url), "utf8");
-  for (const name of ["teammate-started", "teammate-send", "observe", "teammate-wait", "teammate-watch", "teammate-monitor"]) {
+  for (const name of ["teammate-started", "teammate-wait", "teammate-watch", "teammate-monitor"]) {
     assert.match(source, new RegExp(`renderQuietTeammateAux\\(\\"${name}\\"`));
   }
+  assert.equal((source.match(/return renderTeammateSendCall\(/g) ?? []).length, 2);
+  assert.equal((source.match(/return renderTeammateSendResult\(/g) ?? []).length, 2);
+  assert.equal((source.match(/return renderObserveCall\(/g) ?? []).length, 2);
+  assert.equal((source.match(/return renderObserveResult\(/g) ?? []).length, 2);
+  assert.equal((source.match(/return renderMonitorResult\(/g) ?? []).length, 1);
+  assert.equal((source.match(/renderTeammateSendResult\(result, options, theme, context\.args, context\.isError\)/g) ?? []).length, 2);
+  assert.equal((source.match(/renderTeammateListResult\(result, options, theme, context\.args, context\.isError\)/g) ?? []).length, 3);
+  assert.equal((source.match(/renderObserveResult\(result, options, theme, context\.isError\)/g) ?? []).length, 2);
+  assert.equal((source.match(/renderMonitorResult\(result, options, theme, context\.isError\)/g) ?? []).length, 1);
+  assert.equal((source.match(/return renderTeammateCompletionFallbackMessage\(/g) ?? []).length, 1);
+  assert.equal((source.match(/return renderTeammateCompletionMessage\(/g) ?? []).length, 1);
+  assert.equal((source.match(/return renderTeammateStalledMessage\(/g) ?? []).length, 1);
+  assert.match(source, /registerMessageRenderer\([\s\S]*?"teammate-stalled"/);
 });
 
-test("auxiliary teammate renderers make call and result phases mutually exclusive", () => {
+test("remaining inline auxiliary renderers make call and result phases mutually exclusive", () => {
   const source = readFileSync(new URL("../src/extension/index.ts", import.meta.url), "utf8");
-  assert.equal((source.match(/if \(context\.isPartial === false\) return new Text\("", 0, 0\);/g) ?? []).length, 7);
-  assert.equal((source.match(/if \(options\.isPartial\) return new Text\("", 0, 0\);/g) ?? []).length, 7);
+  assert.equal((source.match(/if \(context\.isPartial === false\) return new Text\("", 0, 0\);/g) ?? []).length, 6);
+  assert.equal((source.match(/if \(options\.isPartial\) return new Text\("", 0, 0\);/g) ?? []).length, 5);
 });
 
 test("auxiliary teammate tools use a self render shell in root and nested registrations", () => {
@@ -359,9 +661,13 @@ test("auxiliary teammate tools use a self render shell in root and nested regist
 test("root and nested self-rendered teammate tools share renderers", () => {
   const source = readFileSync(new URL("../src/extension/index.ts", import.meta.url), "utf8");
   assert.equal((source.match(/return renderTeammateCall\(/g) ?? []).length, 2);
-  assert.equal((source.match(/return renderTeammateResult\(/g) ?? []).length, 3);
+  assert.equal((source.match(/return renderTeammateResult\(/g) ?? []).length, 2);
   assert.equal((source.match(/return renderTeammateListCall\(/g) ?? []).length, 3);
   assert.equal((source.match(/return renderTeammateListResult\(/g) ?? []).length, 3);
+  assert.equal((source.match(/return renderTeammateSendCall\(/g) ?? []).length, 2);
+  assert.equal((source.match(/return renderTeammateSendResult\(/g) ?? []).length, 2);
+  assert.equal((source.match(/return renderObserveCall\(/g) ?? []).length, 2);
+  assert.equal((source.match(/return renderObserveResult\(/g) ?? []).length, 2);
 });
 
 // Uniqueness guard (not a behaviour test): the ownership event is the single

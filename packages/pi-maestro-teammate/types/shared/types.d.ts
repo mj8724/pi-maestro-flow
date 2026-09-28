@@ -1,6 +1,7 @@
 /**
  * Core types for the teammate tool.
  */
+import type { RecoveryFailureChainV1, RecoveryWakeReceiptV1, ReplayEvidenceV1 } from "../runs/recovery-protocol.ts";
 export interface Usage {
     inputTokens: number;
     outputTokens: number;
@@ -103,6 +104,12 @@ export interface SingleResult {
     capabilityDeliveries?: CapabilityDelivery[];
     /** Pinned model-registry route identity; absent in legacy/backend-registry mode. */
     provenance?: TeammateExecutionProvenance;
+    /** Latest validated wake receipt; absent for legacy producers. */
+    recoveryWakeReceipt?: RecoveryWakeReceiptV1;
+    /** Bounded replay evidence. externalReplayRisk remains its compatibility projection. */
+    replayEvidence?: ReplayEvidenceV1;
+    /** Immutable initiating failure, ordered recovery decisions, and terminal reason. */
+    recoveryFailureChain?: RecoveryFailureChainV1;
 }
 /**
  * How a backend delivered a capability it was asked for.
@@ -134,6 +141,10 @@ export interface AgentProgress {
     dependencies?: number[];
     status: AgentProgressStatus;
     phase?: AgentRunPhase;
+    /** Canonical orthogonal runtime state; absent from legacy progress payloads. */
+    runtime?: AgentRuntimeProjection;
+    /** Current turn state; absent until the runtime emits turn identity. */
+    turn?: AgentTurnSnapshot;
     recentTools: RecentToolInfo[];
     toolCount: number;
     tokens: number;
@@ -161,6 +172,10 @@ export interface AgentProgressSnapshot {
     dependencies: number[];
     status: AgentProgressStatus;
     phase?: AgentRunPhase;
+    /** Canonical orthogonal runtime state; absent from legacy snapshots. */
+    runtime?: AgentRuntimeProjection;
+    /** Current or preserved settled turn; absent from legacy snapshots. */
+    turn?: AgentTurnSnapshot;
     startedAt?: string;
     completedAt?: string;
     recentTools?: RecentToolInfo[];
@@ -175,6 +190,9 @@ export interface AgentProgressSnapshot {
     /** Pi emitted a final no-tool assistant turn; agent_end has not necessarily arrived yet. */
     resultReadyAt?: number;
     lastMessage?: string;
+    /** Rolling tail of the agent's output log — lets RPC-mode hosts render
+     *  a short output preview without access to the in-process read model. */
+    outputTail?: string[];
     error?: string;
     requestedModel?: string;
     resolvedModel?: string;
@@ -188,6 +206,10 @@ export interface ChildAgentCallSnapshot {
     parentName?: string;
     status: "running" | "retrying" | "completed" | "failed" | "terminated";
     phase?: AgentRunPhase;
+    /** Canonical orthogonal runtime state; absent from legacy snapshots. */
+    runtime?: AgentRuntimeProjection;
+    /** Current or preserved settled turn; absent from legacy snapshots. */
+    turn?: AgentTurnSnapshot;
     startedAt?: number;
     durationMs?: number;
     lastActivityAt?: number;
@@ -208,6 +230,78 @@ export interface Details {
     childCalls?: ChildAgentCallSnapshot[];
 }
 export type MessageKind = "task" | "notification" | "result";
+export declare const MESSAGE_PROVENANCE_VERSION: 1;
+export type MessageProvenanceConfidence = "verified" | "unknown";
+export type MessageProvenanceSource = "initial-task" | "agent-runtime" | "session-router" | "mailbox" | "workspace-peer" | "completion-outbox" | "monitor" | "advisor" | "recovery" | "unknown";
+export type VerifiedMessageProvenanceSource = Exclude<MessageProvenanceSource, "unknown">;
+export type MessageProvenanceKind = MessageKind | "message" | "coordination" | "request" | "status" | "supervision" | "lifecycle" | "control";
+export type MessageDeliveryModeV1 = "prompt" | "steer" | "follow_up" | "interrupt" | "abort" | "notify";
+export type MessageSenderIdentityV1 = {
+    kind: "human";
+    ownerId: string;
+    label?: string;
+} | {
+    kind: "root-agent";
+    ownerId: string;
+    label?: string;
+} | {
+    kind: "teammate-agent";
+    ownerId?: string;
+    correlationId: string;
+    label?: string;
+} | {
+    kind: "system";
+    ownerId: string;
+    label?: string;
+} | {
+    kind: "unknown";
+};
+export interface VerifiedMessageProvenanceV1 {
+    version: typeof MESSAGE_PROVENANCE_VERSION;
+    messageId: string;
+    source: VerifiedMessageProvenanceSource;
+    messageKind: MessageProvenanceKind;
+    deliveryMode: MessageDeliveryModeV1;
+    confidence: "verified";
+    sender: Exclude<MessageSenderIdentityV1, {
+        kind: "unknown";
+    }>;
+}
+export interface UnknownMessageProvenanceV1 {
+    version: typeof MESSAGE_PROVENANCE_VERSION;
+    source: "unknown";
+    confidence: "unknown";
+    sender: Extract<MessageSenderIdentityV1, {
+        kind: "unknown";
+    }>;
+    messageId?: string;
+    messageKind?: MessageProvenanceKind;
+    deliveryMode?: MessageDeliveryModeV1;
+    /** Display-only label retained from legacy input; never an authoritative sender. */
+    legacyLabel?: string;
+}
+/** Deprecated persisted input shape. Normalization always downgrades it to unknown. */
+export interface LegacyMessageProvenanceV1 {
+    version: typeof MESSAGE_PROVENANCE_VERSION;
+    source: "legacy";
+    confidence: "legacy";
+    sender: {
+        kind: "legacy";
+        label: string;
+    };
+    messageId?: string;
+    messageKind?: MessageProvenanceKind;
+    deliveryMode?: MessageDeliveryModeV1;
+}
+export interface LegacyMessageProvenanceInput {
+    from?: unknown;
+    messageId?: unknown;
+    messageKind?: unknown;
+    deliveryMode?: unknown;
+}
+export type MessageProvenanceV1 = VerifiedMessageProvenanceV1 | UnknownMessageProvenanceV1;
+export declare function unknownMessageProvenanceV1(input?: LegacyMessageProvenanceInput): UnknownMessageProvenanceV1;
+export declare function normalizeMessageProvenanceV1(value: unknown, legacy?: LegacyMessageProvenanceInput): MessageProvenanceV1;
 export interface MessageEnvelope {
     id: string;
     from: string;
@@ -216,8 +310,115 @@ export interface MessageEnvelope {
     correlation_id?: string;
     payload: string;
     timestamp: number;
+    provenance?: MessageProvenanceV1;
 }
 export type AgentStatus = "pending" | "running" | "retrying" | "sleeping" | "completed" | "failed" | "terminated";
+export type AgentLifecycleState = AgentStatus;
+export type AgentHealthState = "healthy" | "delayed" | "stalled" | "unknown";
+export type AgentToolActivityState = "idle" | "active" | "unknown";
+export interface AgentRuntimeProjection {
+    lifecycle: AgentStatus;
+    health: AgentHealthState;
+    phase?: AgentRunPhase;
+    activity: AgentActivity;
+    toolActivity: AgentToolActivityState;
+    resultReady: boolean;
+}
+export interface AgentRuntimeDiagnosisV1 extends AgentRuntimeProjection {
+    version: 1;
+    reasonCode: "terminal" | "result-ready" | "pending-interaction" | "waiting-dependency" | "waiting-capacity" | "awaiting-agent-settled" | "inactive-timeout" | "tool-active" | "retrying" | "compacting" | "restoring" | "prompting" | "continuing" | "expected-silence" | "legacy-unknown" | "active";
+    trigger: MessageProvenanceV1;
+    lastMessage?: AgentTurnMessageMetadataV1;
+    previousOutcome?: AgentRunOutcome;
+    fallbackDisposition: "eligible" | "ineligible" | "not-evaluated" | "unknown";
+}
+export type AgentRuntimeReasonCode = AgentRuntimeDiagnosisV1["reasonCode"];
+export type AgentFallbackDisposition = AgentRuntimeDiagnosisV1["fallbackDisposition"];
+export declare const AGENT_TURN_VERSION: 1;
+export interface AgentTurnTriggerContextV1 {
+    version: typeof AGENT_TURN_VERSION;
+    turnId: string;
+    correlationId: string;
+    runtimeGeneration: number;
+    promptSeq: number;
+    trigger: MessageProvenanceV1;
+}
+interface AgentTurnEventBase extends AgentTurnTriggerContextV1 {
+    loopSeq: number;
+    timestamp: number;
+}
+export type AgentTurnMessageRole = "user" | "assistant" | "tool" | "system" | "custom";
+export interface AgentTurnMessageMetadataV1 {
+    role: AgentTurnMessageRole;
+    timestamp: number;
+    provenance: MessageProvenanceV1;
+}
+export type AgentTurnEvent = (AgentTurnEventBase & {
+    type: "trigger-enqueued" | "trigger-accepted";
+}) | (AgentTurnEventBase & {
+    type: "turn-started";
+    phase?: AgentRunPhase;
+}) | (AgentTurnEventBase & {
+    type: "progress";
+    phase?: AgentRunPhase;
+    toolActivity?: AgentToolActivityState;
+    lastMessage?: AgentTurnMessageMetadataV1;
+}) | (AgentTurnEventBase & {
+    type: "result-ready" | "turn-ended";
+    lastMessage: AgentTurnMessageMetadataV1;
+}) | (AgentTurnEventBase & {
+    type: "agent-ended";
+    lastMessage?: AgentTurnMessageMetadataV1;
+}) | (AgentTurnEventBase & {
+    type: "turn-settled";
+    outcome: "completed";
+    lastMessage?: AgentTurnMessageMetadataV1;
+}) | (AgentTurnEventBase & {
+    type: "failed";
+    outcome: "failed";
+    error: string;
+    lastMessage?: AgentTurnMessageMetadataV1;
+}) | (AgentTurnEventBase & {
+    type: "terminated";
+    outcome: "terminated";
+    reason: string;
+    lastMessage?: AgentTurnMessageMetadataV1;
+});
+interface AgentTurnSnapshotBase extends AgentTurnTriggerContextV1 {
+    loopSeq: number;
+    startedAt?: number;
+    lastActivityAt: number;
+    resultReadyAt?: number;
+    phase?: AgentRunPhase;
+    toolActivity?: AgentToolActivityState;
+    lastMessage?: AgentTurnMessageMetadataV1;
+}
+export type AgentTurnSnapshot = (AgentTurnSnapshotBase & {
+    state: "active";
+}) | (AgentTurnSnapshotBase & {
+    state: "result-ready";
+    resultReadyAt: number;
+}) | (AgentTurnSnapshotBase & {
+    state: "settling";
+    resultReadyAt?: number;
+}) | (AgentTurnSnapshotBase & {
+    state: "settled";
+    resultReadyAt?: number;
+    settledAt: number;
+    outcome: "completed";
+}) | (AgentTurnSnapshotBase & {
+    state: "failed";
+    resultReadyAt?: number;
+    settledAt: number;
+    outcome: "failed";
+    error: string;
+}) | (AgentTurnSnapshotBase & {
+    state: "terminated";
+    resultReadyAt?: number;
+    settledAt: number;
+    outcome: "terminated";
+    reason: string;
+});
 export interface AgentRetryState {
     attempt: number;
     maxRetries: number;
@@ -230,9 +431,21 @@ export interface TeammateInteractionRecord {
     createdAt: number;
     payload: Record<string, unknown>;
 }
+export interface DeferredContextMessage {
+    content: string;
+    /** Durable mailbox records acknowledged only after substantive delivery succeeds. */
+    messageId?: string;
+    messageIds?: string[];
+    /** Attribution for this deferred model context; absent on legacy records. */
+    provenance?: MessageProvenanceV1;
+    /** Attribution retained when older deferred records are collapsed. */
+    provenances?: MessageProvenanceV1[];
+}
 export interface ActiveAgent {
     agent: string;
     name?: string;
+    /** Original dispatch prompt, retained for observe and Cockpit work detail. */
+    task?: string;
     correlationId: string;
     startedAt: number;
     abortController: AbortController;
@@ -245,7 +458,9 @@ export interface ActiveAgent {
     /** Monotonic child-process owner; stale callbacks cannot mutate a replacement runtime. */
     runtimeGeneration?: number;
     /** Starts a cold runtime from the last persisted session and delivers one prompt. */
-    restart?: (message: string) => boolean;
+    restart?: (message: string, provenance?: MessageProvenanceV1) => boolean;
+    /** Resolves when a cold-resume child accepts the initial substantive prompt. */
+    restartDelivery?: Promise<boolean>;
     restartPending?: Promise<void>;
     sessionId?: string;
     sessionFile?: string;
@@ -253,6 +468,8 @@ export interface ActiveAgent {
     /** Resolved working directory of the run (local path or remote:<targetId>). */
     cwd?: string;
     promptSeq?: number;
+    /** Monotonic low-level agent loop within the current prompt sequence. */
+    loopSeq?: number;
     lastParkNonce?: string;
     lease?: import("../runs/session-handoff.ts").SessionLease;
     pendingHandoff?: {
@@ -271,7 +488,11 @@ export interface ActiveAgent {
         fencedEpoch: number;
     };
     pendingInteractions?: Map<string, TeammateInteractionRecord>;
+    /** Attribution for the original task prompt; absent on legacy dispatch records. */
+    initialMessageProvenance?: MessageProvenanceV1;
     inbox: MessageEnvelope[];
+    /** Status-only peer context held until a substantive message starts the next turn. */
+    deferredContextMessages?: DeferredContextMessage[];
     outputLog: string[];
     pendingResolve?: (result: SingleResult) => void;
     lastActivityAt: number;
@@ -316,6 +537,10 @@ export interface ActiveAgent {
     maxDispatchDepth?: number;
     status: AgentStatus;
     phase?: AgentRunPhase;
+    /** Canonical orthogonal projection shared with observation and Cockpit. */
+    runtime?: AgentRuntimeProjection;
+    /** Current or most recently settled conversation turn. */
+    turn?: AgentTurnSnapshot;
     lastOutcome?: AgentRunOutcome;
     retry?: AgentRetryState;
     /** Pi emitted a final no-tool assistant turn; agent_end has not necessarily arrived yet. */
@@ -336,11 +561,29 @@ export interface ActiveAgent {
     sleepMs: number;
     progress?: AgentProgressSnapshot[];
 }
+export interface SessionProjectionIdentity {
+    /** Canonical Runtime workspace identity for the owning cwd. */
+    workspaceId: string;
+    /** Pi session identity. */
+    sessionId: string;
+    /** Projection producer identity within the workspace. */
+    sourceId: string;
+    /** Monotonic incarnation of this session/source projection. */
+    generation: number;
+}
 export interface TeammateState {
     baseCwd: string;
     currentSessionId: string | null;
+    /** Canonical identity of baseCwd for the current root session. */
+    currentWorkspaceId?: string;
+    /** Current Runtime/Cockpit projection producer. */
+    currentSourceId?: string;
     /** Monotonic owner token for async work admitted by the current session. */
     sessionGeneration?: number;
+    /** Child execution promises retained until shutdown has observed process close. */
+    dispatchSettlements?: Set<Promise<unknown>>;
+    /** @internal Outgoing owner retained while fenced shutdown records settled agents. */
+    settlementOwner?: SessionProjectionIdentity;
     mainSessionFile?: string;
     handoffSwitching?: boolean;
     activeRuns: Map<string, ActiveAgent>;
@@ -352,6 +595,8 @@ export interface TeammateState {
      * root extension; absent in states that never relay interactions.
      */
     cancelInteractions?: (correlationId: string, reason: string) => void;
+    /** Settles one relayed interaction by its child-provided requestId. */
+    cancelInteractionRequest?: (requestId: string, reason: string) => void;
     /**
      * Bounded, insertion-ordered record of agents that have left `activeRuns`.
      * A settled agent is removed outright, so without this a lookup afterwards
@@ -393,6 +638,8 @@ export interface TeammateState {
     cancelledProxyDispatches?: Map<string, string>;
     /** Request-scoped cancellation for proxied observe/monitor/wait calls. */
     proxyObservationControllers?: Map<string, AbortController>;
+    /** Root-owned durable recorder shared by nested proxy dispatches. */
+    recordTurnEvent?: (event: AgentTurnEvent) => void;
 }
 export type AgentTerminalStatus = "completed" | "failed" | "terminated";
 export interface AgentRunOutcome {
@@ -403,10 +650,20 @@ export interface AgentRunOutcome {
 export interface SettledAgentRecord {
     correlationId: string;
     agent: string;
+    /** Exact projection owner; absent only on legacy/in-memory test records. */
+    workspaceId?: string;
+    sessionId?: string;
+    sourceId?: string;
+    sessionGeneration?: number;
     name?: string;
+    /** Original dispatch prompt retained after the live agent leaves the registry. */
+    task?: string;
     status: AgentTerminalStatus;
     settledAt: number;
     lastResult?: string;
+    sessionFile?: string;
+    /** Bounded activity fallback when the persisted session cannot be loaded. */
+    outputLog?: string[];
     /** Schema-valid structured output retained for observe full-detail reads after eviction. */
     structuredOutput?: unknown;
     requestedModel?: string;
@@ -442,15 +699,32 @@ export interface StructuredResult {
     /** Pinned model-registry route identity; absent in legacy/backend-registry mode. */
     provenance?: TeammateExecutionProvenance;
 }
+/** Work claimed by a result-publication listener. */
+export type TeammateResultPublicationWorkKind = "canonical" | "observer";
+/**
+ * Outcome of the result-publication barrier. `resourceAcknowledged` is the
+ * canonical durable acknowledgement; observer errors are deliberately kept
+ * separate so an unrelated listener cannot turn a committed publication into
+ * a direct/fallback delivery.
+ */
+export interface TeammateResultPublicationResult {
+    resourceAcknowledged: boolean;
+    observerErrors: readonly unknown[];
+    /** Rejection (or a missing acknowledgement) from canonical capture work. */
+    captureError?: unknown;
+}
 /**
  * Per-result publication boundary. Consumers register durable work synchronously
  * with `waitUntil`; DAG dependents are released after those promises settle.
  * Persistence consumers acknowledge the canonical resource only after the
- * result is durably readable.
+ * result is durably readable. `kind` defaults to `observer` for compatibility;
+ * canonical persistence listeners should pass `{ kind: "canonical" }`.
  */
 export interface TeammateResultPublishedEvent {
     result: StructuredResult;
-    waitUntil(promise: Promise<unknown>): void;
+    waitUntil(promise: Promise<unknown>, options?: {
+        kind?: TeammateResultPublicationWorkKind;
+    }): void;
     acknowledgeResource?(uri: string): void;
 }
 export declare const TEAMMATE_RESULT_PUBLISHED_EVENT = "teammate:result-published";
@@ -459,3 +733,4 @@ export declare const TEAMMATE_STARTED_EVENT = "teammate:started";
 export declare const TEAMMATE_MESSAGE_EVENT = "teammate:message";
 export declare const TEAMMATE_VIEWING_EVENT = "teammate:viewing";
 export declare const TEAMMATE_OPEN_AGENT_EVENT = "teammate:open-agent";
+export {};

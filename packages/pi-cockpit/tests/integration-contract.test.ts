@@ -10,6 +10,7 @@ import {
 	BASH_BG_QUERY_EVENT,
 	BASH_BG_UPDATE_EVENT,
 	COCKPIT_UI_OWNERSHIP_EVENT,
+	COCKPIT_UI_OWNERSHIP_QUERY_EVENT,
 	DEFAULT_CONFIG,
 	TEAMMATE_COMPLETE_EVENT,
 	TEAMMATE_MESSAGE_EVENT,
@@ -20,6 +21,7 @@ import {
 	COCKPIT_MAESTRO_QUERY_EVENT,
 	COCKPIT_SESSION_LIST_EVENT,
 	COCKPIT_TODO_TOGGLE_EVENT,
+	MAESTRO_TODO_STATE_CHANGED_EVENT,
 	MAESTRO_UI_SNAPSHOT_EVENT,
 	MAESTRO_UI_SNAPSHOT_VERSION,
 } from "../src/public/v1/events.ts";
@@ -27,9 +29,10 @@ import cockpitEntry, { resolveCockpitSurfaceState } from "../src/index.ts";
 import extensionEntry from "../src/extension/index.ts";
 import { SESSION_BAR_WIDGET_KEY } from "../src/session-bar.ts";
 
-test("Cockpit defaults Todo to a one-line collapsed summary and Quiet to check symbols", () => {
+test("Cockpit defaults Todo to a one-line collapsed summary and Quiet to dot symbols", () => {
 	assert.equal(DEFAULT_CONFIG.todoExpanded, false);
-	assert.equal(DEFAULT_CONFIG.quietSymbols, "check");
+	assert.equal(DEFAULT_CONFIG.quietMode, true);
+	assert.equal(DEFAULT_CONFIG.quietSymbols, "dot");
 });
 
 test("Cockpit resolves one actual surface from enablement and deferred dock visibility", () => {
@@ -60,21 +63,21 @@ test("Cockpit session bar, command, and shortcut contracts stay stable", () => {
   );
 
   const shortcutConstants = Object.fromEntries(
-    [...source.matchAll(/const (BASH_BG_OVERLAY_KEY|WINDOW_MONITOR_TOGGLE_KEY|SIDEBAR_RESIZE_KEY|SIDEBAR_FOCUS_KEY|SESSION_DETAIL_TOGGLE_KEY) = "([^"]+)"/g)]
+    [...source.matchAll(/const (BASH_BG_OVERLAY_KEY|SIDEBAR_RESIZE_KEY|SIDEBAR_FOCUS_KEY|SESSION_DETAIL_TOGGLE_KEY) = "([^"]+)"/g)]
       .map((match) => [match[1], match[2]]),
   );
   assert.deepEqual(shortcutConstants, {
     BASH_BG_OVERLAY_KEY: "alt+j",
-    WINDOW_MONITOR_TOGGLE_KEY: "alt+w",
     SIDEBAR_RESIZE_KEY: "ctrl+shift+r",
     SIDEBAR_FOCUS_KEY: "alt+l",
     SESSION_DETAIL_TOGGLE_KEY: "alt+e",
   });
   assert.deepEqual(
     [...source.matchAll(/pi\.registerShortcut\(([^,]+),/g)].map((match) => match[1]),
-    ["WINDOW_MONITOR_TOGGLE_KEY", "BASH_BG_OVERLAY_KEY", "TODO_OVERLAY_KEY", "SIDEBAR_RESIZE_KEY", "SESSION_DETAIL_TOGGLE_KEY", "SIDEBAR_FOCUS_KEY"],
+    ["BASH_BG_OVERLAY_KEY", "TODO_OVERLAY_KEY", "SIDEBAR_RESIZE_KEY", "SESSION_DETAIL_TOGGLE_KEY", "SIDEBAR_FOCUS_KEY"],
   );
 
+  assert.match(source, /todoOverlayShortcutDisposer = ctx\.ui\.onTerminalInput\(\(data\) => \{[\s\S]*?isLegacyTodoOverlayInput\(data\)[\s\S]*?openTodoOverlay\(ctx\)[\s\S]*?consume: true/);
   assert.match(source, /windowPrevious = sessionUi\.mode === "window" && matchesKey\(data, "alt\+left"\)/);
   assert.match(source, /windowNext = sessionUi\.mode === "window" && matchesKey\(data, "alt\+right"\)/);
   assert.match(source, /if \(!windowPrevious && !windowNext && text\.trim\(\) !== ""\) return undefined/);
@@ -82,7 +85,9 @@ test("Cockpit session bar, command, and shortcut contracts stay stable", () => {
   assert.match(source, /COCKPIT_SESSION_LIST_EVENT[\s\S]*?openSessionList\(ctx\)/);
   assert.match(source, /allEntries = mode === "window" \? \[\.\.\.snapshot\.windows\] : \[\.\.\.snapshot\.endpoints\]/);
   assert.match(source, /ctx\.ui\.select\([\s\S]*?tuiT\("window\.title"\)[\s\S]*?tuiT\("overlay\.agents\.title"\)/);
-  assert.match(source, /sessionListOverlayActive\(\) \? undefined : tuiT\("session\.listHint"\)/);
+  assert.match(source, /const sessionBarHint = \(\) =>/);
+  assert.match(source, /maestro\.snapshot\(\)\?\.artifact\?\.available[\s\S]*?tuiT\("artifact\.hint"\)[\s\S]*?sessionUi\.mode === "agent" \? "session\.agentListHint" : "session\.listHint"/);
+  assert.match(source, /showOwner = mode === "window" \|\| endpoint\.kind === "root"[\s\S]*?ownerDisplayToken\(endpoint\.label, endpoint\.registryEndpoint\.ownerId\)/);
   assert.doesNotMatch(source, /alt\+shift\+(?:r|l|up|down)/);
   assert.match(source, /data !== "\\x1b\[1;2A" && data !== "\\x1b\[1;2B"/);
 });
@@ -132,8 +137,10 @@ test("Cockpit packages complete selectable color themes", () => {
 test("Cockpit owns native UI through events instead of clearing foreign widget keys", () => {
 	const source = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
 	assert.match(source, /pi\.events\.emit\(COCKPIT_UI_OWNERSHIP_EVENT/);
+	assert.match(source, /pi\.events\.on\(COCKPIT_UI_OWNERSHIP_QUERY_EVENT/);
 	assert.match(source, /agents: config\.enabled && config\.hideNativeAgents/);
 	assert.match(source, /sessionList: config\.enabled/);
+	assert.match(source, /todoDurationChart: config\.todoDurationChart/);
 	assert.match(source, /quietSymbols: config\.quietSymbols/);
 	assert.match(source, /footer: config\.enabled/);
 	assert.match(source, /footer: false/);
@@ -144,20 +151,72 @@ test("Cockpit owns native UI through events instead of clearing foreign widget k
 	assert.match(source, /pi\.events\.on\(COCKPIT_TODO_TOGGLE_EVENT/);
 	assert.doesNotMatch(source, /teammate-agents|todo-panel/);
 	assert.equal(COCKPIT_UI_OWNERSHIP_EVENT, "cockpit:ui-ownership");
+	assert.equal(COCKPIT_UI_OWNERSHIP_QUERY_EVENT, "cockpit:ui-ownership-query");
 	assert.equal(COCKPIT_SESSION_LIST_EVENT, "cockpit:open-session-list");
 	assert.equal(COCKPIT_TODO_TOGGLE_EVENT, "cockpit:toggle-todo");
 });
 
-test("Cockpit owns and releases the viewport-stability patch across TUI lifecycles", () => {
+test("Ownership handshake: late subscribers can query and both consumers ask", () => {
+	const cockpitSource = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+	// Cockpit answers the query with a fresh broadcast and re-broadcasts when
+	// agent activity starts (the moment a native widget would otherwise appear).
+	assert.match(cockpitSource, /pi\.events\.on\(COCKPIT_UI_OWNERSHIP_QUERY_EVENT, \(\) => \{\s*\n\s*publishUiOwnership\(\);/);
+	const startedBlock = cockpitSource.match(
+		/pi\.events\.on\(TEAMMATE_STARTED_EVENT, \(payload\) => \{[\s\S]*?\n\t\t\t\}\)\,/,
+	);
+	assert.ok(startedBlock, "TEAMMATE_STARTED subscription not found");
+	assert.match(startedBlock[0], /publishUiOwnership\(\);/);
+	const teammateSource = readFileSync(
+		new URL("../../pi-maestro-teammate/src/extension/index.ts", import.meta.url),
+		"utf8",
+	);
+	const flowSource = readFileSync(
+		new URL("../../pi-maestro-flow/src/extension/index.ts", import.meta.url),
+		"utf8",
+	);
+	// Both consumers ask after subscribing and again on session_start, so either
+	// extension load order converges on cockpit-owned surfaces.
+	for (const [name, source] of [["teammate", teammateSource], ["flow", flowSource]] as const) {
+		const emits = source.match(/pi\.events\.emit\(COCKPIT_UI_OWNERSHIP_QUERY_EVENT, undefined\)/g) ?? [];
+		assert.ok(emits.length >= 2, `${name} must emit the ownership query at subscribe time and on session_start`);
+	}
+	// Neither order can strand the native panels: cockpit also answers queries
+	// emitted before its own session_start broadcast.
+	assert.equal(COCKPIT_UI_OWNERSHIP_QUERY_EVENT, "cockpit:ui-ownership-query");
+});
+
+test("Cockpit owns, retries, and releases the viewport-stability patch across TUI modes", () => {
 	const source = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
 	assert.match(source, /let viewportStabilityPatch: ViewportStabilityPatch \| undefined/);
 	assert.match(
 		source,
-		/const ensureViewportStability[^]*?viewportStabilityPatch\?\.detach\(\);[^]*?viewportStabilityPatch = attachViewportStability\(tui\);[^]*?stabilityTui = tui;/,
+		/const ensureViewportStability[^]*?if \(tui\.mode === "fullscreen"\) return;[^]*?viewportStabilityPatch\?\.active[^]*?const patch = attachViewportStability\(tui\);[^]*?stabilityTui = patch\.active \? tui : undefined;/,
+	);
+	assert.match(
+		source,
+		/const requestCapturedRender[^]*?ensureViewportStability\(tui\);[^]*?tui\.requestRender\(\);/,
+	);
+	assert.match(source, /requestRender: requestCapturedRender/);
+	assert.match(
+		source,
+		/const req[^]*?requestCapturedRender\(\);[^]*?activeAgentOverlayRender\?\.\(\);[^]*?sidebarController\?\.requestRender\(\);/,
 	);
 	assert.match(
 		source,
 		/const uninstallUi[^]*?viewportStabilityPatch\?\.detach\(\);[^]*?viewportStabilityPatch = undefined;[^]*?stabilityTui = undefined;/,
+	);
+});
+
+test("Cockpit installs compaction compact-form styling before resumed history renders", () => {
+	const source = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+	assert.match(source, /let compactionStylePatch: CompactionStylePatch \| undefined/);
+	assert.match(
+		source,
+		/config = loadConfig\(\);[^]*?compactionStylePatch = attachCompactionStyle\(\{[^]*?isEnabled: \(\) => config\.enabled[^]*?getTheme: \(\) => lastCtx\?\.ui\.theme[^]*?getGlyphs: \(\) => resolveGlyphs\(config\.icons\.mode\)[^]*?registerGuardedEditTool/,
+	);
+	assert.match(
+		source,
+		/session_shutdown[^]*?compactionStylePatch\?\.detach\(\);[^]*?compactionStylePatch = undefined/,
 	);
 });
 
@@ -187,7 +246,8 @@ test("Cockpit teammate event names and payload ingestion stay aligned with the p
 	assert.match(storeSource, /p\.phase/);
 	assert.match(storeSource, /p\.lastOutcome/);
 	assert.match(teammateEventsSource, /TeammateProgressMessageEvent extends Omit<AgentProgressSnapshot/);
-	assert.match(cockpitSource, /value\.isSend !== true[\s\S]*value\.isInteraction !== true/);
+	assert.match(cockpitSource, /TEAMMATE_MESSAGE_EVENT[\s\S]*agentReads\.applyLegacyMessage\(payload\)/);
+	assert.match(storeSource, /payload\.isSend === true \|\| payload\.isInteraction === true/);
 	assert.doesNotMatch(cockpitSource, /agents\.apply(?:Started|Message|Complete)\([^\n]* as /);
 });
 
@@ -204,6 +264,14 @@ test("Cockpit consumes Maestro snapshots and emits versioned queries at session 
 	assert.match(source, /session_start[\s\S]*?emitMaestroQuery\(\)/);
 });
 
+test("Flow notifies Cockpit after every durable Todo mutation", () => {
+	const cockpitSource = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+	const flowSource = readFileSync(new URL("../../pi-maestro-flow/src/extension/index.ts", import.meta.url), "utf8");
+	assert.equal(MAESTRO_TODO_STATE_CHANGED_EVENT, "maestro:todo-state-changed");
+	assert.match(flowSource, /setTodoStateChangeListener\(\(\) => \{[\s\S]*?pi\.events\.emit\(MAESTRO_TODO_STATE_CHANGED_EVENT, \{ version: 1 \}\)/);
+	assert.match(cockpitSource, /pi\.events\.on\(MAESTRO_TODO_STATE_CHANGED_EVENT[\s\S]*?todos\.hydrateFromEntries\(ctx\.sessionManager\.getEntries\(\)\)/);
+});
+
 test("selected Cockpit sessions publish editor targets and route input through teammate registry", () => {
 	const source = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
 	assert.equal(COCKPIT_INPUT_TARGET_EVENT, "cockpit:input-target");
@@ -214,6 +282,21 @@ test("selected Cockpit sessions publish editor targets and route input through t
 	assert.match(source, /Symbol\.for\("pi-maestro-teammate\.mailbox-registry"\)/);
 	assert.doesNotMatch(source, /import\s*\{\s*MAILBOX_REGISTRY_KEY/);
 	assert.match(source, /if \(action === "handled"\) return \{ action: "handled" as const \}/);
+});
+
+test("Cockpit wires canonical target routing ahead of legacy and persistent routes", () => {
+	const source = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+	const canonical = source.indexOf("routeCanonicalTargetInput({");
+	const legacyWindow = source.indexOf("if (hashWindowRoute)");
+	const persistentWindow = source.indexOf("sessionUi.mode === \"window\"", legacyWindow);
+	const persistentAgent = source.indexOf("routeAgentInput(", persistentWindow);
+	assert.ok(canonical >= 0 && canonical < legacyWindow);
+	assert.ok(legacyWindow < persistentWindow && persistentWindow < persistentAgent);
+	assert.match(source, /createTargetAutocompleteProvider\([\s\S]*?createWindowAutocompleteProvider\(/u);
+	assert.match(source, /activateSsh: activateSshHost/u);
+	assert.match(source, /liveRegistry\?\.send\?\.\([\s\S]*?liveRegistry\?\.router\?\.route/u);
+	assert.match(source, /pi\.on\("before_agent_start"[\s\S]*?pendingTargetReference = undefined[\s\S]*?formatPendingTargetContext/u);
+	assert.match(source, /pi\.on\("agent_end"[\s\S]*?pendingTargetReference = undefined/u);
 });
 
 test("Cockpit defers settings-driven re-enable until the settings overlay is closed", () => {
@@ -265,18 +348,33 @@ test("Cockpit Agent modal opens from the Alt+R session list and shares the live 
 	assert.doesNotMatch(source, /AGENT_OVERLAY_KEY|registerShortcut\("alt\+a"/);
 	assert.match(source, /const selectedId = sessionUi\.selectedId\(mode\)/);
 	assert.match(source, /selectedIndex > 0[\s\S]*?allEntries\[selectedIndex\]![\s\S]*?endpoint\.id === selectedId \? tuiStatus\("selected"\)/);
+	assert.match(source, /sessionUi\.mode === "agent" \? "session\.agentListHint" : "session\.listHint"/);
+	assert.match(source, /showOwner = mode === "window" \|\| endpoint\.kind === "root"/);
 	assert.match(source, /if \(mode === "window"\) selectWindow\(endpoint\.id\)[\s\S]*?selectEndpoint\(endpoint\.id\)/);
 	assert.match(source, /previewAgent = endpoint\.kind === "agent"[\s\S]*?openAgentOverlay\(ctx\)/);
 	assert.match(source, /new AgentOverlay\(\{[\s\S]*?getAgents: \(\) => agents\.snapshot\(\)/);
 	assert.match(source, /ownedRender = \(\) => tui\.requestRender\(\)/);
 	assert.match(source, /activeAgentOverlayRender = ownedRender/);
-	assert.match(source, /capturedTui\?\.requestRender\(\);[\s\S]*?activeAgentOverlayRender\?\.\(\)/);
+	assert.match(source, /requestCapturedRender\(\);[\s\S]*?activeAgentOverlayRender\?\.\(\)/);
 	assert.match(source, /getExpanded: effectiveTodoExpanded/);
 	assert.match(source, /todoExpanded: effectiveTodoExpanded\(\)/);
 	assert.match(source, /const effectiveTodoExpanded = \(\): boolean =>\s*config\.todoExpanded/);
 	assert.match(source, /uninstallUi[\s\S]*?activeAgentOverlay\?\.finalize\(\)/);
 	assert.match(source, /session_start[\s\S]*?agentListScroll = \{ offset: 0, following: true \}/);
-	assert.match(source, /session_shutdown[\s\S]*?agents\.clear\(\);[\s\S]*?agentListScroll = \{ offset: 0, following: true \}/);
+	assert.match(source, /session_shutdown[\s\S]*?agentReads\.clear\(\);[\s\S]*?agentListScroll = \{ offset: 0, following: true \}/);
+});
+
+test("Cockpit projects Pi UI prompts as waiting without ending the running lifecycle", () => {
+	const source = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+	const handlersStart = source.indexOf('pi.on("ui_prompt_start"');
+	const handlersEnd = source.indexOf("// --- live elapsed for folded thinking rows ---", handlersStart);
+	assert.ok(handlersStart >= 0 && handlersEnd > handlersStart);
+	const promptHandlers = source.slice(handlersStart, handlersEnd);
+	assert.match(promptHandlers, /uiPromptDepth = nextUiPromptDepth\(uiPromptDepth, "start"\)/);
+	assert.match(promptHandlers, /nextUiPromptDepth\(uiPromptDepth, "end"\)/);
+	assert.doesNotMatch(promptHandlers, /running\s*=/);
+	assert.match(source, /session_start[\s\S]*?uiPromptDepth = 0;[\s\S]*?ambientSurfaces\.reset\(\)/);
+	assert.match(source, /session_shutdown[\s\S]*?runningStartedAt = undefined;[\s\S]*?uiPromptDepth = 0/);
 });
 
 test("Flow publishes authoritative bash_bg snapshots and Cockpit can request a refresh", () => {
@@ -321,6 +419,7 @@ test("Teammate's literal cockpit event constants match the public contract (CS-6
 	);
 	const cockpitEvents = await import("../src/public/v1/events.ts");
 	assert.equal(teammateEvents.COCKPIT_UI_OWNERSHIP_EVENT, "cockpit:ui-ownership");
+	assert.equal(teammateEvents.COCKPIT_UI_OWNERSHIP_QUERY_EVENT, cockpitEvents.COCKPIT_UI_OWNERSHIP_QUERY_EVENT);
 	assert.equal(teammateEvents.COCKPIT_SESSION_LIST_EVENT, cockpitEvents.COCKPIT_SESSION_LIST_EVENT);
 	assert.equal(teammateEvents.COCKPIT_PREEMPT_RESIZE_EVENT, cockpitEvents.COCKPIT_PREEMPT_RESIZE_EVENT);
 	assert.equal(

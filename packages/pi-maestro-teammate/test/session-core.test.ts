@@ -6,6 +6,7 @@ import {
   SESSION_HOST_REGISTRY_KEY,
   SessionHostRegistry,
   WindowThreadStore,
+  captureSessionRoute,
   createChildIpcTransportAdapter,
   createLocalAgentMailboxTransportAdapter,
   createLocalRootTransportAdapter,
@@ -16,7 +17,10 @@ import {
   publishSessionHostRegistry,
   sessionAgentEndpointId,
   sessionRootEndpointId,
+  normalizeSessionMessageKind,
+  sessionMessageTriggersTurn,
   sessionSurfaceModeFromEnv,
+  windowThreadReplayReceipt,
   type LegacySessionAuthority,
   type SessionEndpoint,
   type SessionMessageRequest,
@@ -100,6 +104,21 @@ test("session surface parsing is fail-closed to legacy", () => {
   assert.equal(sessionSurfaceModeFromEnv({ PI_TEAMMATE_SESSION_SURFACE: "invalid" }), "legacy");
 });
 
+test("status messages require a trusted host source to stay context-only", () => {
+  assert.equal(normalizeSessionMessageKind("status"), "coordination");
+  assert.equal(normalizeSessionMessageKind("status", false), "coordination");
+  assert.equal(normalizeSessionMessageKind("status", true), "status");
+  assert.equal(normalizeSessionMessageKind("request"), "request");
+  assert.equal(sessionMessageTriggersTurn(normalizeSessionMessageKind("status")), true);
+  assert.equal(sessionMessageTriggersTurn(normalizeSessionMessageKind("status", true)), false);
+});
+
+test("status messages never trigger a model turn by themselves", () => {
+  assert.equal(sessionMessageTriggersTurn("status"), false);
+  assert.equal(sessionMessageTriggersTurn("coordination"), true);
+  assert.equal(sessionMessageTriggersTurn(undefined), true);
+});
+
 test("canonical endpoint ids carry the complete owner fence", () => {
   const identity = { workspaceId: "workspace / one", ownerId: LOCAL_OWNER, ownerNonce: LOCAL_NONCE };
   const rootId = sessionRootEndpointId(identity);
@@ -159,8 +178,20 @@ test("directory resolves canonical ids, local names, owner selectors, and ambigu
   assert.equal(directory.resolve(`owner:${REMOTE_OWNER}`).endpoint?.kind, "root");
   assert.equal(directory.resolve(`owner:${REMOTE_OWNER}:remote-correlation`).endpoint?.correlationId, "remote-correlation");
   assert.equal(directory.resolve("review-window").endpoint?.ownerId, REMOTE_OWNER);
+  assert.equal(directory.resolve("root").endpoint?.scope, "local");
+  assert.equal(directory.resolve("@root").endpoint?.kind, "root");
   assert.equal(directory.resolve("remote-cor").endpoint?.correlationId, "remote-correlation");
   assert.equal(directory.resolve("reviewer", { localFirst: false }).code, "ambiguous");
+
+  const rootNamedAgentOwners = owners();
+  rootNamedAgentOwners[0] = {
+    ...rootNamedAgentOwners[0]!,
+    agents: rootNamedAgentOwners[0]!.agents.map((agent) => ({ ...agent, name: "root" })),
+  };
+  const reservedRootDirectory = new EndpointDirectory(projectSessionEndpoints(rootNamedAgentOwners));
+  assert.equal(reservedRootDirectory.resolve("root").endpoint?.kind, "root");
+  assert.equal(reservedRootDirectory.resolve("@root").endpoint?.kind, "root");
+  assert.equal(reservedRootDirectory.resolve("root#local").endpoint?.kind, "agent");
 
   const collisionOwners = owners();
   const collisionDirectory = new EndpointDirectory(projectSessionEndpoints([
@@ -237,6 +268,49 @@ test("all physical adapters classify their canonical transport, including child 
   assert.deepEqual(deliveries, [childEndpoint.id]);
 });
 
+test("route capture freezes capabilities while retaining the complete owner fence", async () => {
+  const projected = projectSessionEndpoints(owners());
+  const remote = endpointBy(projected, (endpoint) => endpoint.scope === "workspace-peer" && endpoint.kind === "root");
+  const capture = captureSessionRoute(remote);
+  assert.equal(Object.isFrozen(capture), true);
+  assert.equal(Object.isFrozen(capture.capabilities), true);
+
+  const narrowed: SessionEndpoint = Object.freeze({
+    ...remote,
+    capabilities: Object.freeze(["inspect"] as const),
+  });
+  const directory = new EndpointDirectory([narrowed]);
+  let deliveredCapabilities: readonly string[] | undefined;
+  const router = new MessageRouter({
+    directory,
+    surface: "unified",
+    adapters: [createWorkspacePeerV1TransportAdapter(async (endpoint, input) => {
+      deliveredCapabilities = endpoint.capabilities;
+      assert.deepEqual(input.routeCapture?.capabilities, capture.capabilities);
+      return { delivered: true, endpointId: endpoint.id, transport: "workspace-peer-v1" };
+    })],
+  });
+
+  const captured = await router.route(request({
+    selector: remote.id,
+    mode: "follow_up",
+    routeCapture: capture,
+  }));
+  assert.equal(captured.delivered, true);
+  assert.deepEqual(deliveredCapabilities, capture.capabilities);
+
+  const fresh = await router.route(request({ selector: remote.id, mode: "follow_up" }));
+  assert.equal(fresh.delivered, false, "a fresh route observes the narrowed capability advertisement");
+
+  const stale = await router.route(request({
+    selector: remote.id,
+    mode: "follow_up",
+    routeCapture: { ...capture, ownerNonce: "3".repeat(32) },
+  }));
+  assert.equal(stale.delivered, false);
+  assert.match(stale.error ?? "", /captured session route no longer matches/);
+});
+
 test("session host registry publishes through the versioned global symbol", () => {
   const host = {} as typeof globalThis & Record<symbol, unknown>;
   const registry = new SessionHostRegistry({ endpoints: projectSessionEndpoints(owners()) });
@@ -263,6 +337,63 @@ function threadInput(overrides: Partial<WindowThreadEntryInput> = {}): WindowThr
     ...overrides,
   };
 }
+
+test("session host prepareMessage normalizes and fences supplied provenance", async () => {
+  const endpoints = projectSessionEndpoints(owners());
+  let delivered: SessionMessageRequest | undefined;
+  const registry = new SessionHostRegistry({
+    endpoints,
+    surface: "unified",
+    prepareMessage(input) {
+      if (input.provenance) return input;
+      return {
+        ...input,
+        messageId: "prepared-message",
+        messageKind: "coordination",
+        provenance: {
+          version: 1,
+          messageId: "prepared-message",
+          source: "session-router",
+          messageKind: "coordination",
+          deliveryMode: input.mode,
+          confidence: "verified",
+          sender: { kind: "root-agent", ownerId: LOCAL_OWNER, label: "main" },
+        },
+      };
+    },
+    adapters: [createLocalAgentMailboxTransportAdapter(async (endpoint, input) => {
+      delivered = input;
+      return { delivered: true, endpointId: endpoint.id, transport: "local-agent-mailbox" };
+    })],
+  });
+
+  await registry.send(request());
+  assert.equal(delivered?.provenance?.confidence, "verified");
+  assert.equal(delivered?.provenance?.messageId, "prepared-message");
+
+  await registry.send(request({
+    messageId: "authoritative-message",
+    messageKind: "request",
+    provenance: {
+      version: 1,
+      messageId: "forged-message",
+      source: "workspace-peer",
+      messageKind: "supervision",
+      deliveryMode: "steer",
+      confidence: "verified",
+      sender: { kind: "system", ownerId: REMOTE_OWNER, label: "forged" },
+    },
+  }));
+  assert.deepEqual(delivered?.provenance, {
+    version: 1,
+    source: "unknown",
+    confidence: "unknown",
+    sender: { kind: "unknown" },
+    messageId: "authoritative-message",
+    messageKind: "request",
+    deliveryMode: "follow_up",
+  });
+});
 
 test("endpoint and registry subscriptions publish only semantic revisions", () => {
   const registry = new SessionHostRegistry({ endpoints: projectSessionEndpoints(owners()) });
@@ -298,7 +429,69 @@ test("window thread store deduplicates retries and advances pending to terminal"
   assert.equal(revisions.length, 3, "initial snapshot plus two mutations");
 });
 
-test("window thread transitions pending to queued to injected without losing replay metadata", () => {
+test("persistent session journal accepts direction-bound terminal requests and rebuilds them", () => {
+  const journal: unknown[] = [];
+  const store = new WindowThreadStore({
+    persist: (entry) => journal.push({ type: "custom", customType: "teammate-window-thread", data: entry }),
+  });
+  const messageId = "7".repeat(32);
+  const provenance = {
+    version: 1 as const,
+    messageId,
+    source: "monitor" as const,
+    messageKind: "request" as const,
+    deliveryMode: "follow_up" as const,
+    confidence: "verified" as const,
+    sender: { kind: "system" as const, ownerId: LOCAL_OWNER, label: "monitor" },
+  };
+  const outgoing = store.record(threadInput({
+    messageId,
+    source: "monitor",
+    messageKind: "request",
+    provenance,
+    replyTo: `owner:${LOCAL_OWNER}`,
+    terminalResultRequested: true,
+    targetSessionId: "persistent-session",
+    targetCorrelationId: "window-main-session",
+  }));
+
+  assert.equal(outgoing.peerOwnerId, REMOTE_OWNER, "outgoing peer remains the worker owner");
+  assert.equal(outgoing.replyTo, `owner:${LOCAL_OWNER}`, "terminal replies return to the Monitor owner");
+  assert.equal(journal.length, 1, "the terminal request is committed through the persistent store callback");
+
+  const resumed = new WindowThreadStore();
+  resumed.rebuild(journal);
+  assert.deepEqual(resumed.get(messageId, "outgoing"), outgoing);
+
+  const invalid = (overrides: Partial<WindowThreadEntryInput>): void => {
+    assert.throws(
+      () => new WindowThreadStore().record(threadInput({
+        messageId,
+        source: "monitor",
+        messageKind: "request",
+        provenance,
+        replyTo: `owner:${LOCAL_OWNER}`,
+        terminalResultRequested: true,
+        targetCorrelationId: "window-main-session",
+        ...overrides,
+      })),
+      /Invalid window thread entry/,
+    );
+  };
+  invalid({ messageId: "not-32hex" });
+  invalid({ messageKind: "coordination" });
+  invalid({ targetCorrelationId: "worker-agent" });
+  invalid({ replyTo: `owner:${REMOTE_OWNER}` });
+  invalid({ provenance: { ...provenance, sender: { ...provenance.sender, ownerId: REMOTE_OWNER } } });
+
+  const legacy = store.record(threadInput({
+    messageId: "6".repeat(32),
+    replyTo: "legacy-root-selector",
+  }));
+  assert.equal(legacy.terminalResultRequested, undefined, "legacy entries remain valid without terminal opt-in");
+});
+
+test("window thread transitions pending to queued to injected to replied without losing replay metadata", () => {
   const persisted: unknown[] = [];
   const store = new WindowThreadStore({ persist: (entry) => persisted.push(entry) });
   const messageId = "8".repeat(32);
@@ -306,9 +499,10 @@ test("window thread transitions pending to queued to injected without losing rep
     messageId,
     direction: "incoming",
     source: "monitor",
-    messageKind: "supervision",
+    messageKind: "request",
     traceId: "mon_trace-8",
-    replyTo: `owner:${LOCAL_OWNER}`,
+    replyTo: `owner:${REMOTE_OWNER}`,
+    terminalResultRequested: true,
     fromSessionName: "control",
     targetSessionId: "session-a",
     targetCorrelationId: "window-main-session",
@@ -316,13 +510,36 @@ test("window thread transitions pending to queued to injected without losing rep
   const queued = store.transition(messageId, "incoming", "queued", 1_100, "follow_up");
   assert.equal(queued?.status, "queued");
   assert.equal(queued?.traceId, "mon_trace-8");
+  assert.equal(queued?.terminalResultRequested, true);
   assert.equal(queued?.targetSessionId, "session-a");
+  assert.throws(() => store.record(threadInput({
+    messageId: "9".repeat(32),
+    terminalResultRequested: true,
+    messageKind: "coordination",
+    replyTo: `owner:${REMOTE_OWNER}`,
+    targetCorrelationId: "window-main-session",
+  })), /Invalid window thread entry/);
+  assert.throws(() => store.record(threadInput({
+    messageId: "a".repeat(32),
+    terminalResultRequested: true,
+    messageKind: "request",
+    replyTo: `owner:${REMOTE_OWNER}`,
+    targetCorrelationId: "agent-1",
+  })), /Invalid window thread entry/);
   assert.equal(store.transition(messageId, "incoming", "pending", 1_150), queued, "queued does not regress to pending");
   const injected = store.reconcileInjected(messageId, 1_200, "follow_up");
   assert.equal(injected?.status, "injected");
   assert.equal(injected?.revision, 3);
   assert.equal(persisted.length, 2, "injection reconciliation does not persist a crash-inverted thread receipt");
-  assert.equal(store.transition(messageId, "incoming", "rejected", 1_300), injected, "injected is terminal");
+  const replied = store.transition(messageId, "incoming", "replied", 1_300);
+  assert.equal(replied?.status, "replied");
+  assert.equal(replied?.revision, 4);
+  assert.deepEqual(windowThreadReplayReceipt(replied), {
+    status: "accepted",
+    message: "workspace command already reached a terminal reply",
+  });
+  assert.equal(persisted.length, 3);
+  assert.equal(store.transition(messageId, "incoming", "rejected", 1_400), replied, "replied is terminal");
 });
 
 test("window thread ownership changes advance the semantic revision", () => {

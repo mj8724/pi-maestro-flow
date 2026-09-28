@@ -23,7 +23,7 @@ export interface ModelRoutingRoleRules {
     thinking?: TeammateThinkingLevel | null;
     /** Per-role circuit breaker policy applied to the role's mapped model. */
     circuit?: ModelCircuitPolicy | null;
-    /** Assigned task type; outranks the agent's frontmatter taskType at routing time. */
+    /** Legacy persisted metadata. Task types only affect routing when supplied by the dispatch. */
     taskType?: TeammateTaskType | null;
 }
 /** User-editable metadata for a task type: trigger keywords, like a skill description. */
@@ -42,13 +42,19 @@ export interface ModelRoutingRules {
 export interface ModelRoutingProfile extends ModelRoutingRules {
     name: string;
 }
+export declare const TEAMMATE_SMART_MODES: readonly ["off", "economy", "balanced", "sota"];
+export type TeammateSmartMode = typeof TEAMMATE_SMART_MODES[number];
 export interface GlobalModelRoutingStore {
     version: 3;
     defaultProfile: string;
     profiles: Record<string, ModelRoutingProfile>;
     retiredProfileIds?: string[];
+    /** Require the root agent to consult model-availability using this selection strategy. */
+    smartMode?: Exclude<TeammateSmartMode, "off">;
     /** Ask the user to confirm/pick model provider + thinking before each root dispatch. */
     askBeforeDispatch?: boolean;
+    /** User-level interval for monitoring-only status turns while background work remains active. */
+    backgroundStatusHeartbeatMs?: number;
 }
 export interface ProjectModelRoutingStore {
     version: 3;
@@ -66,6 +72,8 @@ export interface ModelRoutingState {
     global: GlobalModelRoutingStore;
     project: ProjectModelRoutingStore;
     config: ModelRoutingConfig;
+    /** Effective smart model-selection strategy (global store, default off). */
+    smartMode: TeammateSmartMode;
     /** Effective ask-before-dispatch flag (global store, default off). */
     askBeforeDispatch: boolean;
     requestedProfile?: string;
@@ -92,6 +100,10 @@ export interface SessionModelRoutingStore {
     createdAtMs: number;
     rules: ModelRoutingRules;
 }
+/** Validate the canonical persisted V3 routing-rules grammar without normalizing it. */
+export declare function validateModelRoutingV3Rules(value: unknown): asserts value is ModelRoutingRules;
+/** Return whether a value is a canonical 1..48 character V3 routing profile ID. */
+export declare function isModelRoutingProfileId(value: unknown): value is string;
 /**
  * Persist a session-scoped routing override. Session overrides stack on top
  * of project overrides (and the active profile) and apply only to the single
@@ -100,6 +112,10 @@ export interface SessionModelRoutingStore {
  * ignored at read time, so a bad write never blocks dispatch.
  */
 export declare function saveSessionModelRoutingOverrides(cwd: string, sessionId: string, rules: ModelRoutingRules, globalFilePath?: string): ModelRoutingConfig;
+/** Persist the smart model-selection strategy on the global teammate model config. */
+export declare function setGlobalSmartMode(value: TeammateSmartMode | boolean, globalFilePath?: string): TeammateSmartMode;
+/** Effective smart model-selection strategy without a cwd (global store only). */
+export declare function getGlobalSmartMode(globalFilePath?: string): TeammateSmartMode;
 /**
  * Persist the ask-before-dispatch flag on the global teammate model config.
  * The flag is user-level (not per profile/project): it controls whether the
@@ -109,6 +125,8 @@ export declare function saveSessionModelRoutingOverrides(cwd: string, sessionId:
 export declare function setGlobalAskBeforeDispatch(enabled: boolean, globalFilePath?: string): boolean;
 /** Effective ask-before-dispatch flag without a cwd (global store only). */
 export declare function getGlobalAskBeforeDispatch(globalFilePath?: string): boolean;
+/** Effective monitoring-only background status heartbeat interval. */
+export declare function getGlobalBackgroundStatusHeartbeatMs(globalFilePath?: string): number;
 export declare function loadModelRoutingState(cwd: string, globalFilePath?: string, sessionId?: string): ModelRoutingState;
 export declare function loadModelRoutingConfig(cwd: string, globalFilePath?: string, sessionId?: string): ModelRoutingConfig;
 export interface ModelRoutingStorePair {
@@ -123,13 +141,24 @@ export interface ModelRoutingStoreContentPair {
 export declare function loadModelRoutingStores(globalFilePath: string, projectFilePath: string): ModelRoutingStorePair;
 /** @internal Publish a prepared Settings transaction through the routing lock/journal protocol. */
 export declare function replaceModelRoutingStores(globalFilePath: string, projectFilePath: string, expected: ModelRoutingStorePair, next: ModelRoutingStorePair, expectedContent?: ModelRoutingStoreContentPair): ModelRoutingStorePair;
-export declare function discoverRoutingTaskTypes(cwd: string, agents?: readonly {
+export declare function discoverRoutingTaskTypes(cwd: string, _agents?: readonly {
     taskType?: TeammateTaskType;
 }[], loadedConfig?: ModelRoutingConfig): TeammateTaskType[];
 export declare function saveProjectThinkingLevel(cwd: string, taskType: TeammateTaskType, thinking: TeammateThinkingLevel | null, globalFilePath?: string): ModelRoutingConfig;
 export declare function saveProjectModelMapping(cwd: string, taskType: TeammateTaskType, model: string | null, globalFilePath?: string): ModelRoutingConfig;
 export declare function saveProjectFallbackMapping(cwd: string, taskType: TeammateTaskType, models: string[] | null, globalFilePath?: string): ModelRoutingConfig;
 export declare function saveProjectRoleMapping(cwd: string, role: string, rules: ModelRoutingRoleRules | null, globalFilePath?: string): ModelRoutingConfig;
+/** A saved teammate model routing template (called a Profile in the Control Center). */
+export interface ModelRoutingProfileSummary {
+    id: string;
+    name: string;
+    active: boolean;
+    default: boolean;
+}
+/** List saved routing templates with the current project's active selection. */
+export declare function listModelRoutingProfiles(cwd: string, globalFilePath?: string): ModelRoutingProfileSummary[];
+/** Resolve a stable Profile id or display name without changing the selection. */
+export declare function resolveModelRoutingProfile(cwd: string, reference: string, globalFilePath?: string): ModelRoutingProfileSummary;
 export declare function saveGlobalProfileModelMapping(cwd: string, profileId: string, taskType: TeammateTaskType, model: string | null, globalFilePath?: string): ModelRoutingState;
 export declare function saveGlobalProfileThinkingLevel(cwd: string, profileId: string, taskType: TeammateTaskType, thinking: TeammateThinkingLevel | null, globalFilePath?: string): ModelRoutingState;
 export declare function saveGlobalProfileFallbackMapping(cwd: string, profileId: string, taskType: TeammateTaskType, models: string[] | null, globalFilePath?: string): ModelRoutingState;
@@ -151,6 +180,12 @@ export declare function createAndActivateGlobalModelRoutingProfile(cwd: string, 
 export declare function renameGlobalModelRoutingProfile(cwd: string, profileId: string, name: string, globalFilePath?: string): ModelRoutingState;
 export declare function setDefaultGlobalModelRoutingProfile(cwd: string, profileId: string, globalFilePath?: string): ModelRoutingState;
 export declare function setProjectActiveModelRoutingProfile(cwd: string, profileId: string, globalFilePath?: string): ModelRoutingState;
+/**
+ * Activate a saved routing template for this project by stable id or display
+ * name. Profile resolution and the project write share the existing global +
+ * project lock, so a concurrent rename/delete cannot race the selection.
+ */
+export declare function activateModelRoutingProfile(cwd: string, reference: string, globalFilePath?: string): ModelRoutingState;
 export declare function setProjectModelRoutingOverridesEnabled(cwd: string, enabled: boolean, globalFilePath?: string): ModelRoutingState;
 export declare function clearProjectModelRoutingOverrides(cwd: string, globalFilePath?: string): ModelRoutingState;
 export declare function promoteProjectModelRoutingOverrides(cwd: string, name: string, globalFilePath?: string): ModelRoutingState;
@@ -165,10 +200,10 @@ export declare function inferTaskTypeByKeywords(config: ModelRoutingConfig, task
 export declare function applyModelRouting(params: RunTeammateParams, cwd: string, availableModels?: readonly string[], globalFilePath?: string, inheritModel?: string, sessionId?: string): RunTeammateParams;
 /**
  * Sync per-role circuit policies from the routing config onto a circuit
- * breaker: each role rule with a `circuit` policy uses the assigned task
- * type's mapped model first, then the role model when the type has no model.
- * The breaker's policy map is rebuilt from the config on every call, so
- * removed policies do not linger.
+ * breaker. Circuit policies apply to the role's configured model; task-type
+ * routes are selected per dispatch and do not bind back to roles. The breaker's
+ * policy map is rebuilt from the config on every call, so removed policies do
+ * not linger.
  */
 export declare function syncModelCircuitPolicies(breaker: ModelCircuitBreaker, cwd: string, globalFilePath?: string): void;
 /** Reconcile registry-mode health against the dispatch projection's stable hash. */
@@ -229,6 +264,8 @@ export declare function formatModelRoutingConfig(cwd: string, agents?: readonly 
 }[], globalFilePath?: string, availableModels?: readonly string[]): string;
 export declare const TASK_TYPE_ROUTING_START_MARKER = "<!-- teammate-tasktype-routing:start -->";
 export declare const TASK_TYPE_ROUTING_END_MARKER = "<!-- teammate-tasktype-routing:end -->";
+export declare const SMART_MODEL_SELECTION_START_MARKER = "<!-- teammate-smart-model-selection:start -->";
+export declare const SMART_MODEL_SELECTION_END_MARKER = "<!-- teammate-smart-model-selection:end -->";
 /**
  * Inject concise taskType model-routing guidance for agents that can dispatch
  * teammates. Replaces an existing block in place so repeated injection stays
@@ -237,3 +274,8 @@ export declare const TASK_TYPE_ROUTING_END_MARKER = "<!-- teammate-tasktype-rout
 export declare function appendTaskTypeRoutingContext(systemPrompt: string, cwd: string, agents?: readonly {
     taskType?: TeammateTaskType;
 }[], globalFilePath?: string, availableModels?: readonly string[]): string;
+/**
+ * Inject the root-agent smart selection workflow without embedding volatile
+ * benchmark data. model-availability remains the single runtime data source.
+ */
+export declare function appendSmartModelSelectionContext(systemPrompt: string, smartMode: TeammateSmartMode, askBeforeDispatch: boolean): string;

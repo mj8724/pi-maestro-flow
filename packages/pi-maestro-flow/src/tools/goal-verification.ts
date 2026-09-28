@@ -26,6 +26,7 @@ interface RunTeammateParams {
     prompt: string;
     taskType?: string;
     thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+    fallbackModels?: string[];
     timeoutMs?: number;
     outputSchema?: Record<string, unknown>;
   }>;
@@ -128,12 +129,14 @@ export const MAX_OBJECTIVE_LENGTH = 4_000;
 export const MAX_COMPLETION_SUMMARY_CHARS = 4_000;
 export const MAX_ACCEPTANCE_COMMANDS = 5;
 export const MAX_ACCEPTANCE_COMMAND_CHARS = 500;
-const VERIFIER_TIMEOUT_MS = 180_000;
+/** @internal */
+export const GOAL_VERIFIER_TIMEOUT_MS = 600_000;
 const MAX_VERIFICATION_FAILURES = 3;
 const MAX_VERIFIER_EVIDENCE_ITEMS = 24;
 const MAX_VERIFIER_EVIDENCE_ITEM_CHARS = 1_200;
 const MAX_VERIFIER_EVIDENCE_CHARS = 12_000;
-const ACCEPTANCE_COMMAND_TIMEOUT_MS = 60_000;
+/** @internal */
+export const GOAL_ACCEPTANCE_COMMAND_TIMEOUT_MS = 300_000;
 const ACCEPTANCE_OUTPUT_CHARS = 1_500;
 
 const NON_RETRYABLE_RE =
@@ -158,7 +161,8 @@ export interface GoalVerificationBridge {
   set verificationInFlight(value: VerificationInFlight | undefined);
   getWorkflowSnapshot(): WorkflowSnapshot | undefined;
   refreshWorkflowSnapshot(): Promise<WorkflowSnapshot | undefined>;
-  pauseGoal(goal: ActiveGoal): ActiveGoal;
+  fenceGoalLifecycle(): void;
+  pauseGoal(goal: ActiveGoal, reason?: ActiveGoal["pauseReason"]): ActiveGoal;
   updateUsage(goal: ActiveGoal, ctx: GoalContext): void;
   persistGoal(goal: ActiveGoal): void;
   commitVerifiedCompletion(goal: ActiveGoal, ctx: GoalContext): void;
@@ -257,8 +261,9 @@ async function runVerifier(
         const raw = await runTeammateFn(
           verifierParams(
             dispatchContext.task,
-            dispatchContext.timeoutMs ?? VERIFIER_TIMEOUT_MS,
+            dispatchContext.timeoutMs ?? GOAL_VERIFIER_TIMEOUT_MS,
             dispatchContext.outputSchema,
+            mainSessionModelFallback(ctx),
           ),
           { ...options, signal: dispatchContext.signal },
         );
@@ -268,7 +273,7 @@ async function runVerifier(
       },
       {
         task: verifyTask,
-        deadlineMs: VERIFIER_TIMEOUT_MS,
+        deadlineMs: GOAL_VERIFIER_TIMEOUT_MS,
         maxFailures: MAX_VERIFICATION_FAILURES,
         outputSchema: VERIFIER_OUTPUT_SCHEMA,
         fallbackTextParser: parseVerifierOutput,
@@ -351,9 +356,9 @@ async function runAcceptanceCommand(command: string, cwd: string): Promise<Accep
       timedOut = true;
       try { child?.kill("SIGKILL"); } catch { /* already exited */ }
       finish(null);
-    }, ACCEPTANCE_COMMAND_TIMEOUT_MS);
+    }, GOAL_ACCEPTANCE_COMMAND_TIMEOUT_MS);
     try {
-      child = spawn(command, { shell: true, cwd });
+      child = spawn(command, { shell: true, cwd, windowsHide: true });
       const append = (chunk: Buffer | string) => {
         if (output.length < ACCEPTANCE_OUTPUT_CHARS * 2) output += String(chunk);
       };
@@ -448,8 +453,23 @@ function verifierParams(
   task: string,
   timeoutMs: number,
   outputSchema: Record<string, unknown> = VERIFIER_OUTPUT_SCHEMA,
+  fallbackModels: string[] = [],
 ): RunTeammateParams {
-  return { tasks: [{ agent: "verifier", prompt: task, timeoutMs, outputSchema }] };
+  return {
+    tasks: [{
+      agent: "verifier",
+      taskType: "verification",
+      prompt: task,
+      timeoutMs,
+      outputSchema,
+      ...(fallbackModels.length > 0 ? { fallbackModels } : {}),
+    }],
+  };
+}
+
+function mainSessionModelFallback(ctx: GoalContext): string[] {
+  const model = ctx.model;
+  return model?.provider && model.id ? [`${model.provider}/${model.id}`] : [];
 }
 
 /**
@@ -932,13 +952,45 @@ export function hasMatchingWorkflowBinding(
 ): boolean {
   return Boolean(
     goal.workflowSessionId
-    && goal.workflowSessionGeneration !== undefined
     && snapshot?.source === "canonical"
     && snapshot.canonicalClaim?.status === "valid"
     && snapshot.canonicalClaim.activeSessionId === goal.workflowSessionId
     && goal.workflowSessionId === snapshot.session?.sessionId
-    && goal.workflowSessionGeneration === snapshot.sessionGeneration
   );
+}
+
+export function isTerminalCanonicalWorkflow(snapshot: WorkflowSnapshot | undefined): boolean {
+  if (snapshot?.source !== "canonical" || !snapshot.session) return false;
+  const derived = deriveWorkflowStatus(snapshot);
+  return derived.authority === "execution-derived"
+    ? derived.lifecycle === "archived" || snapshot.execution?.status === "sealed"
+    : snapshot.session.status === "sealed" || snapshot.session.status === "archived";
+}
+
+function canonicalWorkflowAdmissionIssue(
+  goal: Pick<ActiveGoal, "workflowSessionId" | "workflowSessionGeneration">,
+  snapshot: WorkflowSnapshot | undefined,
+): string | undefined {
+  const boundSessionId = goal.workflowSessionId;
+  if (!boundSessionId || snapshot?.canonicalClaim?.status === "invalid") return undefined;
+  const canonicalGoal = goal.workflowSessionGeneration?.startsWith("canonical:") ?? false;
+  const canonicalSnapshot = snapshot?.source === "canonical";
+  if (!canonicalGoal && !canonicalSnapshot) return undefined;
+
+  if (snapshot?.session?.sessionId === boundSessionId && isTerminalCanonicalWorkflow(snapshot)) {
+    return `Goal is bound to terminal canonical Workflow Session ${boundSessionId}. `
+      + `Use run-control { argv: ["session","status","--session","${boundSessionId}","--json"] } `
+      + "to inspect its sealed authority; do not retry Goal completion.";
+  }
+  if (hasMatchingWorkflowBinding(goal, snapshot)) return undefined;
+
+  const currentSessionId = snapshot?.session?.sessionId
+    ?? snapshot?.canonicalClaim?.activeSessionId
+    ?? "(none)";
+  const statusSessionId = currentSessionId === "(none)" ? boundSessionId : currentSessionId;
+  return `Goal is bound to canonical Workflow Session ${boundSessionId}, but current canonical authority is ${currentSessionId}. `
+    + `Use run-control { argv: ["session","status","--session","${statusSessionId}","--json"] } `
+    + "to re-read authority and continue the canonical Run; do not retry Goal completion.";
 }
 
 function shouldApplyCompletionBlockers(
@@ -1081,7 +1133,7 @@ function isSince(timestamp: unknown, since: number): boolean {
 
 type VerificationOutcome =
   | { status: "done" }
-  | { status: "continue" | "hold"; reason: string };
+  | { status: "continue" | "hold" | "paused"; reason: string };
 
 async function verifyByAcceptanceCommands(goal: ActiveGoal, ctx: GoalContext): Promise<VerifierVerdict> {
   const bridge = getGoalVerificationBridge();
@@ -1126,8 +1178,19 @@ export async function verifyGoalCompletion(
   }
 
   const workflowSnapshot = bridge.getWorkflowSnapshot();
-  const completionFence = canonicalCompletionFence(bridge.activeGoal, workflowSnapshot);
-  const canonicalBlockers = shouldApplyCompletionBlockers(bridge.activeGoal, workflowSnapshot)
+  const goalAtAdmission = bridge.activeGoal;
+  const bindingIssue = canonicalWorkflowAdmissionIssue(goalAtAdmission, workflowSnapshot);
+  if (bindingIssue) {
+    bridge.fenceGoalLifecycle();
+    const paused = bridge.pauseGoal(goalAtAdmission, "gate");
+    bridge.activeGoal = paused;
+    bridge.updateUsage(paused, ctx);
+    bridge.persistGoal(paused);
+    bridge.updateStatusLine(ctx, paused);
+    return { status: "paused", reason: bindingIssue };
+  }
+  const completionFence = canonicalCompletionFence(goalAtAdmission, workflowSnapshot);
+  const canonicalBlockers = shouldApplyCompletionBlockers(goalAtAdmission, workflowSnapshot)
     ? canonicalCompletionBlockers(workflowSnapshot)
     : [];
   if (canonicalBlockers.length > 0) {
@@ -1170,27 +1233,32 @@ export async function verifyGoalCompletion(
   }
 
   if (verdict.status === "error") {
-    // Verifier infrastructure fault (non-zero exit, missing structured output,
-    // evidence collection failure). This is not the Goal's fault, so it must not
-    // consume the failure budget — but it still needs a bound of its own. A
-    // persistent fault (teammate package absent, extension API uninitialized)
-    // otherwise leaves the Goal permanently un-completable, the Todo gate
-    // permanently closed, and the model retrying forever with no escalation.
+    // Verifier infrastructure faults are not Goal failures. The verifier dispatch
+    // already tries its configured verification model and the active main-session
+    // model in an isolated read-only verifier context before reaching this branch.
     const infraErrorStreak = (bridge.activeGoal.infraErrorStreak ?? 0) + 1;
+    const infraDetail = boundedSecretText(verdict.reasoning, 400);
     if (infraErrorStreak >= MAX_VERIFICATION_FAILURES) {
-      bridge.activeGoal = bridge.pauseGoal({ ...bridge.activeGoal, infraErrorStreak });
+      bridge.activeGoal = bridge.pauseGoal({
+        ...bridge.activeGoal,
+        infraErrorStreak,
+        lastVerificationFailure: infraDetail,
+      }, "verification");
       bridge.persistGoal(bridge.activeGoal);
       bridge.updateStatusLine(ctx, bridge.activeGoal);
-      ctx.ui.notify(`Goal paused: the verifier failed with an infrastructure error ${infraErrorStreak} times in a row, so completion cannot be checked. Fix the verifier, then use /goal resume.`, "warning");
+      ctx.ui.notify(`Goal verification blocked: the independent verifier failed with an infrastructure error ${infraErrorStreak} times in a row. Fix the verifier, then use /goal resume.`, "warning");
       return { status: "hold", reason: verdict.reasoning };
     }
-    bridge.activeGoal = { ...bridge.activeGoal, infraErrorStreak };
+    bridge.activeGoal = {
+      ...bridge.activeGoal,
+      infraErrorStreak,
+      lastVerificationFailure: infraDetail,
+    };
     bridge.updateUsage(bridge.activeGoal, ctx);
     bridge.persistGoal(bridge.activeGoal);
     bridge.updateStatusLine(ctx, bridge.activeGoal);
-    const infraDetail = boundedSecretText(verdict.reasoning, 400);
     ctx.ui.notify(
-      `Goal verifier hit an infrastructure error; the attempt was not counted. Re-request completion to retry.${infraDetail ? ` Reason: ${infraDetail}` : ""}`,
+      `Goal verifier hit an infrastructure error after model fallback; the attempt was not counted. Re-request completion to retry.${infraDetail ? ` Reason: ${infraDetail}` : ""}`,
       "warning",
     );
     return { status: "continue", reason: verdict.reasoning };
@@ -1200,14 +1268,25 @@ export async function verifyGoalCompletion(
   // healthy — the infra streak only bounds *consecutive* faults.
   if (verdict.status === "inconclusive") {
     const verificationFailures = (bridge.activeGoal.verificationFailures ?? 0) + 1;
+    const inconclusiveDetail = boundedSecretText(verdict.reasoning, 400);
     if (verificationFailures >= MAX_VERIFICATION_FAILURES) {
-      bridge.activeGoal = bridge.pauseGoal({ ...bridge.activeGoal, verificationFailures, infraErrorStreak: 0 });
+      bridge.activeGoal = bridge.pauseGoal({
+        ...bridge.activeGoal,
+        verificationFailures,
+        infraErrorStreak: 0,
+        lastVerificationFailure: inconclusiveDetail,
+      }, "verification");
       bridge.persistGoal(bridge.activeGoal);
       bridge.updateStatusLine(ctx, bridge.activeGoal);
-      ctx.ui.notify(`Goal paused after ${verificationFailures} inconclusive verification attempts. Use /goal resume to retry.`, "warning");
+      ctx.ui.notify(`Goal verification blocked after ${verificationFailures} inconclusive attempts. Use /goal resume to retry.`, "warning");
       return { status: "hold", reason: verdict.reasoning };
     }
-    bridge.activeGoal = { ...bridge.activeGoal, verificationFailures, infraErrorStreak: 0 };
+    bridge.activeGoal = {
+      ...bridge.activeGoal,
+      verificationFailures,
+      infraErrorStreak: 0,
+      lastVerificationFailure: inconclusiveDetail,
+    };
     bridge.updateUsage(bridge.activeGoal, ctx);
     bridge.persistGoal(bridge.activeGoal);
     bridge.updateStatusLine(ctx, bridge.activeGoal);

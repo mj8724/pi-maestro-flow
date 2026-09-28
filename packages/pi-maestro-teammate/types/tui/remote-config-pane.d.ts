@@ -19,6 +19,7 @@ export type RemotePaneRow = {
     user: string;
     port: number;
     keyPrefix: string;
+    sshHostRef?: string;
     scope: RemotePaneScope;
     hidden?: boolean;
 } | {
@@ -27,6 +28,14 @@ export type RemotePaneRow = {
     host: string;
     driver: string;
     cwd: string;
+    scope: RemotePaneScope;
+    hidden?: boolean;
+} | {
+    kind: "workspace";
+    workspaceRef: string;
+    host: string;
+    cwd: string;
+    minimumWindowProtocol: number;
     scope: RemotePaneScope;
     hidden?: boolean;
 };
@@ -52,12 +61,23 @@ export type RemotePaneAction = {
     kind: "remote-new-target";
     scope: RemotePaneScope;
 } | {
+    kind: "remote-edit-workspace";
+    workspaceRef: string;
+    scope: RemotePaneScope;
+} | {
+    kind: "remote-new-workspace";
+    scope: RemotePaneScope;
+} | {
     kind: "remote-delete-host";
     hostId: string;
     scope: RemotePaneScope;
 } | {
     kind: "remote-delete-target";
     targetId: string;
+    scope: RemotePaneScope;
+} | {
+    kind: "remote-delete-workspace";
+    workspaceRef: string;
     scope: RemotePaneScope;
 } | {
     kind: "remote-scope";

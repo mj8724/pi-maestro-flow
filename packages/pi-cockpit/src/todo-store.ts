@@ -48,6 +48,17 @@ function asSkills(value: unknown): TodoSkill[] {
 	return skills;
 }
 
+function sameActor(left: TodoActor | undefined, right: TodoActor | undefined): boolean {
+	return left?.id === right?.id && left?.label === right?.label;
+}
+
+function sameSkills(left: readonly TodoSkill[], right: readonly TodoSkill[]): boolean {
+	return left.length === right.length && left.every((skill, index) => {
+		const candidate = right[index];
+		return candidate !== undefined && skill.name === candidate.name && skill.role === candidate.role;
+	});
+}
+
 // Map the todo tool's status strings onto our four display states.
 // "deleted" is returned verbatim so the caller can drop the task.
 export function mapStatus(raw: unknown): TodoState | "deleted" {
@@ -74,6 +85,8 @@ export function mapStatus(raw: unknown): TodoState | "deleted" {
 // The snapshot is authoritative for both cold start and live refresh.
 export class TodoStore {
 	private items = new Map<string, TodoItem>();
+	/** Bumped on every accepted mutation; render memo fingerprints read it. */
+	revision = 0;
 
 	hydrateFromEntries(entries: readonly RawEntry[]): boolean {
 		let entry: RawEntry | undefined;
@@ -115,10 +128,15 @@ export class TodoStore {
 				|| item.status !== candidate.status
 				|| item.subject !== candidate.subject
 				|| item.blockedBy.length !== candidate.blockedBy.length
-				|| item.blockedBy.some((id, blockedIndex) => id !== candidate.blockedBy[blockedIndex]);
+				|| item.blockedBy.some((id, blockedIndex) => id !== candidate.blockedBy[blockedIndex])
+				|| !sameActor(item.createdBy, candidate.createdBy)
+				|| !sameActor(item.assignee, candidate.assignee)
+				|| !sameSkills(item.skills, candidate.skills)
+				|| item.updatedAt !== candidate.updatedAt;
 		});
 		if (!changed) return false;
 		this.items = next;
+		this.revision += 1;
 		return true;
 	}
 
@@ -131,6 +149,8 @@ export class TodoStore {
 	}
 
 	clear(): void {
+		if (this.items.size === 0) return;
 		this.items.clear();
+		this.revision += 1;
 	}
 }

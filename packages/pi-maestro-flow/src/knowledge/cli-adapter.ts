@@ -216,6 +216,8 @@ export interface KnowledgeStageOptions {
    * `--transcript-quote <path>` 透传（不新建临时文件）。
    */
   transcriptQuoteFile?: string;
+  /** Host-validated private execution authority descriptor for external writes. */
+  executionAuthorityFile?: string;
 }
 
 export interface KnowledgeStageResult {
@@ -226,10 +228,31 @@ export interface KnowledgeStageResult {
   signal_recorded: number;
 }
 
+export interface KnowledgeSearchOptions {
+  kind?: "spec" | "knowhow";
+  limit?: number;
+  signal?: AbortSignal;
+}
+
+export interface KnowledgeSearchResult {
+  query: string;
+  count: number;
+  results: unknown[];
+  [key: string]: unknown;
+}
+
+export interface KnowledgeLoadResult {
+  id: string;
+  kind: "spec" | "knowhow";
+  content: string;
+}
+
 export interface KnowledgeResolveOptions {
   as: KnowledgeResolutionChoice;
   target?: string;
   reason: string;
+  /** Cancels the owned Maestro CLI process tree. */
+  signal?: AbortSignal;
 }
 
 export interface ResolveManyItem extends KnowledgeResolveOptions {
@@ -247,22 +270,58 @@ export class KnowledgeCliAdapter {
     private readonly runner: RunCliRunner = defaultRunner,
   ) {}
 
-  async review(sessionId: string, options: { refresh?: boolean } = {}): Promise<KnowledgeReviewView> {
+  async review(
+    sessionId: string,
+    options: { refresh?: boolean; signal?: AbortSignal } = {},
+  ): Promise<KnowledgeReviewView> {
     return this.invokeJson<KnowledgeReviewView>([
       "knowledge", "review", required(sessionId, "sessionId"),
       ...(options.refresh ? ["--refresh"] : []),
       "--json",
       "--workflow-root", this.workflowRoot,
-    ]);
+    ], options.signal);
   }
 
-  async audit(scope: "spec" | "knowhow" | "all" = "all"): Promise<KnowledgeAudit> {
+  async search(query: string, options: KnowledgeSearchOptions = {}): Promise<KnowledgeSearchResult> {
+    const limit = options.limit;
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)) {
+      throw new Error("limit must be an integer in [1, 100]");
+    }
+    const result = await this.invokeJson<KnowledgeSearchResult>([
+      "search", required(query, "query"),
+      ...(options.kind ? ["--type", options.kind] : []),
+      ...(limit === undefined ? [] : ["--limit", String(limit)]),
+      "--json",
+      "--workflow-root", this.workflowRoot,
+    ], options.signal);
+    if (!Array.isArray(result.results) || !Number.isSafeInteger(result.count) || result.count < 0) {
+      throw new Error("maestro search returned an unsupported JSON schema");
+    }
+    return result;
+  }
+
+  async load(kind: "spec" | "knowhow", id: string, options: { signal?: AbortSignal } = {}): Promise<KnowledgeLoadResult> {
+    // `maestro load` resolves the repository from cwd and intentionally has no
+    // --workflow-root option in the supported CLI schema.
+    const args = ["load", "--type", kind, "--id", required(id, "id")];
+    const result = await this.runner(args, this.workflowRoot, { signal: options.signal });
+    if (result.exitCode !== 0) {
+      throw new Error(`maestro ${args.join(" ")} failed (${result.exitCode}): ${result.stderr || result.stdout}`);
+    }
+    if (!result.stdout.trim()) throw new Error(`maestro ${args.join(" ")} returned empty output`);
+    return { id, kind, content: result.stdout };
+  }
+
+  async audit(
+    scope: "spec" | "knowhow" | "all" = "all",
+    options: { signal?: AbortSignal } = {},
+  ): Promise<KnowledgeAudit> {
     return this.invokeJson<KnowledgeAudit>([
       "knowledge", "audit",
       "--scope", scope,
       "--json",
       "--workflow-root", this.workflowRoot,
-    ]);
+    ], options.signal);
   }
 
   async resolve(sessionId: string, candidateId: string, options: KnowledgeResolveOptions): Promise<KnowledgeReviewView> {
@@ -274,24 +333,38 @@ export class KnowledgeCliAdapter {
       "--reason", required(options.reason, "reason"),
       "--json",
       "--workflow-root", this.workflowRoot,
-    ]);
+    ], options.signal);
   }
 
-  async resolveMany(sessionId: string, items: readonly ResolveManyItem[]): Promise<ResolveManyResult> {
+  async resolveMany(
+    sessionId: string,
+    items: readonly ResolveManyItem[],
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ResolveManyResult> {
     const failed: Array<{ candidateId: string; error: string }> = [];
     let resolved = 0;
     for (const item of items) {
+      const signal = options.signal ?? item.signal;
       try {
-        await this.resolve(sessionId, item.candidateId, { as: item.as, target: item.target, reason: item.reason });
+        await this.resolve(sessionId, item.candidateId, {
+          as: item.as,
+          target: item.target,
+          reason: item.reason,
+          signal,
+        });
         resolved += 1;
       } catch (error) {
+        if (signal?.aborted || isAbortError(error)) throw error;
         failed.push({ candidateId: item.candidateId, error: errorMessage(error) });
       }
     }
     return { resolved, failed };
   }
 
-  async promote(sessionId: string, options: { candidates?: readonly string[]; all?: boolean }): Promise<KnowledgePromoteResult> {
+  async promote(
+    sessionId: string,
+    options: { candidates?: readonly string[]; all?: boolean; signal?: AbortSignal },
+  ): Promise<KnowledgePromoteResult> {
     const candidates = options.candidates ?? [];
     if (!options.all && candidates.length === 0) {
       throw new Error("promote requires at least one candidate id or --all");
@@ -302,10 +375,13 @@ export class KnowledgeCliAdapter {
       ...(options.all ? ["--all"] : []),
       "--json",
       "--workflow-root", this.workflowRoot,
-    ]);
+    ], options.signal);
   }
 
-  async recordInputs(options: KnowledgeRecordOptions): Promise<KnowledgeRecordResult> {
+  async recordInputs(
+    options: KnowledgeRecordOptions,
+    invocation: { signal?: AbortSignal } = {},
+  ): Promise<KnowledgeRecordResult> {
     const ids = options.knowledgeIds.map((id) => id.trim()).filter(Boolean);
     if (ids.length === 0) throw new Error("knowledgeIds must be non-empty");
     return this.invokeJson<KnowledgeRecordResult>([
@@ -317,10 +393,13 @@ export class KnowledgeCliAdapter {
       ...(options.sessionId ? ["--session", required(options.sessionId, "sessionId")] : []),
       "--json",
       "--workflow-root", this.workflowRoot,
-    ]);
+    ], invocation.signal);
   }
 
-  async stage(options: KnowledgeStageOptions): Promise<KnowledgeStageResult> {
+  async stage(
+    options: KnowledgeStageOptions,
+    invocation: { signal?: AbortSignal } = {},
+  ): Promise<KnowledgeStageResult> {
     const target = required(options.target, "target");
     const title = required(options.title, "title");
     const content = required(options.content, "content");
@@ -331,7 +410,7 @@ export class KnowledgeCliAdapter {
       throw new Error("signalIds requires signal");
     }
     const args = [
-      "knowledge", "stage", target, title, content,
+      "knowledge", "stage", target, title,
       ...(options.sessionId ? ["--session", required(options.sessionId, "sessionId")] : []),
       ...(options.runId ? ["--run", required(options.runId, "runId")] : []),
       ...(options.action ? ["--action", options.action] : []),
@@ -339,6 +418,7 @@ export class KnowledgeCliAdapter {
       ...(options.evidence?.length ? ["--evidence", options.evidence.join(",")] : []),
       ...(options.signal ? ["--signal", options.signal] : []),
       ...(options.signalIds?.length ? ["--signal-ids", options.signalIds.join(",")] : []),
+      ...(options.executionAuthorityFile ? ["--execution-authority", required(options.executionAuthorityFile, "executionAuthorityFile")] : []),
       "--json",
       "--workflow-root", this.workflowRoot,
     ];
@@ -347,35 +427,43 @@ export class KnowledgeCliAdapter {
     // os.tmpdir() 下的私有临时目录；argv 只出现文件路径，quote 原文不进进程列表。
     // 显式 transcriptQuote（JSON 字符串）优先于 transcriptQuoteFile。
     let transcriptQuotePath: string | undefined;
-    let transcriptQuoteTmpDir: string | undefined;
+    let privateTmpDir: string | undefined;
     try {
+      // Candidate content is sensitive and may be large. Keep it out of argv and
+      // process listings; the current Maestro CLI accepts only --content-file.
+      privateTmpDir = await mkdtemp(join(tmpdir(), "pi-knowledge-stage-"));
+      const contentPath = join(privateTmpDir, "content.md");
+      await writeFile(contentPath, content, { encoding: "utf8", mode: 0o600 });
+      args.push("--content-file", contentPath);
       if (options.transcriptQuote !== undefined) {
-        transcriptQuoteTmpDir = await mkdtemp(join(tmpdir(), "pi-knowledge-transcript-"));
-        transcriptQuotePath = join(transcriptQuoteTmpDir, "quote.json");
+        transcriptQuotePath = join(privateTmpDir, "quote.json");
         await writeFile(transcriptQuotePath, options.transcriptQuote, { encoding: "utf8", mode: 0o600 });
       } else if (options.transcriptQuoteFile !== undefined) {
         transcriptQuotePath = required(options.transcriptQuoteFile, "transcriptQuoteFile");
       }
       if (transcriptQuotePath) args.push("--transcript-quote", transcriptQuotePath);
-      return await this.invokeJson<KnowledgeStageResult>(args);
+      const result = await this.invokeJson<KnowledgeStageResult>(args, invocation.signal);
+      if (typeof result.candidate_id !== "string" || result.candidate_id.trim() === "") {
+        throw new Error("maestro knowledge stage returned an unsupported JSON schema");
+      }
+      return result;
     } finally {
-      if (transcriptQuoteTmpDir) {
+      if (privateTmpDir) {
         try {
-          await rm(transcriptQuoteTmpDir, { recursive: true, force: true });
+          await rm(privateTmpDir, { recursive: true, force: true });
         } catch (error) {
-          // Cleanup failure must be visible because the directory contains a
-          // transcript quote. Do not fail an otherwise successful stage, but
-          // surface the residual path for operator cleanup/audit.
+          // Cleanup failure must be visible because the directory contains
+          // candidate content and may contain a transcript quote.
           console.warn(
-            `[pi-maestro-flow][knowledge] failed to remove transcript temp directory ${transcriptQuoteTmpDir}: ${errorMessage(error)}`,
+            `[pi-maestro-flow][knowledge] failed to remove stage temp directory ${privateTmpDir}: ${errorMessage(error)}`,
           );
         }
       }
     }
   }
 
-  private async invokeJson<T>(args: readonly string[]): Promise<T> {
-    const result = await this.runner(args, this.workflowRoot);
+  private async invokeJson<T>(args: readonly string[], signal?: AbortSignal): Promise<T> {
+    const result = await this.runner(args, this.workflowRoot, { signal });
     if (result.exitCode !== 0) {
       throw new Error(`maestro ${args.join(" ")} failed (${result.exitCode}): ${result.stderr || result.stdout}`);
     }
@@ -421,6 +509,10 @@ function required(value: string, label: string): string {
   const normalized = value.trim();
   if (!normalized) throw new Error(`${label} must be non-empty`);
   return normalized;
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError";
 }
 
 function errorMessage(error: unknown): string {

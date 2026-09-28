@@ -1,6 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { statusText, titleFor, workingMessage, type AmbientState } from "../src/ambient.ts";
+import {
+	AmbientSurfaceCache,
+	nextUiPromptDepth,
+	shouldHideWorkingDuration,
+	statusText,
+	titleFor,
+	workingMessage,
+	type AmbientState,
+} from "../src/ambient.ts";
 import type { AgentRow, BashBgJob, TodoItem } from "../src/types.ts";
 import { cockpitTuiLocale } from "../src/tui-i18n.ts";
 
@@ -78,6 +86,46 @@ test("workingMessage omits a frozen elapsed in static mode", () => {
 	});
 	assert.equal(workingMessage(staticState, 4_200), "\x1b[3mteammate-wait\x1b[23m");
 	assert.equal(workingMessage(staticState, 66_400), "\x1b[3mteammate-wait\x1b[23m");
+});
+
+test("regular main-screen working rows stay stable while fullscreen keeps live duration", () => {
+	assert.equal(shouldHideWorkingDuration("regular", false), true);
+	assert.equal(shouldHideWorkingDuration(undefined, false), true);
+	assert.equal(shouldHideWorkingDuration("fullscreen", false), false);
+	assert.equal(shouldHideWorkingDuration("fullscreen", true), true);
+
+	const regular = state({
+		running: true,
+		activeTool: "teammate",
+		workingStartedAt: 1_000,
+		hideLiveDuration: shouldHideWorkingDuration("regular", false),
+	});
+	assert.equal(workingMessage(regular, 4_200), "\x1b[3mteammate\x1b[23m");
+	assert.equal(workingMessage(regular, 66_400), "\x1b[3mteammate\x1b[23m");
+
+	const fullscreen = { ...regular, hideLiveDuration: shouldHideWorkingDuration("fullscreen", false) };
+	assert.equal(workingMessage(fullscreen, 66_400), "\x1b[3mteammate 1m05s\x1b[23m");
+});
+
+test("UI prompt depth nests, saturates at zero, and projects a waiting state without ending the turn", () => {
+	let depth = nextUiPromptDepth(0, "start");
+	depth = nextUiPromptDepth(depth, "start");
+	assert.equal(depth, 2);
+	depth = nextUiPromptDepth(depth, "end");
+	assert.equal(depth, 1);
+	depth = nextUiPromptDepth(nextUiPromptDepth(depth, "end"), "end");
+	assert.equal(depth, 0);
+
+	const waiting = state({
+		running: true,
+		waitingForInput: true,
+		activeTool: "ask-user-question",
+		workingStartedAt: 1_000,
+		cwd: "~/w",
+	});
+	assert.equal(workingMessage(waiting, 66_400), "\x1b[3mWAITING FOR INPUT\x1b[23m");
+	assert.equal(titleFor(waiting, MARKS), "pi - ~/w - WAITING FOR INPUT");
+	assert.equal(waiting.running, true, "waiting does not end the agent lifecycle");
 });
 
 test("title falls back to the bare workspace when nothing is happening", () => {
@@ -178,4 +226,31 @@ test("failure outranks the frame glyph, keeping its own ✗", () => {
 		agents: [agent({ agent: "b", status: "failed" })],
 	}), MARKS);
 	assert.equal(t, "✗ pi - ~/w - 1 failed");
+});
+
+test("AmbientSurfaceCache suppresses duplicate host setter calls", () => {
+	const cache = new AmbientSurfaceCache();
+	const calls: string[] = [];
+
+	assert.equal(cache.setWorkingMessage((message) => calls.push(`working:${message ?? ""}`), undefined), true);
+	assert.equal(cache.setWorkingMessage((message) => calls.push(`working:${message ?? ""}`), undefined), false);
+	assert.equal(cache.setWorkingMessage((message) => calls.push(`working:${message ?? ""}`), "working"), true);
+	assert.equal(cache.setWorkingMessage((message) => calls.push(`working:${message ?? ""}`), "working"), false);
+
+	assert.equal(cache.setStatus("cockpit", (key, text) => calls.push(`status:${key}:${text ?? ""}`), undefined), true);
+	assert.equal(cache.setStatus("cockpit", (key, text) => calls.push(`status:${key}:${text ?? ""}`), undefined), false);
+	assert.equal(cache.setStatus("cockpit", (key, text) => calls.push(`status:${key}:${text ?? ""}`), "broken"), true);
+	assert.equal(cache.setStatus("cockpit", (key, text) => calls.push(`status:${key}:${text ?? ""}`), "broken"), false);
+
+	assert.deepEqual(calls, ["working:", "working:working", "status:cockpit:", "status:cockpit:broken"]);
+});
+
+test("AmbientSurfaceCache reset forces the next value to be published", () => {
+	const cache = new AmbientSurfaceCache();
+	let calls = 0;
+	cache.setTitle(() => { calls += 1; }, "pi");
+	cache.setTitle(() => { calls += 1; }, "pi");
+	cache.reset();
+	cache.setTitle(() => { calls += 1; }, "pi");
+	assert.equal(calls, 2);
 });

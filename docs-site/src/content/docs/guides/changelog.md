@@ -5,13 +5,119 @@ icon: "🔄"
 
 这里记录 pi maestro flow 套件从上一稳定版本到当前版本的用户可见变化、行为调整、问题修复和升级要求。
 
-> **当前稳定版本：v0.22.0（2026-08-20）。** Teammate 2.0.0 后端注册表（破坏性大版本，首个 2.x 公开发布）、MCPX 看板、提示词增强、`/notify` 提醒、用量洞察；引擎同步 `maestro-flow@0.5.79`；搭配 Cockpit 0.17.0 与 Settings-Core 0.2.0。后续 0.22.1 / 0.22.2 为打包修复补丁（已发布到 npm，见下），不改动安装命令与公告 banner。
+> **当前稳定版本：v0.30.0（2026-09-08）。** Gateway handoff/Skill/Maestro CLI 控制面、渐进式 Todo 读取与可恢复 New Context 更新；引擎精确 pin `maestro-flow@0.5.86`；搭配 Teammate 2.6.2、Cockpit 0.23.0、Settings-Core 0.2.1、Backend-Core 0.1.3 与 Backends 0.1.3。
 
-## 未发布（下一版本，开发中）
+## v0.30.0（2026-09-08）
 
-> 以下为 `v0.22.0` 之后已合入 `master` 但尚未发版的内容快照。条目随 commit 滚动积累，发版时转正为正式小节。
+> 本版发布 Flow 0.30.0 与 Teammate 2.6.2；Cockpit 0.23.0、Settings-Core 0.2.1、Backend-Core 0.1.3 与 Backends 0.1.3 保持不变；引擎精确 pin 维持 `maestro-flow@0.5.86`。发布元数据提交前共 14 个 commit、82 个实现/测试/支持文件、+4,037 / −270 行。
 
-- **已发布补丁 0.22.1 / 0.22.2（2026-08-21，仅打包修复，npm `latest`）**：0.22.1 补声明 flow 对 `pi-maestro-backends` 的运行时依赖（原经 teammate 传递依赖才装上，现显式声明）；0.22.2 把 `maestro-flow` 引擎约束由精确 pin `0.5.79` 改为 caret `^0.5.79`（引擎纯 patch 节奏、向后兼容，升引擎 patch 不必再改 flow pin；cockpit/teammate/settings-core 仍精确 pin，0.x 下 caret 对 minor 频跳的包是假放宽）。纯打包修复，故安装命令与公告 banner 维持 `@0.22.0`。
+- **Gateway 控制面扩展**：新增持久化 handoff、受策略约束的 Skill 服务和固定 schema 的 Maestro CLI search/load/stage 服务，覆盖授权、幂等投影、私有 execution authority、receipt 与重复 stage 防护。
+- **渐进式 Todo 读取**：`list` 返回紧凑索引，`get` 支持字段分页，activation 返回有界 execution brief；Todo v8 将大字段去重到内容引用，降低状态文件和 prompt 膨胀。
+- **可恢复 New Context 更新**：active Todo 可在调度 `new_context` 前原子保存进度、handoff 和资源；agent completion 同步记录 runtime 是否仍可唤醒。
+- **知识与 Skill 安全**：knowledge stage 使用私有 `--content-file`，候选正文不再进入 argv；最终去重后的 Skill stack 重新执行 context budget 校验。
+- **Provider 与 SSH 互操作**：API Manager 新增 OpenCode 请求头 preset 和正确的清除语义；SSH Gateway session 暴露 `monitorHandle`，动态调用要求先读取工具 schema。
+- **Teammate 2.6.2**：内置 agent mirror 去重，settled agent 的消息失败统一给出 fresh dispatch 指引，并刷新声明文件。
+- **文档与项目默认值**：补充 `/gateway`、Gateway MCP、`mcp` 代理和 Board 的边界说明；spec/knowhow skill 允许自动触发，compaction 使用配置的默认模型。
+
+升级：`pi install npm:pi-maestro-flow@0.30.0`
+
+## v0.29.0（2026-09-07）
+
+> 本版发布 Flow 0.29.0 与 Teammate 2.6.1；Cockpit 0.23.0、Settings-Core 0.2.1、Backend-Core 0.1.3 与 Backends 0.1.3 保持不变；引擎精确 pin `maestro-flow@0.5.84` → `0.5.86`。83 个实现/测试/支持文件，+5,694 / −455 行（不含 Flow 版本/pin、lockfile、发布说明与文档更新）。
+
+- **工作区共享 Gateway Board**：新增版本化 board contracts、持久化 store、乐观 revision、claim generation/lease、依赖与状态转换、completion policy，以及 Session/Plan/Todo/resource/endpoint 链接；`board` 工具通过认证本地 IPC 操作共享状态。
+- **Gateway 工作区服务**：catalog、contracts、policy、runtime、CLI 与 board/workspace/job/file/session/teammate services 补齐工作区发现、日志、文件传输、teammate 启动和生命周期边界。
+- **持久化 Todo handoff**：create/update/advance 支持最多 3 条有序 next steps，并用 `required` / `conditional` / `skip` / `unknown` 标记任务相对文件加载价值；schema、序列化、root/child 提示与渲染完整投影。
+- **确定性 New Context 恢复**：recovery capsule 按 actor、Goal 与 approved Plan 选择相关 handoff，约束 payload，并输出 checkpoint 与文件加载指导。
+- **Plan/Act 模型恢复**：Plan 入口记录规划模型，确认界面显示切换，Execute/Exit 确定性恢复原 Act 模型。
+- **Teammate 2.6.1**：shell-free、带来源的 Pi launcher resolution 支持显式 override、PATH native、验证后的 Windows shim/host package bin 与兼容 fallback；spawn/child-error/close 事件携带有界 stderr、exit code、signal、phase 和 launcher source。
+- **共享前台分离**：Teammate 与 `bash_bg run` 通过新的公共 foreground-detach 协调器共享单个会话级 Alt+B listener；嵌套调用按最外层优先分离，进程继续由后台作业生命周期管理。
+- **Compaction IPC 韧性**：断开的 teammate IPC 不再发送 telemetry，EPIPE/channel-closed 被收敛为已知传输终止。
+
+升级：`pi install npm:pi-maestro-flow@0.29.0`
+
+## v0.28.0（2026-09-06）
+
+> 本版发布 Flow 0.28.0、Teammate 2.6.0 与 Cockpit 0.23.0；Backend-Core 0.1.2 → 0.1.3、Backends 0.1.2 → 0.1.3；Settings-Core 0.2.1 保持不变；引擎精确 pin 维持 `maestro-flow@0.5.84`（上游 0.5.85/0.5.86 仅含 knowledge-CLI 与 release-machine 修复，本版显式接受落后）。26 个 commit，280 个文件 / +35,564 / −3,282（不含本发布元数据）。
+
+- **Flow + Teammate SSH 远程通道**：SSH host-reference provider 可声明 `openTeammateRemoteChannel` 能力，为 teammate RPC 打开专用通道；Flow 侧 `ssh-manager` 新增准入 broker（每 host 2 路 / 全局 8 路上限、abort 与 shutdown 安全），`sshHostReferenceIssue` 兼容性判定迁入 broker。`SshHostReferenceIssue` 新增 `unsupported-managed-key` / `unsupported-jump-host` / `untrusted-host`。
+- **智能模型选择**：Teammate 全局 Smart Mode（off/economy/balanced/sota）持久化于 model-routing v3 store，routing tab Ctrl+S 循环切换，root agent 系统提示注入可逆标记块；Flow 新增 `model_intelligence` 视图（OpenRouter 五维基准排名 + 24h 文件缓存），`model_availability` 支持 `taskType` 参数——排名仅供参考，绝不覆盖可用性。
+- **Receipt-bound 唤醒协议 v1**：auto-compaction 唤醒由 capability envelope、wakeId 绑定、绝对 deadline 与 supersede/过期检测共同围栏；Flow 中继广播 v1 能力，teammate 消费侧实现 receipt 状态机（prepared→queued→consumed→turn-started + cancel/fail）与 settle 前 IPC drain；失败决策新增 `settlement-authority-insufficient` / `model-selection-unsupported`。
+- **Plan New Context 延续**：Plan 确认通过 `scheduleNewContext` 执行确定性重置，`continueAfterReset` 在 checkpoint 提交后自动续跑执行消息、`onCancelled` 清理过期 handoff；carry-forward 预算提升至 20KB（`NEW_CONTEXT_MAX_PLAN_HANDOFF_BYTES`）。
+- **Gateway 常驻服务**：新增幂等 `service ensure` 动作与 Windows Startup resident 后端（Startup 文件夹快捷方式，明确不是 Windows Service），含 manifest 校验、schtasks 创建终止确认与 absent 观察时钟防护；private-state 锁加固（TOCTOU 收窄、reclaim marker 符号链接/替换检测、心跳部分写循环）；新增打包的 `pi-maestro-gateway` CLI 与公共 `gateway/v1` 导出。
+- **Cockpit 0.23.0**：新增 target routing / integration 组件与 compaction 摘要紧凑排版。
+- **本窗口早些时候已入库**：gateway 本地运行时与 SSH 编排、ssh 配对存储 / resident service / pi-config sync、session-history 恢复统一、`/advisor` 进程级 broker、持久化 completion 发布、浏览器生命周期加固、computer-use 指针反馈、Windows 子进程控制台隐藏、Plan handoff 串行化。
+
+升级：`pi install npm:pi-maestro-flow@0.28.0`
+
+## v0.27.0（2026-09-03）
+
+> 本版发布 Flow 0.27.0、Teammate 2.5.0 与 Cockpit 0.22.0；Settings-Core 0.2.1、Backend-Core 0.1.2 与 Backends 0.1.2 保持不变；引擎精确 pin `maestro-flow@0.5.83` → `0.5.84`。42 个实现与文档文件 / +1,003 / −134（不含本发布元数据）。
+
+- **Flow New Context 默认启用**：`compaction.newContext.enabled` 默认值改为开启；确定性重置仍只在结算边界调度并携带有界恢复 capsule，上下文压力会在完成 Todo 后提示或优先安排下一个安全重置点。
+- **Flow Session History**：新增始终可用、宿主授权的只读 `session_history` 工具，可在 current/workspace/teammate 三种 scope 中有界列举会话、字面搜索和读取精确 turn；仅暴露 active-chain 可见消息，工具结果显式 opt-in，绝不暴露 transcript 路径、隐藏行、thinking 或工具调用参数。
+- **Flow Session Resource、Plan 与 Workflow mirror**：`resource` 可读取由 `compact_history` 或 `session_history` 发现的精确 `session://` 条目；Plan 契约加入执行后知识结果评估，只沉淀达到质量门槛的非显然经验，否则明确报告零候选，不得编造；同 generation Todo mirror 对账会保留本地计时与 skill activation。
+- **Teammate 2.5.0**：显式 reset 被取消时清理父进程等待和 timer，不再误报恢复失败；planner 新增 Knowledge Outcome 章节并要求零候选结论。
+- **Cockpit 0.22.0**：未显式设置的配置同时显示继承的 effective value；Flow New Context 开关从渲染、编辑到持久化获得跨包回归覆盖；V2 read-model 改用本地 adapter，缺少可选 Teammate peer 时裸 Cockpit 仍可加载并退回 V1。
+- **引擎同步**：Flow 精确依赖升级到最新 `maestro-flow@0.5.84`。
+
+升级：`pi install npm:pi-maestro-flow@0.27.0`
+
+## v0.26.0（2026-09-02）
+
+> 本版发布 Flow 0.26.0、Teammate 2.4.0 与 Cockpit 0.21.0；Settings-Core 0.2.1、Backend-Core 0.1.2 与 Backends 0.1.2 保持不变；引擎精确 pin `maestro-flow@0.5.83`。51 个文件 / +2,747 / −538（不含本发布元数据）。
+
+- **Flow 显式 New Context 模式**：新增 `compaction.newContext.enabled` 开关。关闭（默认）时 `new_context` 与 `compact_history` 都不注册到新进程的模型工具面；开启后在 Session 启动或下一个 Agent turn 前注册。`new_context` 在无模型摘要的确定性同会话重置中携带 Todo/Goal/Plan Recovery Capsule v2（含经过校验的 `resourceUris`）。
+- **Flow Compact History 恢复**：`compact_history` 仅限当前会话且经宿主授权，提供 `timeline`、`search`、`read_turn` 与 `read_checkpoint` 动作及精确 `session://` 条目资源；恢复 capsule 解析出 Checkpoint ID / Previous Checkpoint，Reset 边界可随时恢复。
+- **Flow 上下文压力建议**：压缩调度把预计 token、窗口剩余、硬阈值余量、软带 push/prune 预算投影为 Todo 输出建议，并在 `advance transition=new_context` 交接时给出 `[context-pressure-advisory]` 标记；交接失败标记为 `[new-context-transition-failed]` 而非静默丢失。
+- **Flow Todo 交接与时长图**：终态 Todo 交接可渲染时长柱状图（`todoDurationChart`），从 Cockpit 事件到渲染全链路打通。
+- **Teammate 2.4.0**：新增 `SessionHistory.compactions()` 有界、带版本的 checkpoint 查询 API；修复 workspace-peer 陈旧锁（`acquiredAt` 硬上限 + 进程存活检测），PID 复用不再造成永久锁死。
+- **Cockpit 0.21.0**：viewport 稳定渲染重构与回归测试覆盖；public v1 events 新增 `todoDurationChart` 标志。
+
+升级：`pi install npm:pi-maestro-flow@0.26.0`
+
+## v0.25.0（2026-09-01）
+
+> 本版发布 Flow 0.25.0、Teammate 2.3.0、Cockpit 0.20.0、Backend-Core 0.1.2 与 Backends 0.1.2；Settings-Core 0.2.1 保持不变；引擎精确 pin `maestro-flow` 0.5.82 → 0.5.83。52 个实现提交 / 358 个文件 / +59,108 −17,907（不含本发布元数据）。
+
+- **Flow SSH 与连接能力**：新增加密 `/ssh` 主机引用和配置管理，完善 DSH 远程 SSH 启动；浏览器扩展桥接加入配对认证与显式通道；flow-schedule、数据管理器和 session Artifact 支持带归属元数据的跨会话工作流。
+- **Flow 编排与边界**：Todo 支持原子批量变更、任务计时与结果卡片；压缩、工具结果 spill、Provider/usage 历史和浏览器工具链继续加固。Goal 完成验证扩大到受限的 10 分钟 verifier / 5 分钟 acceptance 命令，并在 canonical Workflow 身份漂移或终态时 fail closed；Plan 不再因批准本身强制创建 Goal。
+- **Flow 上下文连续性**：新增有界的 `session_history` 与精确 `session://` 条目资源；显式 `new_context` 重置默认关闭，开启后携带确定性的 Todo/Goal/Plan 恢复 capsule 与经过校验的资源引用。
+- **Flow Todo 持久性**：Todo 任务保留经过校验的 `resourceUris`；agent output 淘汰时保留 completion manifest 与 alias 引用的记录。
+- **Teammate 2.3.0**：加入 agent/runtime provenance、Monitor window 生命周期与远程窗口协议，重构 workspace-peer 观察投影；增强 SSH/远程 worker、ACP 配置、completion outbox GC 和跨窗口消息投递的崩溃一致性与终态处理。
+- **Teammate 模型路由与结算**：保存的 Profiles 可按稳定 ID 或名称列出、解析、激活，`/teammate-model` 可直接打开 Profiles 标签；structured-output 失败会保留 provider 原因及对应的结算诊断。managed SSH host 引用保留 OpenSSH 默认端口而不写入 inline 覆盖；runtime-broker mailbox recovery 暴露可等待的 client prewarm，确保启动顺序确定。
+- **Cockpit 0.20.0**：增加窗口自动完成、session/window owner 标识、结构化工具调用/结果卡片、Todo 结果任务卡与 duration chart；viewport 和工作中状态行在普通主屏保持稳定，Todo 折叠态只显示相关快捷提示。
+- **Backend contracts**：Backend-Core 暴露 SSH 主机契约；Backends 完善 DSH SSH 启动与远程事件处理，并保留 managed SSH host 的 OpenSSH 默认端口兼容。
+
+升级：`pi install npm:pi-maestro-flow@0.25.0`
+
+
+
+> 本版发布 Flow 0.24.0、Teammate 2.2.0 与 Cockpit 0.19.0；Settings-Core 0.2.1、Backend-Core 0.1.1、Backends 0.1.1 及引擎范围 `maestro-flow@^0.5.82` 保持不变。
+
+- **Flow 进程生命周期**：Maestro CLI、self-evolve stage 与 SmartSearch 共用 fail-closed 进程树回收；CLI runner 支持 `AbortSignal`，FFF 初始化随会话取消，SmartSearch 增加宿主墙钟期限。
+- **Flow Plan 与 Provider**：批准后的 Plan 分解/压缩 handoff 保留 Goal continuation；`/api-manager` 与 settings shell 的 managed provider registry 保持同步并覆盖显式空列表与 legacy fallback。
+- **Teammate 消息语义**：`steer` 改为不打断当前 turn 的原生队列；新增显式 `interrupt`（abort + prompt），并在无法确认中断时安全降级为 `follow_up`。
+- **Teammate durability 与协调**：新增 `pi-teammate-outbox` CLI 和 remnant cleanup 锁竞态覆盖；teammate-send 可定位 workspace-peer agent，dispatch 支持 `steeringMode` 覆盖。
+- **Teammate 资源与终态**：终态结果先发布再触发 completion callback；流式 progress 有界；睡眠 runtime 默认预算降低且可用环境变量覆盖；损坏的 outbox GC 索引自动修复。
+- **Cockpit 响应性**：`/usage` 新增手动刷新与轮询开关；Todo state-change 事件实时投影；输入历史保存具备崩溃一致性与瞬态重试；ambient 写入去重并统一 500ms 动画节拍。
+- **MCPX**：quick tunnel 改用 HTTP/2。
+
+升级：`pi install npm:pi-maestro-flow@0.24.0`
+
+## v0.23.0（2026-08-27）
+
+> 本版发布 Flow 0.23.0、Teammate 2.1.0、Cockpit 0.18.0、Settings-Core 0.2.1、Backend-Core 0.1.1 与 Backends 0.1.1；引擎 pin `maestro-flow` 0.5.79 → 0.5.82（caret）。121 commits / 789 文件 / +135,044 −12,784。
+
+- **Teammate 运行时身份与 runtime-broker v3**：workspace 身份集中到 `getRuntimeWorkspaceIdentity`（canonical 路径 + 稳定 `workspaceId` + 旧 id 列表），flow-schedule、completion 投递、workspace peers、mailbox 共享同一解析路径并仍能匹配 realpath 规范化前的旧 id。runtime-broker 协议升至 schema v3：新增 `broker.probe` 握手、分页 `stream.events.page`（带稳定 `throughRevision` 上界，避免无限重放快照）、readiness challenge。completion-outbox / mailbox file store 增加崩溃一致 replace 顺序与 GC；workspace peers 增加不可变 per-session owner claim（锁保护 acquire + 陈旧接管）。
+- **Fork / wait-cycle / todo-context 公开契约**：新增 `fork-snapshot`（`context: "fork"` 子会话从祖先链快照启动）、`wait-cycle` 自等待死锁检测（observe wait 屏障要求循环 target 时拒绝）、版本化 `todo-context` 公开 API（`./v1/todo-context` 导出，forked/spawned 子智能体在 prompt 中直接获得紧凑 Todo 状态，无额外 IPC）。
+- **completion-manifest 提取 + 压缩状态中继**：把 completion-intent manifest 抽成独立 `completion-manifest` 模块（版本、目录、字节上限、canonical-name 解析、有序 replace、summary 截断），durability provider 与 agent output store 共用同一校验器，manifest 经 revision 围栏持久化与重放、无效事务隔离。新增 `teammate-compaction-relay`：检测 fork-context 子进程启动并通过 Pi 子进程 IPC 发布压缩阶段事件（pending/continuation/completed/failed），父 Cockpit 无需轮询即可追踪中途压缩恢复。
+- **plan-decompose 工具**：新增 `plan-decompose`——给定已批准 Plan 的 handoff key，返回自包含分解 prompt，由主流程转成一份完整、拓扑有序的 Todo batch（简化版的 Maestro decomposition.goals）。Plan 执行引导现对复杂已批准工作先走 plan-decompose 再建 Todo。Plan 确认面板简化：不再承载完整 refine 输出与 R 切换预览，只保留 refine-attached 元数据 + Apply/Discard 动作。Plan review 接入 notify user-attention，阻塞提示触发桌面提醒。
+- **桌面通知 + user-attention 提醒**：`/notify` 优先使用原生桌面通知（`desktop-notifier`，回落 `ctx.ui.notify` toast），新增 `onInput` 类别——Pi 被阻塞等待用户决策时触发。共享 `user-attention` handler 把权限提示与 ask 工具接入同一路径。`/notify` 切换扩展为 `on|off|error|complete|input|status`。
+- **浏览器扩展桥（显式有限通道）**：新增可选 Chrome MV3 extension channel，以首帧 token 认证连接用户 Chrome；必须通过 `app.channel:"extension"` 显式选择，断连和 unsupported API 都 fail closed，不自动接管或回退。首版 adapter 支持 URL/title、goto/evaluate、raw CDP/batch、cookies、tabs 与 CDP screenshot，不承诺完整 Puppeteer parity。`browser status` 提供 live server/认证连接/tab 与命名 entry 元数据；`/install` probe 只检查 historical verified marker + 合法配置。扩展与安装指南随包发布在 `optional/`。
+- **flow-schedule 工作区身份 + Todo mutation 门控**：flow-schedule actor runtime 经 `getRuntimeWorkspaceIdentity` 解析身份，并接受 `todoMutationSupported`，工具据此门控 Todo 变更（仅 managed-worker 窗口）。
+- **Cockpit 会话投影围栏 + CLI agent 徽章 + 用量条**：agents-store 与 endpoint-store 携带 `SessionProjectionIdentity`（workspaceId/sessionId/sourceId/generation），行与端点围栏到当前 root session，连接时拒绝陈旧 registry 代际。外部 CLI 后端（`cli/*` 模型前缀）渲染专用徽章，stall 超时改由本地持有（30s，不再导入 broker 常量）。新增 usage 模块（`usage/core.ts` + `extension.ts`）轮询 provider 配额/余额/消费并在 footer 专用行渲染进度条，经 Cockpit config（`usage.enabled/footer/pollIntervalMs/barWidth/commandKey`）与设置 provider 配置。
+- **observe lastResult 无条件渲染**：observe 输出现在无条件渲染 `lastResult`——非 verbose 显示一行扁平摘要、verbose 仍显示完整多行块，使轮询观察者无需请求 detail 即可区分“已完成所请”与“尚未开始”。配套窗口侧 `mainLastSettle` 单槽投影，跨轮次保留最近一次 `agent_settled` 结果。
 - **Teammate 运行时核心升级——model-registry 模型注册**：以 canonical 模型注册 id + 部署拓扑 + 四道门（registered/resolvable/sessionAvailable/healthy）替代 backend-registry 的 v2 模式；DSH 部署用 adapter-model selector；远端路由仅在当前 root Monitor session 可用并给出确定性 `unavailableReason`；共享模型健康协调器与熔断策略（`model-circuit-breaker`）；`model-routing` 接入注册 id 解析与 circuit 策略同步；`registry-host` 读取 model-registry 模式并投影 pair 发布、mode 三态切换。新增 `pi-teammate-models` CLI（list/edit/add）与 connection TUI 向导（`connection-forms` / `connection-wizards` 复用 cli-edit/cli-add），`model-mapping-overlay` / `remote-config-pane` / `locale-catalog-model` 适配。
 - **completion-durability 投递（teammate 输出不再因中断/压缩丢失）**：`completion-outbox`（coordinator/file-store/registry/types）落盘 outbox + 重投；`public/v1/completion-durability` 注册表符号与 provider 契约；`runs/execution` + `extension/index` + `extension/teammate-proxy` 子会话绑定、`receiveMessageEnd` 回放、`reply_to`/`correlationId` 投递种子；flow 侧 `FlowCompletionDurabilityProvider` + `agent-output-capture`/`store` 元数据。后续多轮审查修复（崩溃一致性、向后兼容与 pin 语义、WAL 恢复与 caller 通知、聚合 import 路径）。
 - **briefing 装配**：`runs/briefing.assembleTaskPrompt` 将 `agent://` / `file:` 引用懒拼入子任务 prompt，`execution` 在使用 `params.task` 前统一装配。

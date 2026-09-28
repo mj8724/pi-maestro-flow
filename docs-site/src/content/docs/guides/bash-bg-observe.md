@@ -35,8 +35,16 @@ bash_bg({ action: "list" })
 |------|------|
 | 命令在 `timeout` 内完成 | 前台直接返回完整输出 |
 | 超过 `timeout` 仍运行 | 自动转入后台，返回 jobId |
-| 后台完成 | 推送 bash-bg-complete 通知（新回合） |
+| 后台完成 | 推送 bash-bg-complete 通知（新回合），完成与 loop 事件渲染为有界卡片 |
 | 常驻进程（dev server 等） | 用 `action: "start"` 立即后台化 |
+
+### Alt+B 共享前台分离（v0.29+）
+
+`bash_bg run` 与前台 teammate 共用同一个会话级 Alt+B 分发器：在 TUI 中按 `Alt+B` 可把正在前台阻塞的调用立刻转入后台，进程继续由后台作业生命周期管理，完成后同样推送完成通知。
+
+-  Uncertain-duration 命令优先用 `action: "run"`：快则前台直返，慢则超时自动转后台，期间随时可用 Alt+B 提前分离；
+- 嵌套的前台调用按最外层优先分离，内层继续等待，不会误杀进程；
+- 同一会话只有一个 TUI listener，会话清理时确定性移除。
 
 ### 与 observe 配合
 
@@ -112,6 +120,12 @@ observe({
 ### 防轮询
 
 后台任务的完成状态通过事件驱动（bash-bg-complete / teammate-complete 通知），**不要轮询**；若当前回合必须等待，调用一次 `observe wait` 即可。
+
+### lastResult 摘要（区分“完成”与“未开始”）
+
+observe 输出会无条件渲染 target 的 `lastResult`：非 verbose 显示一行扁平摘要（`result: <截断文本…>`），verbose 仍显示 `--- last result ---` 完整多行块。这样轮询观察者无需请求 detail 即可区分“已完成所请”与“尚未开始”——`nativeStatus`/`summary` 由 agent 计数与空闲时间推断，单独不足以分辨这两种状态，`lastResult` 是 run 自己的陈述。
+
+工作区窗口侧同步保留一个 `mainLastSettle` 单槽投影，跨轮次保存最近一次 `agent_settled` 的结果，避免心跳轮询错过被 progress 环冲掉的 settle 事件。
 
 ## 下一步
 

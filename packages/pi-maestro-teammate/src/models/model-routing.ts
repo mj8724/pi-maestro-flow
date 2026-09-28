@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { logDiagnosticError, logDiagnosticWarn } from "../shared/diagnostic-log.ts";
+
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -11,6 +13,11 @@ import {
   type TeammateTaskType,
 } from "../shared/task-types.ts";
 import { parseTeammateThinkingLevel, type TeammateThinkingLevel } from "../shared/thinking.ts";
+import {
+  BACKGROUND_STATUS_HEARTBEAT_DEFAULT_MS,
+  BACKGROUND_STATUS_HEARTBEAT_MAX_MS,
+  BACKGROUND_STATUS_HEARTBEAT_MIN_MS,
+} from "../shared/limits.ts";
 import type {
   ModelCircuitPolicy,
   ModelCircuitBreaker,
@@ -57,7 +64,7 @@ export interface ModelRoutingRoleRules {
   thinking?: TeammateThinkingLevel | null;
   /** Per-role circuit breaker policy applied to the role's mapped model. */
   circuit?: ModelCircuitPolicy | null;
-  /** Assigned task type; outranks the agent's frontmatter taskType at routing time. */
+  /** Legacy persisted metadata. Task types only affect routing when supplied by the dispatch. */
   taskType?: TeammateTaskType | null;
 }
 
@@ -80,13 +87,20 @@ export interface ModelRoutingProfile extends ModelRoutingRules {
   name: string;
 }
 
+export const TEAMMATE_SMART_MODES = ["off", "economy", "balanced", "sota"] as const;
+export type TeammateSmartMode = typeof TEAMMATE_SMART_MODES[number];
+
 export interface GlobalModelRoutingStore {
   version: 3;
   defaultProfile: string;
   profiles: Record<string, ModelRoutingProfile>;
   retiredProfileIds?: string[];
+  /** Require the root agent to consult model-availability using this selection strategy. */
+  smartMode?: Exclude<TeammateSmartMode, "off">;
   /** Ask the user to confirm/pick model provider + thinking before each root dispatch. */
   askBeforeDispatch?: boolean;
+  /** User-level interval for monitoring-only status turns while background work remains active. */
+  backgroundStatusHeartbeatMs?: number;
 }
 
 export interface ProjectModelRoutingStore {
@@ -116,6 +130,8 @@ export interface ModelRoutingState {
   global: GlobalModelRoutingStore;
   project: ProjectModelRoutingStore;
   config: ModelRoutingConfig;
+  /** Effective smart model-selection strategy (global store, default off). */
+  smartMode: TeammateSmartMode;
   /** Effective ask-before-dispatch flag (global store, default off). */
   askBeforeDispatch: boolean;
   requestedProfile?: string;
@@ -337,6 +353,14 @@ function validateV3Rules(value: Record<string, unknown>, label: string): void {
   }
 }
 
+/** Validate the canonical persisted V3 routing-rules grammar without normalizing it. */
+export function validateModelRoutingV3Rules(value: unknown): asserts value is ModelRoutingRules {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Invalid model routing v3 rules");
+  }
+  validateV3Rules(value as Record<string, unknown>, "model routing v3 rules");
+}
+
 function normalizeRules(value: unknown): ModelRoutingRules {
   const parsed = value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -503,8 +527,9 @@ function normalizeProfileName(value: unknown, fallback: string): string {
   return normalized ? normalized.slice(0, 64) : fallback;
 }
 
-function isProfileId(value: string): boolean {
-  return /^[a-z0-9][a-z0-9._-]{0,47}$/.test(value);
+/** Return whether a value is a canonical 1..48 character V3 routing profile ID. */
+export function isModelRoutingProfileId(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z0-9][a-z0-9._-]{0,47}$/.test(value);
 }
 
 function profileIdFromName(name: string): string {
@@ -541,13 +566,13 @@ function invalidGlobalStore(): never {
 
 function normalizeGlobalStore(parsed: Record<string, unknown> | undefined): GlobalModelRoutingStore {
   if (parsed?.version === 3) {
-    assertKnownKeys(parsed, ["version", "defaultProfile", "profiles", "retiredProfileIds", "askBeforeDispatch"], "v3 global config");
+    assertKnownKeys(parsed, ["version", "defaultProfile", "profiles", "retiredProfileIds", "smartMode", "askBeforeDispatch", "backgroundStatusHeartbeatMs"], "v3 global config");
     if (!parsed.profiles || typeof parsed.profiles !== "object" || Array.isArray(parsed.profiles)) {
       return invalidGlobalStore();
     }
     const profiles: Record<string, ModelRoutingProfile> = {};
     for (const [profileId, rawProfile] of Object.entries(parsed.profiles as Record<string, unknown>)) {
-      if (!isProfileId(profileId) || !rawProfile || typeof rawProfile !== "object" || Array.isArray(rawProfile)) {
+      if (!isModelRoutingProfileId(profileId) || !rawProfile || typeof rawProfile !== "object" || Array.isArray(rawProfile)) {
         return invalidGlobalStore();
       }
       const profile = rawProfile as Record<string, unknown>;
@@ -573,11 +598,27 @@ function normalizeGlobalStore(parsed: Record<string, unknown> | undefined): Glob
       : Array.isArray(parsed.retiredProfileIds)
         && new Set(parsed.retiredProfileIds).size === parsed.retiredProfileIds.length
         && parsed.retiredProfileIds.every((entry) =>
-          typeof entry === "string" && isProfileId(entry) && !hasOwn(profiles, entry)
+          isModelRoutingProfileId(entry) && !hasOwn(profiles, entry)
         )
         ? [...new Set(parsed.retiredProfileIds as string[])]
         : invalidGlobalStore();
+    const smartMode: TeammateSmartMode = parsed.smartMode === true
+      ? "balanced"
+      : parsed.smartMode === false || parsed.smartMode === undefined
+        ? "off"
+        : typeof parsed.smartMode === "string"
+          && (TEAMMATE_SMART_MODES as readonly string[]).includes(parsed.smartMode)
+          ? parsed.smartMode as TeammateSmartMode
+          : invalidGlobalStore();
     if (parsed.askBeforeDispatch !== undefined && typeof parsed.askBeforeDispatch !== "boolean") {
+      return invalidGlobalStore();
+    }
+    const backgroundStatusHeartbeatMs = parsed.backgroundStatusHeartbeatMs;
+    if (backgroundStatusHeartbeatMs !== undefined
+      && (typeof backgroundStatusHeartbeatMs !== "number"
+        || !Number.isSafeInteger(backgroundStatusHeartbeatMs)
+        || backgroundStatusHeartbeatMs < BACKGROUND_STATUS_HEARTBEAT_MIN_MS
+        || backgroundStatusHeartbeatMs > BACKGROUND_STATUS_HEARTBEAT_MAX_MS)) {
       return invalidGlobalStore();
     }
     return {
@@ -585,7 +626,9 @@ function normalizeGlobalStore(parsed: Record<string, unknown> | undefined): Glob
       defaultProfile: requestedDefault,
       profiles,
       ...(retiredProfileIds.length > 0 ? { retiredProfileIds } : {}),
+      ...(smartMode === "off" ? {} : { smartMode }),
       ...(parsed.askBeforeDispatch === true ? { askBeforeDispatch: true } : {}),
+      ...(backgroundStatusHeartbeatMs === undefined ? {} : { backgroundStatusHeartbeatMs }),
     };
   }
   if (parsed?.version !== undefined && parsed.version !== 1 && parsed.version !== 2) {
@@ -615,7 +658,7 @@ function normalizeProjectStore(parsed: Record<string, unknown> | undefined): Pro
       throw new Error("Invalid v3 project teammate model config");
     }
     if (parsed.activeProfile !== undefined
-      && (typeof parsed.activeProfile !== "string" || !isProfileId(parsed.activeProfile.trim()))) {
+      && (typeof parsed.activeProfile !== "string" || !isModelRoutingProfileId(parsed.activeProfile.trim()))) {
       throw new Error("Invalid active Profile in project teammate model config");
     }
     const activeProfile = typeof parsed.activeProfile === "string" && parsed.activeProfile.trim()
@@ -1183,10 +1226,44 @@ function resolvedState(
       projectOverridesEnabled: project.applyOverrides,
       ...rules,
     },
+    smartMode: global.smartMode ?? "off",
     askBeforeDispatch: global.askBeforeDispatch === true,
     requestedProfile,
     ...(missingProfile ? { missingProfile } : {}),
   };
+}
+
+/** Persist the smart model-selection strategy on the global teammate model config. */
+export function setGlobalSmartMode(
+  value: TeammateSmartMode | boolean,
+  globalFilePath = getGlobalModelRoutingPath(),
+): TeammateSmartMode {
+  const mode: TeammateSmartMode = value === true ? "balanced" : value === false ? "off" : value;
+  if (!(TEAMMATE_SMART_MODES as readonly string[]).includes(mode)) {
+    throw new Error(`Invalid teammate smart mode: ${String(value)}`);
+  }
+  return withGlobalConfigLock(globalFilePath, () => {
+    const store = readGlobalStore(globalFilePath);
+    const next: GlobalModelRoutingStore = mode === "off"
+      ? (() => {
+        const { smartMode: _dropped, ...rest } = store;
+        return rest;
+      })()
+      : { ...store, smartMode: mode };
+    writeJson(globalFilePath, next);
+    return mode;
+  });
+}
+
+/** Effective smart model-selection strategy without a cwd (global store only). */
+export function getGlobalSmartMode(
+  globalFilePath = getGlobalModelRoutingPath(),
+): TeammateSmartMode {
+  try {
+    return readGlobalStore(globalFilePath).smartMode ?? "off";
+  } catch {
+    return "off";
+  }
 }
 
 /**
@@ -1220,6 +1297,17 @@ export function getGlobalAskBeforeDispatch(
     return readGlobalStore(globalFilePath).askBeforeDispatch === true;
   } catch {
     return false;
+  }
+}
+
+/** Effective monitoring-only background status heartbeat interval. */
+export function getGlobalBackgroundStatusHeartbeatMs(
+  globalFilePath = getGlobalModelRoutingPath(),
+): number {
+  try {
+    return readGlobalStore(globalFilePath).backgroundStatusHeartbeatMs ?? BACKGROUND_STATUS_HEARTBEAT_DEFAULT_MS;
+  } catch {
+    return BACKGROUND_STATUS_HEARTBEAT_DEFAULT_MS;
   }
 }
 
@@ -1348,21 +1436,16 @@ function readConfigContent(filePath: string): string {
 
 export function discoverRoutingTaskTypes(
   cwd: string,
-  agents: readonly { taskType?: TeammateTaskType }[] = [],
+  _agents: readonly { taskType?: TeammateTaskType }[] = [],
   loadedConfig?: ModelRoutingConfig,
 ): TeammateTaskType[] {
   const config = loadedConfig ?? loadModelRoutingConfig(cwd);
   const taskTypes = new Set<TeammateTaskType>(TEAMMATE_TASK_TYPES);
-  for (const agent of agents) {
-    const taskType = parseTeammateTaskType(agent.taskType);
-    if (taskType) taskTypes.add(taskType);
-  }
   for (const taskType of [
     ...Object.keys(config.mappings),
     ...Object.keys(config.fallbackMappings ?? {}),
     ...Object.keys(config.thinkingLevels),
     ...Object.keys(config.typeMeta ?? {}),
-    ...Object.values(config.roleMappings ?? {}).flatMap((rules) => rules?.taskType ? [rules.taskType] : []),
   ]) {
     const normalized = parseTeammateTaskType(taskType);
     if (normalized) taskTypes.add(normalized);
@@ -1505,6 +1588,77 @@ export function saveProjectRoleMapping(
 function requireProfile(store: GlobalModelRoutingStore, profileId: string): ModelRoutingProfile {
   if (!hasOwn(store.profiles, profileId)) throw new Error(`Unknown teammate model profile: ${profileId}`);
   return store.profiles[profileId];
+}
+
+/** A saved teammate model routing template (called a Profile in the Control Center). */
+export interface ModelRoutingProfileSummary {
+  id: string;
+  name: string;
+  active: boolean;
+  default: boolean;
+}
+
+function sortedProfileSummaries(
+  store: GlobalModelRoutingStore,
+  activeProfileId?: string,
+): ModelRoutingProfileSummary[] {
+  return Object.entries(store.profiles)
+    .map(([id, profile]) => ({
+      id,
+      name: profile.name,
+      active: id === activeProfileId,
+      default: id === store.defaultProfile,
+    }))
+    .sort((left, right) =>
+      Number(right.active) - Number(left.active)
+      || left.name.localeCompare(right.name)
+      || left.id.localeCompare(right.id)
+    );
+}
+
+function resolveProfileId(store: GlobalModelRoutingStore, reference: string): string {
+  const query = reference.trim();
+  if (!query) throw new Error("Teammate model profile or template name is required");
+  if (hasOwn(store.profiles, query)) return query;
+
+  const entries = Object.entries(store.profiles);
+  const lowerQuery = query.toLowerCase();
+  const caseInsensitiveIds = entries.filter(([id]) => id.toLowerCase() === lowerQuery);
+  if (caseInsensitiveIds.length === 1) return caseInsensitiveIds[0]![0];
+
+  const exactNames = entries.filter(([, profile]) => profile.name === query);
+  if (exactNames.length === 1) return exactNames[0]![0];
+  if (exactNames.length > 1) {
+    throw new Error(`Ambiguous teammate model template "${query}"; use one of these IDs: ${exactNames.map(([id]) => id).join(", ")}`);
+  }
+
+  const names = entries.filter(([, profile]) => profile.name.toLowerCase() === lowerQuery);
+  if (names.length === 1) return names[0]![0];
+  if (names.length > 1) {
+    throw new Error(`Ambiguous teammate model template "${query}"; use one of these IDs: ${names.map(([id]) => id).join(", ")}`);
+  }
+  throw new Error(`Unknown teammate model profile or template: ${query}`);
+}
+
+/** List saved routing templates with the current project's active selection. */
+export function listModelRoutingProfiles(
+  cwd: string,
+  globalFilePath = getGlobalModelRoutingPath(),
+): ModelRoutingProfileSummary[] {
+  const state = loadModelRoutingState(cwd, globalFilePath);
+  return sortedProfileSummaries(state.global, state.config.profileId);
+}
+
+/** Resolve a stable Profile id or display name without changing the selection. */
+export function resolveModelRoutingProfile(
+  cwd: string,
+  reference: string,
+  globalFilePath = getGlobalModelRoutingPath(),
+): ModelRoutingProfileSummary {
+  const state = loadModelRoutingState(cwd, globalFilePath);
+  const profileId = resolveProfileId(state.global, reference);
+  return sortedProfileSummaries(state.global, state.config.profileId)
+    .find((profile) => profile.id === profileId)!;
 }
 
 function saveGlobalProfile(
@@ -1784,6 +1938,27 @@ export function setProjectActiveModelRoutingProfile(
   });
 }
 
+/**
+ * Activate a saved routing template for this project by stable id or display
+ * name. Profile resolution and the project write share the existing global +
+ * project lock, so a concurrent rename/delete cannot race the selection.
+ */
+export function activateModelRoutingProfile(
+  cwd: string,
+  reference: string,
+  globalFilePath = getGlobalModelRoutingPath(),
+): ModelRoutingState {
+  return withGlobalAndProjectLocks(cwd, globalFilePath, (projectFilePath) => {
+    const global = readGlobalStore(globalFilePath);
+    const profileId = resolveProfileId(global, reference);
+    const project = readProjectStore(projectFilePath);
+    project.activeProfile = profileId;
+    project.applyOverrides = false;
+    writeJson(projectFilePath, project);
+    return resolvedState(cwd, globalFilePath);
+  });
+}
+
 export function setProjectModelRoutingOverridesEnabled(
   cwd: string,
   enabled: boolean,
@@ -1915,20 +2090,12 @@ export function inferTaskTypeByKeywords(
   return undefined;
 }
 
-function inferTaskTypeWithKeywords(config: ModelRoutingConfig, input: TaskTypeInput): TeammateTaskType | undefined {
-  // Explicit user-configured keywords outrank the built-in heuristic regexes:
-  // a configured trigger word is a higher-confidence signal than the generic
-  // prompt patterns, so a custom type can claim prompts the heuristics would
-  // otherwise route to a built-in type.
-  return inferTaskTypeByKeywords(config, input.task) ?? inferTaskType(input);
-}
-
 function mappedModel(
   config: ModelRoutingConfig,
   input: TaskTypeInput,
   availableModels: readonly string[],
 ): string | undefined {
-  const taskType = inferTaskTypeWithKeywords(config, input);
+  const taskType = input.taskType;
   if (taskType) {
     const configured = config.mappings[taskType];
     if (configured) {
@@ -1946,7 +2113,7 @@ function mappedFallbackModels(
   input: TaskTypeInput,
   availableModels: readonly string[],
 ): string[] | undefined {
-  const taskType = inferTaskTypeWithKeywords(config, input);
+  const taskType = input.taskType;
   const configured = taskType ? config.fallbackMappings?.[taskType] : undefined;
   if (configured) {
     const filtered = availableModels.length > 0
@@ -1963,7 +2130,7 @@ function mappedFallbackModels(
 }
 
 function mappedThinking(config: ModelRoutingConfig, input: TaskTypeInput): TeammateThinkingLevel | undefined {
-  const taskType = inferTaskTypeWithKeywords(config, input);
+  const taskType = input.taskType;
   if (taskType) {
     const configured = config.thinkingLevels[taskType];
     if (configured) return configured;
@@ -1981,11 +2148,11 @@ export function applyModelRouting(
 ): RunTeammateParams {
   const topLevelModel = params.model;
   const topLevelThinking = parseTeammateThinkingLevel(params.thinking);
-  // Default resolution: when neither the task nor the top level pins a model,
-  // configured task-type/role mappings still win, otherwise the dispatch
-  // inherits the main session's model (or the parent agent's resolved model for
-  // nested dispatches). An inherited model absent from the teammate catalog is
-  // skipped so a stale session model cannot force an invalid child spawn.
+  // Default resolution: an explicit task type selects its configured route.
+  // Without one, the selected role's model wins before the dispatch inherits
+  // the main session's model (or the parent agent's resolved model for nested
+  // dispatches). An inherited model absent from the teammate catalog is skipped
+  // so a stale session model cannot force an invalid child spawn.
   const resolvedInheritModel = inheritModel
     && (availableModels.length === 0 || availableModels.includes(inheritModel))
     ? inheritModel
@@ -1996,12 +2163,7 @@ export function applyModelRouting(
     const config = loadModelRoutingConfig(routingCwd, globalFilePath, sessionId);
     const agent = task.agent ?? params.agent ?? "general";
     const agentConfig = resolveAgent(routingCwd, agent);
-    const explicitTaskType = task.taskType ?? params.taskType;
-    const assignedRoleTaskType = roleRules(config, { agent, task: task.prompt })?.taskType;
-    const roleTaskType = assignedRoleTaskType ?? agentConfig?.taskType;
-    const taskType = explicitTaskType
-      ?? roleTaskType
-      ?? inferTaskTypeWithKeywords(config, { agent, task: task.prompt });
+    const taskType = task.taskType ?? params.taskType;
     return {
       ...task,
       ...(taskType ? { taskType } : {}),
@@ -2032,10 +2194,10 @@ export function applyModelRouting(
 
 /**
  * Sync per-role circuit policies from the routing config onto a circuit
- * breaker: each role rule with a `circuit` policy uses the assigned task
- * type's mapped model first, then the role model when the type has no model.
- * The breaker's policy map is rebuilt from the config on every call, so
- * removed policies do not linger.
+ * breaker. Circuit policies apply to the role's configured model; task-type
+ * routes are selected per dispatch and do not bind back to roles. The breaker's
+ * policy map is rebuilt from the config on every call, so removed policies do
+ * not linger.
  */
 export function syncModelCircuitPolicies(
   breaker: ModelCircuitBreaker,
@@ -2046,8 +2208,7 @@ export function syncModelCircuitPolicies(
   const config = loadModelRoutingConfig(cwd, globalFilePath);
   for (const rules of Object.values(config.roleMappings ?? {})) {
     if (!rules || !rules.circuit) continue;
-    const typeModel = rules.taskType ? config.mappings[rules.taskType] : undefined;
-    const model = typeModel ?? rules.model;
+    const model = rules.model;
     if (!model) continue;
     breaker.setPolicy(model, rules.circuit);
   }
@@ -2241,7 +2402,7 @@ export async function refreshModelRegistry(ctx: ModelRegistryRefreshContext): Pr
       .then(() => undefined, (error) => {
         // A failed registry refresh must not block dispatch; the previous
         // snapshot stays authoritative until the next successful refresh.
-        console.error(
+        logDiagnosticError(
           `[pi-maestro-teammate] model registry refresh failed: ${error instanceof Error ? error.message : String(error)}`,
         );
       })
@@ -2310,6 +2471,8 @@ export function formatModelRoutingConfig(
 
 export const TASK_TYPE_ROUTING_START_MARKER = "<!-- teammate-tasktype-routing:start -->";
 export const TASK_TYPE_ROUTING_END_MARKER = "<!-- teammate-tasktype-routing:end -->";
+export const SMART_MODEL_SELECTION_START_MARKER = "<!-- teammate-smart-model-selection:start -->";
+export const SMART_MODEL_SELECTION_END_MARKER = "<!-- teammate-smart-model-selection:end -->";
 
 /**
  * Inject concise taskType model-routing guidance for agents that can dispatch
@@ -2332,9 +2495,9 @@ export function appendTaskTypeRoutingContext(
     TASK_TYPE_ROUTING_START_MARKER,
     "## Teammate taskType routing",
     "`taskType` selects configured model, fallback-model, and thinking defaults (and, in experts mode, the default expert agent when none is given); it never changes a chosen agent's role, tools, permissions, or task scope.",
-    "Set `tasks[].taskType` by the task's actual phase; top-level `taskType` is the default for all tasks. If omitted, the runtime uses the agent default or prompt inference and may inherit the parent model. Set `model` only to override routing.",
+    "Set `tasks[].taskType` by the task's actual phase; top-level `taskType` is the default for all tasks. If omitted, the runtime uses the selected role's model configuration, then may inherit the parent model. No role or prompt inference assigns a task type. Set `model` only to override routing.",
     "",
-    "Legal task types (agents may declare more):",
+    "Legal task types (routing configuration may declare more):",
     ...TEAMMATE_TASK_TYPES.map((type) => `  - ${type}`),
     ...(customTypes.length > 0 ? customTypes : []),
     "",
@@ -2347,6 +2510,52 @@ export function appendTaskTypeRoutingContext(
   const end = systemPrompt.indexOf(TASK_TYPE_ROUTING_END_MARKER);
   if (start >= 0 && end >= start) {
     return `${systemPrompt.slice(0, start)}${block}${systemPrompt.slice(end + TASK_TYPE_ROUTING_END_MARKER.length)}`;
+  }
+  return `${systemPrompt}\n\n${block}`;
+}
+
+/**
+ * Inject the root-agent smart selection workflow without embedding volatile
+ * benchmark data. model-availability remains the single runtime data source.
+ */
+export function appendSmartModelSelectionContext(
+  systemPrompt: string,
+  smartMode: TeammateSmartMode,
+  askBeforeDispatch: boolean,
+): string {
+  const start = systemPrompt.indexOf(SMART_MODEL_SELECTION_START_MARKER);
+  const end = systemPrompt.indexOf(SMART_MODEL_SELECTION_END_MARKER);
+  if (smartMode === "off") {
+    if (start < 0 || end < start) return systemPrompt;
+    const before = systemPrompt.slice(0, start).trimEnd();
+    const after = systemPrompt.slice(end + SMART_MODEL_SELECTION_END_MARKER.length).trimStart();
+    return after ? `${before}\n\n${after}` : before;
+  }
+
+  const confirmation = askBeforeDispatch
+    ? "The runtime confirmation overlay is enabled. Pass the selected candidate to `teammate`; the overlay owns user confirmation or modification. Do not ask a second confirmation question."
+    : "User confirmation is disabled. Do not ask a model-selection question; proceed with the selected candidate when evidence is current and sufficiently confident.";
+  const strategy = smartMode === "economy"
+    ? "Economy strategy: prefer the lowest reference price among candidates with current, non-low-confidence evidence for the task; pay more only when the cheaper candidate is materially weaker on the task-relevant ranks."
+    : smartMode === "sota"
+      ? "SOTA strategy: prioritize the strongest task-relevant intelligence, coding, or agentic ranks regardless of reference price; use price and latency only to break an evidence-level tie."
+      : "Balanced strategy: balance task-relevant ability, reference price, and latency; prefer a clear Pareto trade-off and retain configured routing when no candidate is materially better.";
+  const block = [
+    SMART_MODEL_SELECTION_START_MARKER,
+    `## Smart teammate model selection · ${smartMode}`,
+    "Before every root `teammate` dispatch containing a task without a user-explicit model:",
+    `1. Assign the concrete \`taskType\`; for each distinct task type call \`model-availability\` with that \`taskType\`, \`preference: "${smartMode}"\`, and \`limit: 5\`.`,
+    "2. Consider only ids in `teammate_models`. Treat `model_intelligence` as advisory reference evidence, not as availability or policy authority.",
+    `3. ${strategy}`,
+    "4. Preserve every user-explicit model. Otherwise pass the selected candidate's exact registration id as `model`.",
+    "5. If intelligence is unavailable or stale, confidence is low, candidates materially tie, or no ranked candidate matches, omit `model` and retain configured taskType/role routing.",
+    "6. Never treat unknown pricing as free, never send the task prompt to an external ranking service, and never rewrite persistent routing profiles from a recommendation.",
+    confirmation,
+    "This smart-mode rule is the only exception to the catalog default that says to omit `model` unless the user names one.",
+    SMART_MODEL_SELECTION_END_MARKER,
+  ].join("\n");
+  if (start >= 0 && end >= start) {
+    return `${systemPrompt.slice(0, start)}${block}${systemPrompt.slice(end + SMART_MODEL_SELECTION_END_MARKER.length)}`;
   }
   return `${systemPrompt}\n\n${block}`;
 }

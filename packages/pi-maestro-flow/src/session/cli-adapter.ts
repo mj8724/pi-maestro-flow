@@ -1,14 +1,13 @@
-import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import crossSpawn from "cross-spawn";
 import { z } from "zod";
 import { parseRunResponse, projectPublicRunResponse } from "./run-response.ts";
+import { reclaimOwnedProcessTree } from "../process/owned-process-tree.ts";
 
 const DEFAULT_RUN_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
-const TERMINATION_GRACE_MS = 1_000;
 const PI_PACKAGE_ROOT = resolvePath(dirname(fileURLToPath(import.meta.url)), "../..");
 
 function advertisedPiPackageRoot(): string {
@@ -87,6 +86,28 @@ export interface RunCliV3Support {
  */
 export type RunCliProtocol = "session-run-v3" | "execution-v2" | "fail-closed";
 
+export interface RunCliCatalogOption {
+  names: string[];
+  required: boolean;
+  value_arity: 0 | 1 | -1;
+  repeatable: boolean;
+  choices: string[];
+  value_constraint?: "portable-path-segment" | null;
+}
+
+export interface RunCliCatalogCommand {
+  command: string;
+  option_specs: RunCliCatalogOption[];
+  positionals: Array<{ name: string; required: boolean; variadic: boolean; choices: string[] }>;
+}
+
+export interface RunCliCatalogError {
+  code: "UNKNOWN_OPTION" | "MISSING_VALUE" | "INVALID_VALUE" | "EXCESS_POSITIONAL" | "MISSING_REQUIRED" | "UNKNOWN_COMMAND";
+  argument: string;
+  commandPath: string;
+  suggestion?: string;
+}
+
 export interface RunCliCapabilities {
   commands: ReadonlySet<string>;
   /** Commands parsed from `session --help`; empty when the CLI has no session subcommand. */
@@ -105,6 +126,8 @@ export interface RunCliCapabilities {
   protocol: RunCliProtocol;
   /** Diagnostic for legacy/fail-closed negotiation without exposing raw command output. */
   diagnostic: string | null;
+  /** Additive command metadata from `help --json`; absent on older CLIs. */
+  commandCatalog?: ReadonlyMap<string, RunCliCatalogCommand>;
 }
 
 export interface RunPlanPublishOptions {
@@ -155,7 +178,16 @@ export interface RunEditOptions {
   insertedBy?: string;
 }
 
-export type RunCliRunner = (args: readonly string[], cwd: string) => Promise<RunCliResult>;
+export interface RunCliRunnerOptions {
+  /** Cancels the owned CLI process tree. Existing two-argument runners remain compatible. */
+  signal?: AbortSignal;
+}
+
+export type RunCliRunner = (
+  args: readonly string[],
+  cwd: string,
+  options?: RunCliRunnerOptions,
+) => Promise<RunCliResult>;
 
 export class UnsupportedRunCapabilityError extends Error {
   constructor(readonly capability: string) {
@@ -166,6 +198,7 @@ export class UnsupportedRunCapabilityError extends Error {
 
 export class RunCliAdapter {
   private detected?: RunCliCapabilities;
+  private commandCatalog?: ReadonlyMap<string, RunCliCatalogCommand> | null;
 
   constructor(
     readonly workflowRoot: string,
@@ -355,6 +388,12 @@ export class RunCliAdapter {
    * an explicit --workflow-root option.
    */
   async exec(argv: readonly string[]): Promise<RunCliResult> {
+    const validation = await this.validateArgv(argv);
+    if (validation.length > 0) {
+      const first = validation[0];
+      const suggestion = first.suggestion ? ` Did you mean ${first.suggestion}?` : "";
+      throw new Error(`COMMANDER_USAGE: ${first.code} ${first.argument}.${suggestion}`);
+    }
     const family = argv[0];
     const acceptsWorkflowRoot = family === "run" || family === "session" || family === "execution"
       || family === "plan" || family === "artifact";
@@ -381,6 +420,101 @@ export class RunCliAdapter {
       ...(options.insertedBy ? ["--inserted-by", options.insertedBy] : []),
       "--workflow-root", this.workflowRoot,
     ]);
+  }
+
+  private async validateArgv(argv: readonly string[]): Promise<RunCliCatalogError[]> {
+    if (!argv.length || argv[0] === "capabilities" || argv[0] === "help") return [];
+    const catalog = await this.loadCommandCatalog();
+    if (!catalog) return [];
+    const command = [...catalog.values()]
+      .filter(item => item.command.split(" ").every((token, index) => argv[index] === token))
+      .sort((left, right) => right.command.length - left.command.length)[0];
+    if (!command) return [{ code: "UNKNOWN_COMMAND", argument: argv.join(" "), commandPath: "" }];
+    const errors: RunCliCatalogError[] = [];
+    const knownOptions = command.option_specs.flatMap(option => option.names);
+    const seen = new Set<string>();
+    const positionals: string[] = [];
+    const remaining = argv.slice(command.command.split(" ").length);
+    for (let index = 0; index < remaining.length; index++) {
+      const argument = remaining[index];
+      if (argument === "--") {
+        positionals.push(...remaining.slice(index + 1));
+        break;
+      }
+      if (!argument.startsWith("-") || argument === "-") {
+        positionals.push(argument);
+        continue;
+      }
+      const [name] = argument.split("=", 1);
+      const spec = command.option_specs.find(option => option.names.includes(name));
+      if (!spec) {
+        const suggestion = closestCatalogOption(name, knownOptions);
+        errors.push({ code: "UNKNOWN_OPTION", argument: name, commandPath: command.command, ...(suggestion ? { suggestion } : {}) });
+        continue;
+      }
+      seen.add(name);
+      if (spec.value_arity !== 0) {
+        let value = argument.includes("=") ? argument.slice(argument.indexOf("=") + 1) : undefined;
+        if (value === undefined) {
+          const next = remaining[index + 1];
+          if (!next || (next.startsWith("-") && next !== "-")) {
+            errors.push({ code: "MISSING_VALUE", argument: name, commandPath: command.command });
+            continue;
+          }
+          value = next;
+          index++;
+        }
+        if ((spec.choices.length > 0 && !spec.choices.includes(value))
+          || (spec.value_constraint === "portable-path-segment" && !isPortablePathSegment(value))) {
+          errors.push({ code: "INVALID_VALUE", argument: name, commandPath: command.command });
+        }
+      }
+    }
+    const maxPositionals = command.positionals.some(item => item.variadic)
+      ? Number.POSITIVE_INFINITY
+      : command.positionals.length;
+    if (positionals.length > maxPositionals) {
+      errors.push({ code: "EXCESS_POSITIONAL", argument: positionals[maxPositionals] ?? "", commandPath: command.command });
+    }
+    for (const option of command.option_specs.filter(item => item.required)) {
+      if (!option.names.some(name => seen.has(name))) {
+        errors.push({ code: "MISSING_REQUIRED", argument: option.names.at(-1) ?? "", commandPath: command.command });
+      }
+    }
+    return errors;
+  }
+
+  private async loadCommandCatalog(): Promise<ReadonlyMap<string, RunCliCatalogCommand> | null> {
+    if (this.commandCatalog !== undefined) return this.commandCatalog;
+    try {
+      const result = await this.runner(["help", "--json"], this.workflowRoot);
+      if (result.exitCode !== 0) {
+        this.commandCatalog = null;
+        return null;
+      }
+      const value: unknown = JSON.parse(result.stdout);
+      if (!value || typeof value !== "object") {
+        this.commandCatalog = null;
+        return null;
+      }
+      const catalogVersion = (value as { catalog_version?: unknown }).catalog_version;
+      const commands = (value as { commands?: unknown }).commands;
+      if (catalogVersion !== "2.0" || !Array.isArray(commands)) {
+        this.commandCatalog = null;
+        return null;
+      }
+      const entries = commands.filter(isRunCliCatalogCommand)
+        .map(command => [command.command, command] as const);
+      if (entries.length === 0) {
+        this.commandCatalog = null;
+        return null;
+      }
+      this.commandCatalog = new Map(entries);
+      return this.commandCatalog;
+    } catch {
+      this.commandCatalog = null;
+      return null;
+    }
   }
 
   private async requireCommand(command: string, ...fallbacks: string[]): Promise<void> {
@@ -485,6 +619,71 @@ export class RunCliAdapter {
       throw commandFailure(args, result.exitCode, result.stderr || result.stdout);
     }
   }
+}
+
+function isPortablePathSegment(value: string): boolean {
+  return value.length > 0 && value !== "." && value !== ".."
+    && !/[\\/<>:"|?*\x00-\x1f]/.test(value)
+    && !/[. ]$/.test(value)
+    && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(value);
+}
+
+function isRunCliCatalogCommand(value: unknown): value is RunCliCatalogCommand {
+  if (!value || typeof value !== "object") return false;
+  const item = value as { command?: unknown; option_specs?: unknown; positionals?: unknown };
+  return typeof item.command === "string"
+    && Array.isArray(item.option_specs)
+    && item.option_specs.every(isRunCliCatalogOption)
+    && Array.isArray(item.positionals)
+    && item.positionals.every(isRunCliCatalogPositional);
+}
+
+function isRunCliCatalogOption(value: unknown): value is RunCliCatalogOption {
+  if (!value || typeof value !== "object") return false;
+  const item = value as Partial<RunCliCatalogOption>;
+  return Array.isArray(item.names)
+    && item.names.every(name => typeof name === "string")
+    && typeof item.required === "boolean"
+    && (item.value_arity === 0 || item.value_arity === 1 || item.value_arity === -1)
+    && typeof item.repeatable === "boolean"
+    && Array.isArray(item.choices)
+    && item.choices.every(choice => typeof choice === "string")
+    && (item.value_constraint === undefined
+      || item.value_constraint === null
+      || item.value_constraint === "portable-path-segment");
+}
+
+function isRunCliCatalogPositional(value: unknown): value is RunCliCatalogCommand["positionals"][number] {
+  if (!value || typeof value !== "object") return false;
+  const item = value as RunCliCatalogCommand["positionals"][number];
+  return typeof item.name === "string"
+    && typeof item.required === "boolean"
+    && typeof item.variadic === "boolean"
+    && Array.isArray(item.choices)
+    && item.choices.every(choice => typeof choice === "string");
+}
+
+function catalogEditDistance(left: string, right: string): number {
+  const row = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= left.length; i++) {
+    let diagonal = row[0];
+    row[0] = i;
+    for (let j = 1; j <= right.length; j++) {
+      const above = row[j];
+      row[j] = left[i - 1] === right[j - 1]
+        ? diagonal
+        : Math.min(diagonal + 1, row[j] + 1, row[j - 1] + 1);
+      diagonal = above;
+    }
+  }
+  return row[right.length];
+}
+
+function closestCatalogOption(argument: string, names: readonly string[]): string | undefined {
+  return [...names]
+    .map(name => ({ name, distance: catalogEditDistance(argument, name) }))
+    .filter(item => item.distance <= 2)
+    .sort((left, right) => left.distance - right.distance || left.name.localeCompare(right.name))[0]?.name;
 }
 
 const semver = z.string().regex(
@@ -604,25 +803,39 @@ function issueText(issue: { path: PropertyKey[]; message: string }): string {
   return `${path}: ${issue.message}`;
 }
 
+export interface DefaultRunCliOptions extends RunCliRunnerOptions {
+  timeoutMs?: number;
+  maxOutputBytes?: number;
+  executable?: string;
+  spawnProcess?: typeof crossSpawn;
+  /** Optional caller-owned environment. Omitted preserves the legacy inherited environment. */
+  environment?: NodeJS.ProcessEnv;
+}
+
 export async function defaultRunner(
   args: readonly string[],
   cwd: string,
-  options: {
-    timeoutMs?: number;
-    maxOutputBytes?: number;
-    executable?: string;
-    spawnProcess?: typeof crossSpawn;
-  } = {},
+  options: DefaultRunCliOptions = {},
 ): Promise<RunCliResult> {
   const timeoutMs = positiveInteger(options.timeoutMs ?? DEFAULT_RUN_TIMEOUT_MS, "timeoutMs");
   const maxOutputBytes = positiveInteger(options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES, "maxOutputBytes");
   const executable = options.executable ?? (process.platform === "win32" ? "maestro.cmd" : "maestro");
   const spawnProcess = options.spawnProcess ?? crossSpawn;
+  if (options.signal?.aborted) {
+    return {
+      argv: [...args],
+      stdout: "",
+      stderr: "maestro CLI aborted",
+      exitCode: 1,
+    };
+  }
   return new Promise((resolve) => {
     const child = spawnProcess(executable, [...args], {
       cwd,
+      // POSIX group isolation only: the CLI remains referenced and its group
+      // is reclaimed on normal exit as well as abort/timeout/failure.
       detached: process.platform !== "win32",
-      env: {
+      env: options.environment ?? {
         ...process.env,
         MAESTRO_PI_PACKAGE_ROOT: process.env.MAESTRO_PI_PACKAGE_ROOT ?? advertisedPiPackageRoot(),
       },
@@ -634,10 +847,16 @@ export async function defaultRunner(
     let outputBytes = 0;
     let settled = false;
     let failure: string | undefined;
+    let reclamationStarted = false;
+    let closeSeen = false;
+    let normalExitCode: number | null = null;
+    let normalReclamationComplete = false;
 
     const cleanup = (): void => {
       clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
       child.removeListener("error", onError);
+      child.removeListener("exit", onExit);
       child.removeListener("close", onClose);
       child.stdout?.removeListener("data", onStdout);
       child.stdout?.removeListener("error", onStdoutError);
@@ -657,12 +876,16 @@ export async function defaultRunner(
       });
     };
     const stopWith = (message: string): void => {
-      if (failure !== undefined || settled) return;
+      if (failure !== undefined || settled || reclamationStarted) return;
       failure = message;
+      reclamationStarted = true;
       clearTimeout(timer);
-      void terminateProcessTree(child).then(
+      options.signal?.removeEventListener("abort", onAbort);
+      child.stdout?.removeListener("data", onStdout);
+      child.stderr?.removeListener("data", onStderr);
+      void reclaimOwnedProcessTree(child, { label: "maestro CLI" }).then(
         () => finish(1, message),
-        () => finish(1, message),
+        (error) => finish(1, `${message}; process-tree cleanup failed: ${errorMessage(error)}`),
       );
     };
     const collect = (target: Buffer[], chunk: Buffer | string): void => {
@@ -675,6 +898,24 @@ export async function defaultRunner(
       outputBytes += buffer.byteLength;
       target.push(buffer);
     };
+    const finishNormalClose = (): void => {
+      if (!closeSeen || !normalReclamationComplete || failure !== undefined || settled) return;
+      finish(normalExitCode ?? 1);
+    };
+    const startNormalReclamation = (code: number | null): void => {
+      if (failure !== undefined || settled || reclamationStarted) return;
+      reclamationStarted = true;
+      normalExitCode = code;
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      void reclaimOwnedProcessTree(child, { label: "maestro CLI" }).then(
+        () => {
+          normalReclamationComplete = true;
+          finishNormalClose();
+        },
+        (error) => finish(1, `maestro CLI exited but process-tree cleanup was unconfirmed: ${errorMessage(error)}`),
+      );
+    };
     const onStdout = (chunk: Buffer | string): void => collect(stdout, chunk);
     const onStderr = (chunk: Buffer | string): void => collect(stderr, chunk);
     const onStdoutError = (error: Error): void => stopWith(`maestro CLI stdout failed: ${errorMessage(error)}`);
@@ -684,9 +925,13 @@ export async function defaultRunner(
       if (child.pid) stopWith(message);
       else finish(1, message);
     };
+    const onExit = (code: number | null): void => startNormalReclamation(code);
     const onClose = (code: number | null): void => {
-      if (failure === undefined) finish(code ?? 1);
+      closeSeen = true;
+      startNormalReclamation(code);
+      finishNormalClose();
     };
+    const onAbort = (): void => stopWith("maestro CLI aborted");
     const timer = setTimeout(
       () => stopWith(`maestro CLI timed out after ${timeoutMs}ms`),
       timeoutMs,
@@ -698,64 +943,11 @@ export async function defaultRunner(
     child.stderr?.on("data", onStderr);
     child.stderr?.on("error", onStderrError);
     child.once("error", onError);
+    child.once("exit", onExit);
     child.once("close", onClose);
+    if (options.signal?.aborted) onAbort();
+    else options.signal?.addEventListener("abort", onAbort, { once: true });
   });
-}
-
-async function terminateProcessTree(child: ChildProcess): Promise<void> {
-  if (!isRunning(child)) return;
-  if (process.platform === "win32" && child.pid) {
-    const killer = crossSpawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-      windowsHide: true,
-      stdio: "ignore",
-    });
-    await waitForExit(killer, TERMINATION_GRACE_MS);
-    if (isRunning(child)) {
-      try { child.kill("SIGKILL"); } catch {}
-      await waitForExit(child, TERMINATION_GRACE_MS);
-    }
-    return;
-  }
-
-  signalProcessGroup(child, "SIGTERM");
-  if (await waitForExit(child, TERMINATION_GRACE_MS)) return;
-  signalProcessGroup(child, "SIGKILL");
-  await waitForExit(child, TERMINATION_GRACE_MS);
-}
-
-function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
-  if (child.pid) {
-    try {
-      process.kill(-child.pid, signal);
-      return;
-    } catch {}
-  }
-  try { child.kill(signal); } catch {}
-}
-
-function waitForExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
-  if (!isRunning(child)) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    const cleanup = (): void => {
-      clearTimeout(timer);
-      child.removeListener("close", onExit);
-      child.removeListener("error", onError);
-    };
-    const settle = (exited: boolean): void => {
-      cleanup();
-      resolve(exited);
-    };
-    const onExit = (): void => settle(true);
-    const onError = (): void => settle(false);
-    const timer = setTimeout(() => settle(false), timeoutMs);
-    timer.unref?.();
-    child.once("close", onExit);
-    child.once("error", onError);
-  });
-}
-
-function isRunning(child: ChildProcess): boolean {
-  return child.exitCode === null && child.signalCode === null;
 }
 
 function boundedDiagnostic(stderr: string, message: string, maxBytes: number): string {

@@ -10,6 +10,7 @@ import { DEFAULT_DEDUP_MIN_CHARS, DEFAULT_DEDUP_MIN_LINES } from "./dedup.ts";
 
 export const DEFAULT_RESERVE_TOKENS = 16_384;
 export const DEFAULT_KEEP_RECENT_TOKENS = 20_000;
+export const DEFAULT_NEW_CONTEXT_ENABLED = true;
 
 /**
  * Absolute upper bound for `reserveTokens`, applied at load time where the
@@ -107,6 +108,18 @@ export interface LosslessCompactionSettings {
   enabled: boolean;
 }
 
+/**
+ * Explicit new-context compaction is enabled by default and remains separate
+ * from the threshold-triggered automatic summary compaction path.
+ */
+export interface NewContextCompactionConfigPatch {
+  enabled?: boolean;
+}
+
+export interface NewContextCompactionSettings {
+  enabled: boolean;
+}
+
 export interface SoftCompactionConfigPatch {
   enabled?: boolean;
   nudgeRatio?: number;
@@ -173,17 +186,32 @@ export function createDefaultSoftCompaction(): SoftCompactionSettings {
 }
 
 export const DEFAULT_SOFT_COMPACTION: SoftCompactionSettings = createDefaultSoftCompaction();
-
 export interface CompactionConfigPatch {
   enabled?: boolean;
   reserveTokens?: number;
   keepRecentTokens?: number;
   /** Compaction summary model as `provider/id`; undefined follows the active session model. */
   model?: string;
+  /**
+   * Absolute hard-compaction trigger per model (`provider/id`, or bare `id`).
+   * Lets a larger context window keep the trigger at a point a known-good
+   * checkpoint summary can still be hosted; reserveTokens is left untouched.
+   */
+  modelThresholds?: Record<string, number>;
+  /**
+   * Optional payload byte ceiling for the estimate request body. When set, the
+   * compaction layer evicts the OLDEST eligible messages (oldest-first,
+   * images first among equals) before sending so the body stays under the
+   * limit. Undefined = no ceiling (default). This is an environment
+   * constraint (e.g. a local proxy gateway's 16MiB cap), applied only when
+   * explicitly configured via /maestro-compaction.
+   */
+  payloadLimitBytes?: number;
   soft?: SoftCompactionConfigPatch;
+  newContext?: NewContextCompactionConfigPatch;
 }
 
-export const COMPACTION_FIELDS = ["enabled", "reserveTokens", "keepRecentTokens", "model"] as const;
+export const COMPACTION_FIELDS = ["enabled", "reserveTokens", "keepRecentTokens", "model", "newContext", "payloadLimitBytes"] as const;
 
 export type CompactionSettingSource = "project" | "user" | "default";
 
@@ -193,9 +221,19 @@ export interface EffectiveCompactionSettings {
   keepRecentTokens: number;
   /** Configured compaction model (`provider/id`); undefined follows the active session model. */
   model?: string;
+  /** Per-model hard-compaction triggers; absent entries use the derived trigger. */
+  modelThresholds?: Record<string, number>;
+  /** Optional payload byte ceiling; undefined = no ceiling (default). */
+  payloadLimitBytes?: number;
   soft: SoftCompactionSettings;
+  /** Explicit new-context mode gate; defaults on and never affects automatic compaction. */
+  newContext: NewContextCompactionSettings;
   source: Record<keyof CompactionConfigPatch, CompactionSettingSource>;
 }
+
+/** Stable disabled message shared by standalone and Todo new-context callers. */
+export const NEW_CONTEXT_DISABLED_MESSAGE =
+  "Explicit new-context compaction is disabled by settings; set compaction.newContext.enabled to true in /maestro-compaction or your settings.";
 
 export type CompactionScope = "project" | "user";
 
@@ -236,12 +274,38 @@ function readRawCompaction(path: string): CompactionConfigPatch {
     const kr = positiveInt(hard?.keepRecentTokens) ?? positiveInt(c.keepRecentTokens);
     if (kr !== undefined) patch.keepRecentTokens = kr;
     if (typeof c.model === "string" && c.model.trim().length > 0) patch.model = c.model.trim();
+    const modelThresholds = readRawModelThresholds(c.modelThresholds);
+    if (modelThresholds) patch.modelThresholds = modelThresholds;
+    const payloadLimit = positiveNumber(c.payloadLimitBytes);
+    if (payloadLimit !== undefined) patch.payloadLimitBytes = payloadLimit;
     const soft = readRawSoft(c.soft);
     if (soft) patch.soft = soft;
+    const newContext = readRawNewContext(c.newContext);
+    if (newContext) patch.newContext = newContext;
     return patch;
   } catch {
     return {};
   }
+}
+
+function readRawNewContext(value: unknown): NewContextCompactionConfigPatch | undefined {
+  if (!isRecord(value) || typeof value.enabled !== "boolean") return undefined;
+  return { enabled: value.enabled };
+}
+
+/**
+ * Read `modelThresholds`, keeping only entries that can actually fire: positive
+ * integers. Window-relative bounds are enforced later by validation, where the
+ * active model's context window is known.
+ */
+function readRawModelThresholds(value: unknown): Record<string, number> | undefined {
+  if (!isRecord(value)) return undefined;
+  const result: Record<string, number> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    const threshold = positiveInt(entry);
+    if (threshold !== undefined && key.trim().length > 0) result[key.trim()] = threshold;
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 function readRawSoft(value: unknown): SoftCompactionConfigPatch | undefined {
@@ -361,20 +425,32 @@ export function resolveEffectiveCompactionSettings(
     reserveTokens: "default",
     keepRecentTokens: "default",
     model: "default",
+    modelThresholds: "default",
     soft: "default",
+    newContext: "default",
+    payloadLimitBytes: "default",
   };
 
   let enabled = true;
   let reserveTokens = DEFAULT_RESERVE_TOKENS;
   let keepRecentTokens = DEFAULT_KEEP_RECENT_TOKENS;
   let model: string | undefined;
+  let modelThresholds: Record<string, number> | undefined;
+  let payloadLimitBytes: number | undefined;
   const soft: SoftCompactionSettings = createDefaultSoftCompaction();
+  const newContext: NewContextCompactionSettings = { enabled: DEFAULT_NEW_CONTEXT_ENABLED };
 
   for (const [patch, src] of [[userPatch, "user"], [projectPatch, "project"]] as const) {
     if (patch.enabled !== undefined) { enabled = patch.enabled; source.enabled = src; }
     if (patch.reserveTokens !== undefined) { reserveTokens = patch.reserveTokens; source.reserveTokens = src; }
     if (patch.keepRecentTokens !== undefined) { keepRecentTokens = patch.keepRecentTokens; source.keepRecentTokens = src; }
     if (patch.model !== undefined) { model = patch.model; source.model = src; }
+    if (patch.modelThresholds !== undefined) { modelThresholds = patch.modelThresholds; source.modelThresholds = src; }
+    if (patch.payloadLimitBytes !== undefined) { payloadLimitBytes = patch.payloadLimitBytes; source.payloadLimitBytes = src; }
+    if (patch.newContext?.enabled !== undefined) {
+      newContext.enabled = patch.newContext.enabled;
+      source.newContext = src;
+    }
     if (patch.soft !== undefined) {
       if (patch.soft.enabled !== undefined) soft.enabled = patch.soft.enabled;
       if (patch.soft.nudgeRatio !== undefined) soft.nudgeRatio = patch.soft.nudgeRatio;
@@ -416,7 +492,7 @@ export function resolveEffectiveCompactionSettings(
     }
   }
 
-  return { enabled, reserveTokens, keepRecentTokens, model, soft, source };
+  return { enabled, reserveTokens, keepRecentTokens, model, modelThresholds, payloadLimitBytes, soft, newContext, source };
 }
 
 export function validateCompactionPatch(
@@ -430,12 +506,35 @@ export function validateCompactionPatch(
   if (patch.model !== undefined && (typeof patch.model !== "string" || !patch.model.includes("/"))) {
     errors.push(`model must be a "provider/id" reference`);
   }
+  if (patch.newContext?.enabled !== undefined && typeof patch.newContext.enabled !== "boolean") {
+    errors.push(`newContext.enabled must be a boolean`);
+  }
 
   for (const field of ["reserveTokens", "keepRecentTokens"] as const) {
     const value = patch[field];
     if (value === undefined) continue;
     if (!Number.isSafeInteger(value) || value <= 0) {
       errors.push(`${field} must be a positive safe integer`);
+    }
+  }
+  if (patch.payloadLimitBytes !== undefined && !isPositiveFiniteNumber(patch.payloadLimitBytes)) {
+    errors.push(`payloadLimitBytes must be a positive finite number`);
+  }
+
+  const modelThresholds = patch.modelThresholds;
+  if (modelThresholds !== undefined) {
+    for (const [key, value] of Object.entries(modelThresholds)) {
+      if (key.trim().length === 0) {
+        errors.push(`modelThresholds keys must be non-empty model references`);
+        continue;
+      }
+      if (!Number.isSafeInteger(value) || value <= 0) {
+        errors.push(`modelThresholds.${key} must be a positive safe integer`);
+        continue;
+      }
+      if (contextWindow !== undefined && value >= contextWindow) {
+        errors.push(`modelThresholds.${key} (${value}) must be less than contextWindow (${contextWindow})`);
+      }
     }
   }
 
@@ -559,8 +658,14 @@ export function validateEffectiveCompactionSettings(settings: EffectiveCompactio
   if (!Number.isSafeInteger(settings.keepRecentTokens) || settings.keepRecentTokens <= 0) {
     errors.push(`keepRecentTokens must be a positive safe integer`);
   }
+  if (settings.payloadLimitBytes !== undefined && !isPositiveFiniteNumber(settings.payloadLimitBytes)) {
+    errors.push(`payloadLimitBytes must be a positive finite number`);
+  }
   if (settings.model !== undefined && (typeof settings.model !== "string" || !settings.model.includes("/"))) {
     errors.push(`model must be a "provider/id" reference`);
+  }
+  if (typeof settings.newContext.enabled !== "boolean") {
+    errors.push(`newContext.enabled must be a boolean`);
   }
   return { errors, warnings: [] };
 }
@@ -673,6 +778,7 @@ async function patchSettingsFile(path: string, patch: CompactionConfigPatch): Pr
   const compaction = normalizeCompactionRecord(isRecord(root.compaction) ? { ...root.compaction } : {});
   if (patch.enabled !== undefined) compaction.enabled = patch.enabled;
   if (patch.model !== undefined) compaction.model = patch.model;
+  if (patch.payloadLimitBytes !== undefined) compaction.payloadLimitBytes = patch.payloadLimitBytes;
   if (patch.reserveTokens !== undefined || patch.keepRecentTokens !== undefined) {
     const hard = isRecord(compaction.hard) ? { ...compaction.hard } : {};
     if (patch.reserveTokens !== undefined) {
@@ -691,6 +797,14 @@ async function patchSettingsFile(path: string, patch: CompactionConfigPatch): Pr
       if (value !== undefined) merged[key] = value;
     }
     compaction.soft = merged;
+  }
+  if (patch.newContext !== undefined) {
+    const merged: Record<string, unknown> = isRecord(compaction.newContext) ? { ...compaction.newContext } : {};
+    for (const [key, value] of Object.entries(patch.newContext)) {
+      if (value !== undefined) merged[key] = value;
+    }
+    if (Object.keys(merged).length > 0) compaction.newContext = merged;
+    else delete compaction.newContext;
   }
   root.compaction = compaction;
   await atomicWriteJson(path, root);
@@ -741,6 +855,11 @@ async function replaceKnownFieldsInSettingsFile(path: string, values: Compaction
   }
   if (Object.keys(hard).length === 0) delete compaction.hard;
   else compaction.hard = hard;
+  // Payload byte ceiling: undefined means "no ceiling" — clear the field so a
+  // user who unsets the limit in the TUI gets a clean removal, not a stale
+  // persisted value.
+  if (values.payloadLimitBytes === undefined) delete compaction.payloadLimitBytes;
+  else compaction.payloadLimitBytes = values.payloadLimitBytes;
   if (values.soft !== undefined) {
     const soft: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(values.soft)) {
@@ -748,6 +867,11 @@ async function replaceKnownFieldsInSettingsFile(path: string, values: Compaction
     }
     compaction.soft = soft;
   }
+  const newContext: Record<string, unknown> = isRecord(compaction.newContext) ? { ...compaction.newContext } : {};
+  if (values.newContext?.enabled === undefined) delete newContext.enabled;
+  else newContext.enabled = values.newContext.enabled;
+  if (Object.keys(newContext).length === 0) delete compaction.newContext;
+  else compaction.newContext = newContext;
   if (Object.keys(compaction).length === 0) delete root.compaction;
   else root.compaction = compaction;
   await atomicWriteJson(path, root);
@@ -818,6 +942,38 @@ async function atomicWriteJson(path: string, value: unknown): Promise<void> {
 
   await fileOperations.unlink(backupPath);
   await fsyncDirectory(dirname(path));
+}
+
+/** Read the authoritative effective gate for explicit new-context callers. */
+export function isNewContextCompactionEnabled(projectRoot: string): boolean {
+  return readEffectiveCompactionSettings(projectRoot).newContext.enabled;
+}
+
+/**
+ * Fail-closed preflight for explicit new-context compaction. The returned
+ * settings are the same effective snapshot used by the compaction runtime.
+ */
+export function requireNewContextCompactionEnabled(projectRoot: string): EffectiveCompactionSettings {
+  const settings = readEffectiveCompactionSettings(projectRoot);
+  if (!settings.newContext.enabled) throw new Error(NEW_CONTEXT_DISABLED_MESSAGE);
+  return settings;
+}
+
+/**
+ * Resolve the configured per-model hard-compaction trigger. The canonical
+ * `provider/id` reference wins; a bare `id` is accepted as a convenience for
+ * single-provider setups. Unknown models fall back to the derived trigger.
+ */
+export function resolveModelThresholdOverride(
+  settings: { modelThresholds?: Record<string, number> },
+  model: { provider?: string; id?: string; reference?: string } | undefined,
+): number | undefined {
+  const table = settings.modelThresholds;
+  if (!table || !model) return undefined;
+  const reference = model.reference
+    ?? (model.provider && model.id ? `${model.provider}/${model.id}` : undefined);
+  if (reference !== undefined && table[reference] !== undefined) return table[reference];
+  return model.id !== undefined ? table[model.id] : undefined;
 }
 
 function positiveNumber(value: unknown): number | undefined {

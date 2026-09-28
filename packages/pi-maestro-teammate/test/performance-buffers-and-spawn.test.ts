@@ -29,6 +29,8 @@ import {
   getInteractiveTerminalLaunchSpec,
   getPiSpawnCommand,
   isPiResultReadyTurn,
+  piLaunchDiagnostic,
+  resolvePiLaunchSpec,
   releasePublishedTurnHistory,
   resolveModelSpecifier,
   runGraph,
@@ -37,6 +39,7 @@ import {
   terminateProcessTreeByPid,
   validateModelSpecifier,
 } from "../src/runs/execution.ts";
+import { resultReadyGraceMsFor } from "../src/runs/execution-infra.ts";
 import { ModelCircuitBreaker } from "../src/models/model-circuit-breaker.ts";
 import { NETWORK_RETRY_POLICY, classifyRetryError, retryDelayMs } from "../src/runs/retry.ts";
 import type {
@@ -145,6 +148,23 @@ function teammateState(agents: ActiveAgent[]): TeammateState {
       .map((agent) => [agent.name, agent.correlationId])),
   };
 }
+
+test("progress generation fencing drops late timer flushes and dispose clears pending work", () => {
+  let owns = true;
+  let flushes = 0;
+  const gate = createProgressFlushGate(() => { flushes += 1; }, 60_000, () => owns);
+  gate.mark();
+  assert.equal(flushes, 1);
+  gate.mark();
+  owns = false;
+  gate.flush();
+  assert.equal(flushes, 1, "a late callback from the outgoing generation is discarded");
+  owns = true;
+  gate.mark();
+  gate.dispose();
+  gate.flush();
+  assert.equal(flushes, 1, "teardown disposal cancels and clears pending progress");
+});
 
 test("progress bursts coalesce before expensive flush and terminal state flushes immediately", () => {
   let expensiveFlushes = 0;
@@ -479,17 +499,125 @@ test("published turn result can survive while disposable transcript and tool his
   assert.equal(usage.inputTokens + usage.outputTokens, 0);
 });
 
+test("Pi launcher resolution is ordered, shell-free, and rejects a Gateway argv probe", () => {
+  const shim = path.normalize("C:/shim/pi.cmd");
+  const posixShim = path.normalize("C:/shim/pi");
+  const shimPackage = path.normalize("C:/shim/node_modules/@earendil-works/pi-coding-agent");
+  const shimEntry = path.join(shimPackage, "dist/bundle/cli.js");
+  const shimManifest = path.join(shimPackage, "package.json");
+  const files = new Set([
+    path.normalize("C:/native/pi.exe"),
+    shim,
+    posixShim,
+    path.normalize(shimEntry),
+    path.normalize(shimManifest),
+  ]);
+  const isFile = (candidate: string): boolean => files.has(path.normalize(candidate));
+  const readTextFile = (candidate: string): string => {
+    const normalized = path.normalize(candidate);
+    if (normalized === shim) return `"%dp0%\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js" %*`;
+    if (normalized === path.normalize(shimManifest)) return JSON.stringify({
+      name: "@earendil-works/pi-coding-agent",
+      bin: { pi: "dist/bundle/cli.js" },
+    });
+    throw new Error(`unexpected read: ${candidate}`);
+  };
+
+  assert.deepEqual(resolvePiLaunchSpec({
+    envBinary: "C:/configured/pi-custom.exe",
+    platform: "win32",
+    pathValue: "C:/native;C:/shim",
+    isFile,
+  }), {
+    command: "C:/configured/pi-custom.exe",
+    argsPrefix: [],
+    source: "override",
+  });
+
+  const native = resolvePiLaunchSpec({
+    envBinary: null,
+    platform: "win32",
+    pathValue: "C:/shim;C:/native",
+    entryPoint: null,
+    appData: null,
+    isFile,
+  });
+  assert.equal(native.source, "path-native", "a native binary wins even when a shim appears earlier on PATH");
+  assert.equal(path.normalize(native.command), path.normalize("C:/native/pi.exe"));
+
+  const shimSpec = resolvePiLaunchSpec({
+    envBinary: null,
+    platform: "win32",
+    pathValue: "C:/shim",
+    entryPoint: null,
+    appData: null,
+    execPath: "C:/node.exe",
+    isFile,
+    readTextFile,
+  });
+  assert.equal(shimSpec.source, "windows-shim");
+  assert.equal(path.normalize(shimSpec.command), path.normalize("C:/node.exe"));
+  assert.deepEqual(shimSpec.argsPrefix.map(path.normalize), [path.normalize(shimEntry)]);
+
+  const gatewayEntry = path.resolve("C:/gateway/pi-maestro-gateway.mjs");
+  const gateway = resolvePiLaunchSpec({
+    envBinary: null,
+    platform: "linux",
+    pathValue: null,
+    argv: [process.execPath, gatewayEntry],
+    isFile: (candidate) => candidate === gatewayEntry,
+    readTextFile: () => "{}",
+  });
+  assert.equal(gateway.source, "path-fallback");
+  assert.equal(gateway.command, "pi");
+  assert.deepEqual(gateway.argsPrefix, []);
+});
+
+test("verified host Pi entry is accepted only through its package bin declaration", () => {
+  const root = path.resolve("C:/pkg/node_modules/@earendil-works/pi-coding-agent");
+  const entry = path.join(root, "dist/bundle/cli.js");
+  const manifest = path.join(root, "package.json");
+  const files = new Set([entry, manifest].map((candidate) => path.normalize(candidate)));
+  const spec = resolvePiLaunchSpec({
+    envBinary: null,
+    platform: "linux",
+    pathValue: null,
+    entryPoint: entry,
+    execPath: "/usr/bin/node",
+    isFile: (candidate) => files.has(path.normalize(candidate)),
+    readTextFile: () => JSON.stringify({
+      name: "@earendil-works/pi-coding-agent",
+      bin: { pi: "dist/bundle/cli.js" },
+    }),
+  });
+  assert.deepEqual(spec, {
+    command: "/usr/bin/node",
+    argsPrefix: [path.resolve(entry)],
+    source: "host-entry",
+  });
+});
+
 test("Windows Pi fallback is shell-free and preserves hostile-looking argv as one item", () => {
   const argv = ["--model", "openai/gpt-5&whoami", "--mode", "rpc"];
   const spec = getPiSpawnCommand(argv, {
     platform: "win32",
     envBinary: null,
     entryPoint: null,
+    pathValue: null,
+    appData: null,
   });
   assert.equal(spec.command, "pi");
+  assert.equal(spec.source, "path-fallback");
   assert.equal(spec.shell, false);
   assert.deepEqual(spec.args, argv);
   assert.notEqual(spec.command, "pi.cmd");
+
+  const diagnostic = piLaunchDiagnostic(spec, "close", 1, "SIGTERM", "x".repeat(70_000));
+  assert.equal(diagnostic.source, "path-fallback");
+  assert.equal(diagnostic.phase, "close");
+  assert.equal(diagnostic.exitCode, 1);
+  assert.equal(diagnostic.signal, "SIGTERM");
+  assert.ok(Buffer.byteLength(diagnostic.stderrTail) <= EXECUTION_BUFFER_LIMITS.stderrBytes);
 
   assert.equal(validateModelSpecifier("openai/gpt-5.1-mini:latest"), "openai/gpt-5.1-mini:latest");
   for (const invalid of ["openai/gpt-5&whoami", "--help", "openai/gpt 5", "a//c", "x\n--tools"]) {
@@ -543,23 +671,56 @@ test("interactive terminal specs preserve Pi argv across supported platforms", (
 });
 
 test("owned PID tree termination uses taskkill on Windows and a process group on POSIX", async () => {
-  let windowsCall: { command: string; args: readonly string[] } | undefined;
-  await terminateProcessTreeByPid(4321, {
+  let windowsCall: { command: string; args: readonly string[]; timeout: number | undefined; killSignal: string | undefined } | undefined;
+  const windowsStatus = await terminateProcessTreeByPid(4321, {
     platform: "win32",
-    spawnProcess: ((command: string, args: readonly string[]) => {
-      windowsCall = { command, args };
+    spawnProcess: ((command: string, args: readonly string[], options: SpawnOptions) => {
+      windowsCall = {
+        command,
+        args,
+        timeout: options.timeout,
+        killSignal: options.killSignal as string | undefined,
+      };
       const child = createFakeProcess();
       queueMicrotask(() => child.emit("close", 0, null));
       return child;
     }) as never,
   });
+  assert.equal(windowsStatus, "stopped");
   assert.deepEqual(windowsCall, {
     command: "taskkill",
     args: ["/PID", "4321", "/T", "/F"],
+    timeout: 5_000,
+    killSignal: "SIGKILL",
   });
 
+  const alreadyExited = await terminateProcessTreeByPid(4321, {
+    platform: "win32",
+    spawnProcess: (() => {
+      const child = createFakeProcess();
+      queueMicrotask(() => child.emit("close", 128, null));
+      return child;
+    }) as never,
+  });
+  assert.equal(alreadyExited, "already-exited");
+
+  await assert.rejects(() => terminateProcessTreeByPid(4321, {
+    platform: "win32",
+    spawnProcess: (() => {
+      const child = createFakeProcess();
+      queueMicrotask(() => child.emit("close", 5, null));
+      return child;
+    }) as never,
+  }), /taskkill exited with code 5/);
+
+  await assert.rejects(() => terminateProcessTreeByPid(4321, {
+    platform: "win32",
+    taskkillTimeoutMs: 5,
+    spawnProcess: (() => createFakeProcess()) as never,
+  }), /taskkill timed out after 5ms/);
+
   const signals: Array<[number, NodeJS.Signals | number | undefined]> = [];
-  await terminateProcessTreeByPid(77, {
+  const linuxStatus = await terminateProcessTreeByPid(77, {
     platform: "linux",
     killProcess: ((pid: number, signal?: NodeJS.Signals | number) => {
       signals.push([pid, signal]);
@@ -567,10 +728,11 @@ test("owned PID tree termination uses taskkill on Windows and a process group on
     }) as typeof process.kill,
     isProcessAlive: () => false,
   });
+  assert.equal(linuxStatus, "stopped");
   assert.deepEqual(signals, [[-77, "SIGTERM"]]);
 
   const fallbackSignals: number[] = [];
-  await terminateProcessTreeByPid(88, {
+  const fallbackStatus = await terminateProcessTreeByPid(88, {
     platform: "linux",
     killProcess: ((pid: number) => {
       fallbackSignals.push(pid);
@@ -579,10 +741,22 @@ test("owned PID tree termination uses taskkill on Windows and a process group on
     }) as typeof process.kill,
     isProcessAlive: () => false,
   });
+  assert.equal(fallbackStatus, "stopped");
   assert.deepEqual(fallbackSignals, [-88, 88]);
 
+  const missingStatus = await terminateProcessTreeByPid(89, {
+    platform: "linux",
+    killProcess: (() => {
+      throw Object.assign(new Error("missing tree"), { code: "ESRCH" });
+    }) as typeof process.kill,
+    isProcessAlive: () => {
+      throw new Error("liveness must not be consulted after both signal targets are absent");
+    },
+  });
+  assert.equal(missingStatus, "already-exited");
+
   const escalated: NodeJS.Signals[] = [];
-  await terminateProcessTreeByPid(99, {
+  const escalatedStatus = await terminateProcessTreeByPid(99, {
     platform: "linux",
     graceMs: 1,
     pollMs: 1,
@@ -593,6 +767,7 @@ test("owned PID tree termination uses taskkill on Windows and a process group on
     }) as typeof process.kill,
     isProcessAlive: () => !escalated.includes("SIGKILL"),
   });
+  assert.equal(escalatedStatus, "stopped");
   assert.deepEqual(escalated, ["SIGTERM", "SIGKILL"]);
 });
 
@@ -805,6 +980,66 @@ test("Pi result-ready marker accepts only a final assistant turn with no tool wo
     },
     toolResults: [],
   }), false);
+});
+
+test("C1: a text-only turn with tools in flight is interim, not result-ready", () => {
+  // A narration turn emitted while tool calls are still outstanding must not
+  // trip result-ready — the agent is still mid-task.
+  assert.equal(isPiResultReadyTurn({
+    type: "turn_end",
+    message: {
+      role: "assistant",
+      stopReason: "stop",
+      content: [{ type: "text", text: "starting the read-only scan..." }],
+    },
+    toolResults: [],
+  }, { inFlightToolCount: 2, completedToolCount: 2 }), false);
+});
+
+test("C1: a text-only turn with no tools in flight is still result-ready", () => {
+  // All previous tools completed; this text-only turn is the final answer.
+  assert.equal(isPiResultReadyTurn({
+    type: "turn_end",
+    message: {
+      role: "assistant",
+      stopReason: "stop",
+      content: [{ type: "text", text: "final analysis" }],
+    },
+    toolResults: [],
+  }, { inFlightToolCount: 0, completedToolCount: 4 }), true);
+});
+
+test("C1: a text-only turn with no prior tool work is still result-ready", () => {
+  // Pure Q&A: completedToolCount === 0, inFlightToolCount === 0.
+  assert.equal(isPiResultReadyTurn({
+    type: "turn_end",
+    message: {
+      role: "assistant",
+      stopReason: "stop",
+      content: [{ type: "text", text: "answer" }],
+    },
+    toolResults: [],
+  }, { inFlightToolCount: 0, completedToolCount: 0 }), true);
+});
+
+test("C1: omitting context preserves the original strict shape check", () => {
+  // Backward compatibility: callers that don't supply context get the legacy
+  // behavior (text-only turn with no tool results = result-ready).
+  assert.equal(isPiResultReadyTurn({
+    type: "turn_end",
+    message: {
+      role: "assistant",
+      stopReason: "stop",
+      content: [{ type: "text", text: "answer" }],
+    },
+    toolResults: [],
+  }), true);
+});
+
+test("C2: lifecycle grace expands after tool work and preserves explicit overrides", () => {
+  assert.equal(resultReadyGraceMsFor(0), 60_000);
+  assert.equal(resultReadyGraceMsFor(1), 120_000);
+  assert.equal(resultReadyGraceMsFor(4, 25), 25);
 });
 
 test("final turn_end publishes a wakeable result before agent_end settles lifecycle", async () => {
@@ -2367,6 +2602,8 @@ test("abnormal child exit cannot fresh-replay fallback without authoritative set
   assert.equal(attempts, 1);
   assert.deepEqual(retryErrors, []);
   assert.match(result.messages.at(-1)?.content ?? "", /authoritative settlement/);
+  assert.ok(result.recoveryFailureChain?.decisions.some((decision) =>
+    decision.code === "settlement-authority-insufficient"));
 });
 
 test("fresh agents publish follow-up turns while fork agents terminate after their first result", async () => {
@@ -2579,6 +2816,10 @@ test("structured_output tool completion settles the child without waiting for ag
 
   assert.equal(result.exitCode, 0);
   assert.deepEqual(result.structuredOutput, payload);
+  assert.ok(
+    progress.some((entry) => entry.resultReadyAt !== undefined),
+    "schema-valid structured_output publishes the result-ready boundary",
+  );
   assert.equal(progress.at(-1)?.status, "completed");
   const completedIndex = progress.findIndex((entry) => entry.status === "completed");
   assert.ok(completedIndex >= 0);
@@ -2853,6 +3094,7 @@ test("outputSchema lane settles with its published result when agent_end never a
     () => { killed++; },
   );
 
+  const progress: AgentProgress[] = [];
   const result = await Promise.race([
     runSingleTeammate(
       {
@@ -2861,11 +3103,18 @@ test("outputSchema lane settles with its published result when agent_end never a
         context: "fresh",
         outputSchema: { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] },
       },
-      { baseCwd: process.cwd(), spawnChildProcess, resultReadyGraceMs: 40, structuredOutputRecoveryTimeoutMs: 100 },
+      { baseCwd: process.cwd(), spawnChildProcess, resultReadyGraceMs: 40, structuredOutputRecoveryTimeoutMs: 100,
+        onProgress: (entry) => progress.push({ ...entry, recentTools: [...entry.recentTools] }),
+      },
     ),
     new Promise<never>((_, reject) => setTimeout(() => reject(new Error("outputSchema lane blocked past its grace period")), 1_000)),
   ]);
 
+  assert.equal(
+    progress.some((entry) => entry.resultReadyAt !== undefined),
+    false,
+    "a prose-only schema turn must stay hidden from result-ready observers",
+  );
   assert.equal(result.lifecyclePending ?? false, false, "grace settlement must not leave the lane lifecycle-pending");
   assert.equal(result.exitCode, 1, "missing schema-valid structured_output settles as failed");
   assert.ok(result.messages.some((m) => m.content.includes("ready answer")), "published transcript is preserved");

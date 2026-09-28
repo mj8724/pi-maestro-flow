@@ -34,6 +34,7 @@ icon: "🧮"
     "reserveTokens": 16384,
     "keepRecentTokens": 20000,
     "model": "provider/compaction-model",
+    "newContext": { "enabled": true },
     "soft": {
       "enabled": true,
       "nudgeRatio": 0.7,
@@ -58,6 +59,7 @@ icon: "🧮"
 | `reserveTokens` | `16384` | 为模型响应预留的 Token |
 | `keepRecentTokens` | `20000` | 始终保留的近期对话 Token |
 | `model` | 跟随会话模型 | 压缩摘要模型（`provider/id`） |
+| `newContext.enabled` | `true` | 启用显式、无模型摘要的同会话上下文重置 |
 
 ### 软压缩字段（多准则决策）
 
@@ -74,6 +76,25 @@ icon: "🧮"
 | `relevance.enabled` | `false` | 相关度排序（bm25）：改变被修剪顺序；默认保持最新优先 |
 | `crossTurnDedup.enabled` | `false` | 跨轮去重（`minLines` 3 / `minChars` 40） |
 | `lossless.enabled` | `true` | 无损格式折叠（零风险） |
+
+### 显式 New Context
+
+`compaction.newContext.enabled` 默认开启，并按字段遵循 project-over-user 优先级。显式关闭时，`new_context` 不注册到模型工具面，统一的 `session_history` 仍保留普通读取能力，但 `timeline` / `read_checkpoint` 会 fail closed；开启时在 Session 启动或下一 Agent turn 前注册并激活 `new_context`，同时启用这两个 checkpoint 恢复动作。Cockpit 的 `/maestro-settings` → Flow → New Context 会显示当前 scope 配置与 effective value，可用 `Space` 切换、`Ctrl+S` 保存。该开关不会改变 automatic/native compact 的阈值、修剪或溢出恢复。
+
+只应在 Todo 或阶段已经完成、`Todo.context` 与必要 `resourceUris` 已持久化、下一阶段弱耦合且能从 recovery capsule 恢复时使用。Todo completion checkpoint 决定 reset 时机，pressure 只决定紧迫度：late auto-prune 提供普通建议，critical 则应在开始下一 Todo 前优先 reset。任务执行中不要因 token 压力中断当前 Todo，automatic compact 继续承担容量安全兜底；没有 Todo completion 时不产生动态提醒。完整流程、调用示例、capsule 内容与故障语义见 [New Context 确定性上下文重置](/guides/new-context)。
+
+### Auto-compaction 唤醒协议 v1
+
+Automatic compaction 需要续跑被中断任务时，会先广播 capability envelope，再通过 receipt-bound wake 状态机交付续行；每次 wake 都绑定唯一 `wakeId`、Session/branch checkpoint 与 runtime generation，只有匹配的回执才能推进状态，避免旧回执或重复输入冒充当前续跑。
+
+- **绝对 deadline**：wake 在创建时写入固定的 `deadlineAt`（当前窗口为 5 分钟），重试或重启不会重置时限；到期且没有权威 `turn-started` 回执即转为 `failed`；
+- **Supersede**：checkpoint 之后出现新的用户消息时，旧 recovery wake 转为 `cancelled`，新输入优先，不再自动续跑旧任务；
+- **Fail closed 持久化**：prepared/attempt/terminal receipt 都必须先写入 durable pending intent；写入失败会暂停派发或重试终态持久化，不会把未落盘状态当作成功；
+- **能力围栏**：producer 与 teammate consumer 都校验协议版本、`wakeId`、sequence、generation 和 deadline；缺少兼容 capability 时不宣称已可靠唤醒。
+
+### 中继传输韧性（v0.29+）
+
+teammate compaction telemetry 在 IPC 已断开时不再发送；`EPIPE` / channel-closed 这类错误会被收敛为已知的传输终止（视为 settled 的传输丢失），而不是未处理异常抛给 Agent。wake 决策不受影响：失败的只是遥测投递，receipt 状态机仍以 durable pending intent 为准。
 
 ### 设计权衡
 
@@ -103,6 +124,7 @@ icon: "🧮"
 
 ## 下一步
 
+- [New Context 确定性上下文重置](/guides/new-context) — 阶段边界的无模型摘要 reset
 - [设置系统总览](/guides/settings-overview) — 配置作用域与持久化
 - [Goal 目标 · Plan 计划 · todo 任务](/guides/goal-plan-todo) — 压缩存活的长时目标
 - [环境变量速查](/guides/env-vars) — `PI_CODING_AGENT_DIR` 等

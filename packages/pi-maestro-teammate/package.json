@@ -1,10 +1,15 @@
 {
   "name": "pi-maestro-teammate",
-  "version": "2.1.0",
+  "version": "2.7.1",
   "description": "Pi extension — teammate agent dispatch with DAG task graphs, RPC messaging, and compact TUI",
   "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "bin": {
+    "pi-teammate-broker": "./bin/pi-teammate-broker.mjs",
     "pi-teammate-models": "./bin/pi-teammate-models.mjs",
+    "pi-teammate-outbox": "./bin/pi-teammate-outbox.mjs",
     "pi-teammate-remote": "./bin/pi-teammate-remote.mjs"
   },
   "keywords": [
@@ -15,7 +20,7 @@
     "agents"
   ],
   "scripts": {
-    "test": "node --experimental-transform-types --import ./test/setup.ts --test --test-concurrency=4 \"test/*.test.ts\"",
+    "test": "node --experimental-transform-types --import ./test/setup.ts --test --test-concurrency=2 \"test/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.build.json",
     "build:declarations": "tsc -p tsconfig.declarations.json",
     "check:declarations": "node scripts/check-declarations.mjs",
@@ -52,9 +57,17 @@
       "types": "./types/public/v1/child-extensions.d.ts",
       "default": "./src/public/v1/child-extensions.ts"
     },
+    "./v1/classify": {
+      "types": "./types/public/v1/classify.d.ts",
+      "default": "./src/public/v1/classify.ts"
+    },
     "./v1/events": {
       "types": "./types/public/v1/events.d.ts",
       "default": "./src/public/v1/events.ts"
+    },
+    "./v1/external-agent-projections": {
+      "types": "./types/public/v1/external-agent-projections.d.ts",
+      "default": "./src/public/v1/external-agent-projections.ts"
     },
     "./v1/execution": {
       "types": "./types/public/v1/execution.d.ts",
@@ -64,9 +77,21 @@
       "types": "./types/public/v1/extension.d.ts",
       "default": "./src/public/v1/extension.ts"
     },
+    "./v1/foreground-detach": {
+      "types": "./types/public/v1/foreground-detach.d.ts",
+      "default": "./src/public/v1/foreground-detach.ts"
+    },
+    "./v1/fabric-runtime": {
+      "types": "./types/public/v1/fabric-runtime.d.ts",
+      "default": "./src/public/v1/fabric-runtime.ts"
+    },
     "./v1/model-routing": {
       "types": "./types/public/v1/model-routing.d.ts",
       "default": "./src/public/v1/model-routing.ts"
+    },
+    "./v1/monitor-window-state": {
+      "types": "./types/public/v1/monitor-window-state.d.ts",
+      "default": "./src/public/v1/monitor-window-state.ts"
     },
     "./v1/cli-tools": {
       "types": "./types/public/v1/cli-tools.d.ts",
@@ -96,6 +121,10 @@
       "types": "./types/public/v1/retry.d.ts",
       "default": "./src/public/v1/retry.ts"
     },
+    "./v1/session-history": {
+      "types": "./types/public/v1/session-history.d.ts",
+      "default": "./src/public/v1/session-history.ts"
+    },
     "./v1/scheduler": {
       "types": "./types/public/v1/scheduler.d.ts",
       "default": "./src/public/v1/scheduler.ts"
@@ -108,9 +137,33 @@
       "types": "./types/public/v1/supervision.d.ts",
       "default": "./src/public/v1/supervision.ts"
     },
+    "./v1/ssh-hosts": {
+      "types": "./types/public/v1/ssh-hosts.d.ts",
+      "default": "./src/public/v1/ssh-hosts.ts"
+    },
+    "./v1/workspace-projections": {
+      "types": "./types/public/v1/workspace-projections.d.ts",
+      "default": "./src/public/v1/workspace-projections.ts"
+    },
+    "./v1/workspace-completion": {
+      "types": "./types/public/v1/workspace-completion.d.ts",
+      "default": "./src/public/v1/workspace-completion.ts"
+    },
+    "./v1/todo-context": {
+      "types": "./types/public/v1/todo-context.d.ts",
+      "default": "./src/public/v1/todo-context.ts"
+    },
     "./v1/types": {
       "types": "./types/public/v1/types.d.ts",
       "default": "./src/public/v1/types.ts"
+    },
+    "./v2/runtime": {
+      "types": "./types/public/v2/runtime.d.ts",
+      "default": "./src/public/v2/runtime.ts"
+    },
+    "./v2/runtime-broker": {
+      "types": "./types/public/v2/runtime-broker.d.ts",
+      "default": "./src/public/v2/runtime-broker.ts"
     },
     "./src/*": "./src/*"
   },
@@ -157,9 +210,10 @@
     "@agentclientprotocol/sdk": "1.3.0",
     "cross-spawn": "7.0.6",
     "jiti": "2.7.0",
-    "pi-maestro-settings-core": "0.2.1",
-    "pi-maestro-backend-core": "*",
-    "pi-maestro-backends": "*",
+    "pi-maestro-settings-core": "0.2.2",
+    "pi-maestro-backend-core": "0.1.4",
+    "pi-maestro-backends": "0.1.4",
+    "pi-maestro-fabric-core": "0.1.0",
     "proper-lockfile": "4.1.2",
     "ssh2": "1.17.0",
     "zod": "4.4.3"
@@ -168,11 +222,11 @@
     "pi-maestro-settings-core"
   ],
   "devDependencies": {
-    "@earendil-works/pi-agent-core": "0.83.0",
+    "@earendil-works/pi-agent-core": "0.87.0",
     "@types/cross-spawn": "6.0.6",
-    "@earendil-works/pi-ai": "0.83.0",
-    "@earendil-works/pi-coding-agent": "0.83.0",
-    "@earendil-works/pi-tui": "0.83.0",
+    "@earendil-works/pi-ai": "0.87.0",
+    "@earendil-works/pi-coding-agent": "0.87.0",
+    "@earendil-works/pi-tui": "0.87.0",
     "@types/ssh2": "1.15.5",
     "typebox": "1.3.7"
   },

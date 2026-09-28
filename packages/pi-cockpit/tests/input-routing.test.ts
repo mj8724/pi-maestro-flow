@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { MailboxHostRegistry } from "pi-maestro-teammate/v1/mailbox";
-import { routeAgentInput } from "../src/input-routing.ts";
+import { isLegacyTodoOverlayInput, isLocalInputText, routeAgentInput } from "../src/input-routing.ts";
 import { cockpitTuiLocale } from "../src/tui-i18n.ts";
 
 cockpitTuiLocale.setLocale("en");
@@ -21,15 +21,28 @@ function ui() {
 
 const target = { correlationId: "corr-builder", label: "builder" };
 
+test("legacy Alt+Shift+T input is recognized without shadowing native shortcut sequences", () => {
+	assert.equal(isLegacyTodoOverlayInput("\x1bT"), true);
+	assert.equal(isLegacyTodoOverlayInput("\x1bt"), false);
+	assert.equal(isLegacyTodoOverlayInput("\x1b[116;4u"), false);
+});
+
 function registry(deliver: MailboxHostRegistry["deliverAgentMessage"]): MailboxHostRegistry {
 	return { deliverAgentMessage: deliver } as MailboxHostRegistry;
 }
 
-test("main-session, command, bash and noninteractive input continue normally", async () => {
+test("main-session, local controls, bash and noninteractive input continue normally", async () => {
 	const host = ui();
+	assert.equal(isLocalInputText("#ssh"), true);
+	assert.equal(isLocalInputText("  #SSH  "), true);
+	assert.equal(isLocalInputText("#ssh:+server-1"), true);
+	assert.equal(isLocalInputText("  #SSH:-server-1  "), true);
+	assert.equal(isLocalInputText("#ssh:+server-1 run this remotely"), false);
+	assert.equal(isLocalInputText("#ssh run this remotely"), false);
 	assert.equal(await routeAgentInput({ text: "hello", source: "interactive" }, undefined, undefined, host.value), "continue");
 	assert.equal(await routeAgentInput({ text: "/reload", source: "interactive" }, target, undefined, host.value), "continue");
 	assert.equal(await routeAgentInput({ text: "!pwd", source: "interactive" }, target, undefined, host.value), "continue");
+	assert.equal(await routeAgentInput({ text: "#ssh", source: "interactive" }, target, undefined, host.value), "continue");
 	assert.equal(await routeAgentInput({ text: "rpc", source: "rpc" }, target, undefined, host.value), "continue");
 });
 

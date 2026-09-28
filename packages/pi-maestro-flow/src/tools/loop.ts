@@ -2,6 +2,7 @@ import { SchedulerCore, type SchedulerCoreOptions } from "pi-maestro-teammate/v1
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getShellConfig } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import { sanitizeCardText, toolCallLine, toolResultCard } from "pi-cockpit/src/quiet-tools.ts";
 import type { FlowToolResult } from "./tool-result.ts";
 import { Type } from "typebox";
 import { spawn } from "node:child_process";
@@ -396,6 +397,22 @@ export function formatJob(job: LoopJobSnapshot, now: number = Date.now()): strin
   return `${parts.join(" ")}${result}${log}`;
 }
 
+function formatJobCardRows(job: LoopJobSnapshot, now: number, expanded: boolean): string[] {
+  const timing = [
+    job.nextRunAt !== undefined ? `next ${formatRelative(job.nextRunAt, now)}` : "",
+    job.lastRunAt !== undefined ? `last ${formatRelative(job.lastRunAt, now)}` : "",
+  ].filter(Boolean).join(" · ");
+  return [
+    `${STATUS_GLYPH[job.status]} ${job.id} · ${job.status}`,
+    `${job.kind} · every ${formatDuration(job.intervalMs)} · runs ${job.runCount}/${job.maxRuns}`,
+    `task ${truncateText(job.task, expanded ? 240 : 80)}`,
+    timing,
+    job.lastResult ? `result ${truncateText(job.lastResult, expanded ? 400 : 120)}` : "",
+    expanded && job.cwd ? `cwd ${job.cwd}` : "",
+    expanded && job.logDir ? `log ${job.logDir}` : "",
+  ].filter(Boolean);
+}
+
 /** Resolve a user-supplied loop id against known jobs: exact match, else unique prefix. */
 export function resolveLoopId(requested: string, jobs: LoopJobSnapshot[]): { id: string } | { error: string } {
   const exact = jobs.find((j) => j.id === requested);
@@ -506,7 +523,7 @@ export function registerLoop(pi: ExtensionAPI): void {
         if (params.action === "list") {
           const jobs = scheduler.list();
           return {
-            content: [{ type: "text", text: jobs.length ? jobs.map(formatJob).join("\n") : "No loops." }],
+            content: [{ type: "text", text: jobs.length ? jobs.map((job) => formatJob(job)).join("\n") : "No loops." }],
             details: { jobs },
           };
         }
@@ -538,6 +555,43 @@ export function registerLoop(pi: ExtensionAPI): void {
         return { content: [{ type: "text", text: message }], isError: true, details: { jobs: [] } };
       }
     },
+    renderShell: "self",
+    renderCall(args, theme, context) {
+      if (context?.isPartial === false) return new Text("", 0, 0);
+      const action = String(args.action ?? "list");
+      const detail = action === "create"
+        ? `${action} ${String(args.kind ?? "?")}${typeof args.intervalMs === "number" ? ` · every ${formatDuration(args.intervalMs)}` : ""}`
+        : action === "cancel"
+          ? `${action} ${String(args.loopId ?? "?")}`
+          : action;
+      return toolCallLine(theme, "loop", detail);
+    },
+    renderResult(result, options, theme, context) {
+      if (options.isPartial) return new Text("", 0, 0);
+      const action = String(context.args.action ?? "list");
+      const jobs = result.details?.jobs ?? [];
+      const block = result.content.find((item) => item.type === "text");
+      const text = block && "text" in block ? block.text : "";
+      const isError = context.isError || (result as { isError?: boolean }).isError === true;
+      const collapsedJobCount = jobs.length > 8 ? 7 : 8;
+      const visibleJobs = options.expanded ? jobs : jobs.slice(0, collapsedJobCount);
+      const now = Date.now();
+      const groups = visibleJobs.map((job) => formatJobCardRows(job, now, options.expanded));
+      if (visibleJobs.length < jobs.length) groups.push([`… ${jobs.length - visibleJobs.length} more loops · expand for details`]);
+      if (groups.length === 0 && text) groups.push(text.split("\n"));
+      const summary = isError
+        ? (text.split("\n").find((line) => line.trim()) ?? "failed")
+        : action === "list"
+          ? `${jobs.length} loop${jobs.length === 1 ? "" : "s"}`
+          : `${action === "create" ? "created" : "cancelled"} ${jobs[0]?.id ?? "loop"}`;
+      return toolResultCard(theme, {
+        name: "loop",
+        ok: !isError,
+        arg: action,
+        summary,
+        groups,
+      });
+    },
   });
 
   pi.registerCommand("loop", {
@@ -547,7 +601,7 @@ export function registerLoop(pi: ExtensionAPI): void {
       const action = tokens[0]?.toLowerCase();
       if (!action || action === "list") {
         const jobs = scheduler.list();
-        ctx.ui.notify(jobs.length ? jobs.map(formatJob).join("\n") : "No loops.", "info");
+        ctx.ui.notify(jobs.length ? jobs.map((job) => formatJob(job)).join("\n") : "No loops.", "info");
         return;
       }
       if (action === "cancel") {
@@ -617,16 +671,28 @@ export function registerLoop(pi: ExtensionAPI): void {
     return new Text(`${theme.fg("muted", "⟳")} ${theme.fg("dim", label)}${theme.fg("dim", progress)} ${summary}`, 0, 0);
   });
 
-  pi.registerMessageRenderer("loop-event", (msg, _opts, theme) => {
-    const details = msg.details as { outcome?: string; runCount?: number; maxRuns?: number } | undefined;
+  pi.registerMessageRenderer("loop-event", (msg, options, theme) => {
+    const details = msg.details as { loopId?: string; outcome?: string; runCount?: number; maxRuns?: number } | undefined;
     const failed = details?.outcome === "failed";
+    const outcome = details?.outcome === "failed" || details?.outcome === "completed"
+      ? details.outcome
+      : sanitizeCardText(details?.outcome ?? (failed ? "failed" : "completed"), 40);
     const progress = details?.runCount !== undefined && details?.maxRuns !== undefined
-      ? ` ${details.runCount}/${details.maxRuns}`
+      ? sanitizeCardText(`${details.runCount}/${details.maxRuns}`, 40)
       : "";
-    const content = typeof msg.content === "string" ? msg.content : "";
-    const headline = content.split(":")[0] || "loop event";
-    const color = failed ? "error" : "success";
-    return new Text(`${theme.fg(color, failed ? "✗" : "✓")} ${theme.fg(color, headline)}${theme.fg("dim", progress)}`, 0, 0);
+    const content = typeof msg.content === "string" ? sanitizeCardText(msg.content) : "";
+    const summary = [
+      sanitizeCardText(details?.loopId ?? "loop", 80),
+      outcome,
+      progress,
+    ].filter(Boolean).join(" · ");
+    return toolResultCard(theme, {
+      name: "loop-event",
+      ok: !failed,
+      summary,
+      groups: content ? [[content]] : [],
+      maxBodyRows: options.expanded ? undefined : 8,
+    });
   });
 
   // Restore persisted loops on session resume/reload; discover independent
@@ -773,7 +839,7 @@ function tick() {
   let code = 0;
   try {
     output = execFileSync(CONFIG.shell, [...CONFIG.shellArgs, CONFIG.task], {
-      cwd: CONFIG.cwd, timeout: ${DEFAULT_SHELL_TIMEOUT_MS}, encoding: "utf8",
+      cwd: CONFIG.cwd, timeout: ${DEFAULT_SHELL_TIMEOUT_MS}, encoding: "utf8", windowsHide: true,
     });
   } catch (e) {
     code = e.status ?? 1;

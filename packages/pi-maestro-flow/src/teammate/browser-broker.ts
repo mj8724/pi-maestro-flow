@@ -9,10 +9,14 @@ import { createBrowserTool, type BrowserToolDetails } from "../tools/browser-too
 import {
   BrowserManager,
   type BrowserManagerLike,
+  type BrowserManagerStatus,
   type BrowserOpenOptions,
+  type BrowserPickCaptureCallback,
+  type BrowserPickResult,
   type BrowserRunOutput,
   type BrowserTabInfo,
 } from "../tools/browser/manager.ts";
+import type { PairingApproval } from "../tools/browser/bridge-server.ts";
 
 class ScopedTeammateBrowserManager implements BrowserManagerLike {
   readonly #names = new Set<string>();
@@ -42,6 +46,30 @@ class ScopedTeammateBrowserManager implements BrowserManagerLike {
     timeoutMs: number,
   ): Promise<BrowserRunOutput> {
     return this.manager.run(this.#physicalName(name), code, cwd, signal, timeoutMs);
+  }
+
+  pick(
+    name: string,
+    onCapture: BrowserPickCaptureCallback | undefined,
+    signal: AbortSignal | undefined,
+    timeoutMs: number,
+  ): Promise<BrowserPickResult> {
+    return this.manager.pick(this.#physicalName(name), onCapture, signal, timeoutMs);
+  }
+
+  async status(signal?: AbortSignal): Promise<BrowserManagerStatus> {
+    const prefix = `teammate:${this.actorId}:`;
+    const status = await this.manager.status(signal);
+    return {
+      ...status,
+      namedTabs: status.namedTabs
+        .filter((tab) => this.#names.has(tab.name))
+        .map((tab) => ({ ...tab, name: tab.name.slice(prefix.length) })),
+    };
+  }
+
+  pair(requestId: string, code: string, signal?: AbortSignal): Promise<PairingApproval> {
+    return this.manager.pair(requestId, code, signal);
   }
 
   async close(name: string): Promise<boolean> {

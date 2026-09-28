@@ -11,14 +11,14 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   getAgentDir,
-  SettingsManager,
   type ExtensionAPI,
   type ExtensionCommandContext,
+  type ExtensionContext,
   type ProviderConfig,
   type ProviderModelConfig,
 } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { getSupportedThinkingLevels, type ModelCost } from "@earendil-works/pi-ai";
+import type { ModelCost } from "@earendil-works/pi-ai";
 import { NETWORK_RETRY_POLICY, RESOLVED_NETWORK_RETRY_POLICY } from "pi-maestro-teammate/v1/retry";
 import { getTuiLocale } from "../tui/locale.ts";
 import {
@@ -33,17 +33,24 @@ import {
   type EnhanceContextDepth,
 } from "../prompt-enhance/config.ts";
 import {
-  EFFORT_LEVELS,
+  DEFAULT_OPTIMIZE_CONFIG,
+  loadOptimizeConfig,
+  saveOptimizeConfig,
+} from "../prompt-optimize/config.ts";
+import {
   EFFORT_STATUS_KEY,
   isThinkingLevel as isCanonicalThinkingLevel,
 } from "../effort-display.ts";
 import { readCompactionSettings } from "../compaction/compaction-settings.ts";
 import { deriveCompactionThreshold, type CompactionThresholdReason } from "../compaction/compaction-threshold.ts";
+import { supportsCustomOverlay } from "pi-maestro-settings-core/ui";
 import {
   showApiModelEditor,
   type ApiModelFormChoice,
   type ApiModelFormValues,
+  type ApiModelHeadlessOptions,
 } from "../tui/api-model-editor.ts";
+import { hasHeadlessFields, headlessField } from "../tui/headless-args.ts";
 import { showVisionDelegationManager } from "./vision-assist.ts";
 import {
   fetchOpenRouterPricing,
@@ -51,6 +58,13 @@ import {
   matchOpenRouterPricing,
 } from "./cost-backfill.ts";
 import { discoverModels, type DiscoveredModel } from "./model-discovery.ts";
+import {
+  AGENT_HEADER_PRESETS,
+  customAgentHeaders,
+  expandAgentHeaderPreset,
+  isAgentHeaderPreset,
+  type AgentHeaderPreset,
+} from "./agent-header-presets.ts";
 
 export type ApiProviderId = "maestro-openai" | "maestro-qwen" | "maestro-anthropic";
 
@@ -86,26 +100,7 @@ const API_FORMAT_NAMES: Readonly<Record<string, string>> = Object.freeze({
 /** UI copy for the API Manager menu and notification surface. */
 const CATALOGS = {
   en: {
-    "effort.noModel": "No active model; cannot adjust thinking effort.",
-    "effort.currentMarker": " (current)",
-    "effort.title": "Choose thinking effort (current: {level})",
-    "effort.saveFailed": "Failed to save thinking effort: {message}",
-    "effort.applyFailed": "Failed to apply thinking effort: {message}",
-    "effort.applied": "Thinking effort set to {level}",
-    "effort.manageEntry": "⚙ Manage thinking levels…",
-    "effort.mgmt.title": "Manage thinking levels",
-    "effort.mgmt.add": "➕ Add level",
-    "effort.mgmt.remove": "🗑 Delete level",
-    "effort.mgmt.rename": "✏ Rename level",
-    "effort.mgmt.reset": "♻ Restore defaults",
-    "effort.mgmt.namePrompt": "Level display name",
-    "effort.mgmt.targetPrompt": "Map to canonical level",
-    "effort.mgmt.pickPrompt": "Select a level entry",
-    "effort.mgmt.renamePrompt": "New display name",
-    "effort.mgmt.duplicateName": "{name} already exists",
-    "effort.mgmt.lastEntry": "At least one thinking level must remain",
-    "effort.mgmt.saved": "Thinking levels saved",
-    "effort.mgmt.resetDone": "Thinking levels restored to defaults",
+    "value.currentMarker": " (current)",
     "retry.on": "On",
     "retry.off": "Off",
     "retry.menuTitle": "Provider auto-retry",
@@ -120,7 +115,6 @@ const CATALOGS = {
     "retry.notifyPath": "Config: {path}",
     "manager.needTui": "/api-manager interactive menu requires an interactive Pi session.",
     "manager.visionNeedTui": "/api-manager vision requires an interactive Pi session; use /vision status to view state.",
-    "manager.effortNeedTui": "/api-manager effort requires an interactive Pi session.",
     "manager.needProviderId": "/api-manager {action} requires a Provider ID.",
     "manager.configureNeedTui": "/api-manager configure requires an interactive Pi session.",
     "manager.actionNeedTui": "/api-manager {action} requires an interactive Pi session.",
@@ -129,7 +123,7 @@ const CATALOGS = {
     "manager.exportPathPrompt": "Export file path",
     "manager.importPathPrompt": "Import file path",
     "manager.commandDescription": "Manage API models and Provider configuration",
-    "effort.commandDescription": "Adjust thinking effort for the current model (shortcut for /api-manager effort)",
+    "manager.thinkingMoved": "Thinking levels moved to Pi's built-in /thinking command; manage per-model defaults in /settings.",
     "retry.initFailed": "Failed to initialize default retry settings: {message}",
     "form.title.add": "Add {name} model",
     "form.title.edit": "Edit {name} / {model}",
@@ -138,6 +132,7 @@ const CATALOGS = {
     "form.section.model": "Model settings",
     "form.label.providerName": "Provider display name",
     "form.label.headers": "Request headers JSON",
+    "form.label.headerPreset": "Agent identity preset",
     "form.label.authHeader": "Authorization",
     "form.label.developerRole": "Developer role",
     "form.label.maxTokensField": "Output request field",
@@ -152,6 +147,12 @@ const CATALOGS = {
     "form.help.modelEdit": "Changing the Model ID renames this entry and migrates its thinking default and default-model reference; the new ID must not collide.",
     "form.help.multimodal": "On writes input: [text, image]; off writes input: [text] for vision delegation capability checks.",
     "form.choice.auto": "Auto",
+    "form.choice.headerPreset.none": "None (pi default)",
+    "form.choice.headerPreset.claude-code": "Claude Code CLI",
+    "form.choice.headerPreset.codex": "Codex CLI",
+    "form.choice.headerPreset.grok": "Grok CLI",
+    "form.choice.headerPreset.antigravity": "Antigravity CLI",
+    "form.choice.headerPreset.opencode": "OpenCode session affinity",
     "form.choice.autoUrl": "Auto (detect from URL)",
     "form.choice.bearer": "Bearer",
     "form.choice.noSend": "Do not send",
@@ -160,6 +161,7 @@ const CATALOGS = {
     "form.confirm.preset": "Save {name} API configuration?",
     "form.confirm.provider": "Save Provider {name}?",
     "form.preview.compat": "Compat: {value}",
+    "form.preview.headerPreset": "Agent identity preset: {value}",
     "form.preview.headers": "Headers: {value}",
     "form.preview.authorization": "Authorization: {value}",
     "form.value.none": "none",
@@ -200,26 +202,7 @@ const CATALOGS = {
     "discovery.noConnection": "Discovery needs a valid Base URL (fill it in the form first).",
   },
   "zh-CN": {
-    "effort.noModel": "当前没有模型，无法调整思考强度。",
-    "effort.currentMarker": "（当前）",
-    "effort.title": "选择思考强度（当前：{level}）",
-    "effort.saveFailed": "思考强度保存失败：{message}",
-    "effort.applyFailed": "思考强度应用失败：{message}",
-    "effort.applied": "思考强度已设为 {level}",
-    "effort.manageEntry": "⚙ 管理思考等级…",
-    "effort.mgmt.title": "管理思考等级",
-    "effort.mgmt.add": "➕ 新增等级",
-    "effort.mgmt.remove": "🗑 删除等级",
-    "effort.mgmt.rename": "✏ 重命名",
-    "effort.mgmt.reset": "♻ 恢复默认",
-    "effort.mgmt.namePrompt": "等级显示名称",
-    "effort.mgmt.targetPrompt": "映射到 canonical 档位",
-    "effort.mgmt.pickPrompt": "选择等级条目",
-    "effort.mgmt.renamePrompt": "新的显示名称",
-    "effort.mgmt.duplicateName": "{name} 已存在",
-    "effort.mgmt.lastEntry": "至少保留一个思考等级",
-    "effort.mgmt.saved": "思考等级列表已保存",
-    "effort.mgmt.resetDone": "已恢复默认思考等级",
+    "value.currentMarker": "（当前）",
     "retry.on": "开启",
     "retry.off": "关闭",
     "retry.menuTitle": "Provider 自动重试",
@@ -234,7 +217,6 @@ const CATALOGS = {
     "retry.notifyPath": "配置：{path}",
     "manager.needTui": "/api-manager 交互菜单需要交互式 Pi 会话。",
     "manager.visionNeedTui": "/api-manager vision 需要交互式 Pi 会话；状态查看可使用 /vision status。",
-    "manager.effortNeedTui": "/api-manager effort 需要交互式 Pi 会话。",
     "manager.needProviderId": "/api-manager {action} 需要指定 Provider ID。",
     "manager.configureNeedTui": "/api-manager configure 需要交互式 Pi 会话。",
     "manager.actionNeedTui": "/api-manager {action} 需要交互式 Pi 会话。",
@@ -243,7 +225,7 @@ const CATALOGS = {
     "manager.exportPathPrompt": "导出文件路径",
     "manager.importPathPrompt": "导入文件路径",
     "manager.commandDescription": "管理 API 模型与 Provider 配置",
-    "effort.commandDescription": "调整当前模型的思考强度（/api-manager effort 的快捷入口）",
+    "manager.thinkingMoved": "思考强度已迁移到 Pi 官方 /thinking；每模型默认值请在 /settings 中管理。",
     "retry.initFailed": "Retry 默认配置初始化失败：{message}",
     "form.title.add": "新增 {name} 模型",
     "form.title.edit": "修改 {name} / {model}",
@@ -252,6 +234,7 @@ const CATALOGS = {
     "form.section.model": "模型（Model 级）",
     "form.label.providerName": "Provider 显示名称",
     "form.label.headers": "请求头 JSON",
+    "form.label.headerPreset": "Agent 身份预设",
     "form.label.authHeader": "Authorization",
     "form.label.developerRole": "Developer 角色",
     "form.label.maxTokensField": "输出请求字段",
@@ -266,6 +249,12 @@ const CATALOGS = {
     "form.help.modelEdit": "修改 Model ID 将重命名该模型，并迁移思考强度默认值与默认模型引用；新 ID 不能与其他模型冲突。",
     "form.help.multimodal": "开启时写入 input: [text, image]；关闭时写入 input: [text]，用于视觉委托能力判断。",
     "form.choice.auto": "自动",
+    "form.choice.headerPreset.none": "无（pi 默认）",
+    "form.choice.headerPreset.claude-code": "Claude Code CLI",
+    "form.choice.headerPreset.codex": "Codex CLI",
+    "form.choice.headerPreset.grok": "Grok CLI",
+    "form.choice.headerPreset.antigravity": "Antigravity CLI",
+    "form.choice.headerPreset.opencode": "OpenCode 会话路由",
     "form.choice.autoUrl": "自动（按 URL 识别）",
     "form.choice.bearer": "Bearer",
     "form.choice.noSend": "不发送",
@@ -274,6 +263,7 @@ const CATALOGS = {
     "form.confirm.preset": "保存 {name} API 配置？",
     "form.confirm.provider": "保存 Provider {name}？",
     "form.preview.compat": "Compat：{value}",
+    "form.preview.headerPreset": "Agent 身份预设：{value}",
     "form.preview.headers": "请求头：{value}",
     "form.preview.authorization": "Authorization：{value}",
     "form.value.none": "无",
@@ -327,6 +317,30 @@ function t(key: CatalogKey, vars?: Readonly<Record<string, string | number>>): s
     vars[name] !== undefined ? String(vars[name]) : `{${name}}`);
 }
 
+export interface ApiKeyEntry {
+  /** Stable identifier for this key within the provider. */
+  id: string;
+  /** The API key literal or env/command placeholder. */
+  key: string;
+  /** Whether this key is eligible for selection. */
+  enabled?: boolean;
+  /** Selection weight for weighted policy (>=0; default 1). */
+  weight?: number;
+  /** Runtime failure bookkeeping persisted so a restart remembers recent failures. */
+  failureCount?: number;
+  lastFailureAt?: number;
+  lastFailureStatus?: number;
+  lastUsedAt?: number;
+}
+
+export type ApiKeyPolicy = "sticky" | "round-robin" | "weighted" | "failover";
+
+export const API_KEY_POLICIES: readonly ApiKeyPolicy[] = ["sticky", "round-robin", "weighted", "failover"];
+
+export function isApiKeyPolicy(value: unknown): value is ApiKeyPolicy {
+  return typeof value === "string" && (API_KEY_POLICIES as readonly string[]).includes(value);
+}
+
 export interface ApiProviderSettings {
   /** Provider id used by Pi to qualify models and isolate URL/API key configuration. */
   provider: string;
@@ -338,6 +352,7 @@ export interface ApiProviderSettings {
   reasoning: boolean;
   /** Whether the model supports multimodal input (text + image). Derived from model.input array. */
   multimodal?: boolean;
+  /** Legacy single API key. Kept for backward compatibility; superseded by apiKeys. */
   apiKey: string;
   maxThinking?: boolean;
   /** API protocol. Required for user-defined Providers; presets derive it from PROVIDERS. */
@@ -352,8 +367,16 @@ export interface ApiProviderSettings {
   replaceProviderOptions?: boolean;
   /** Custom request headers for this Provider. */
   headers?: Record<string, string>;
+  /** Agent identity preset whose headers are stamped on requests. "none" clears it. */
+  headerPreset?: AgentHeaderPreset;
   /** Whether to send Authorization: Bearer. Undefined lets pi decide. */
   authHeader?: boolean;
+  /** Multi-key pool. When present and non-empty it takes precedence over the legacy apiKey field. */
+  apiKeys?: ApiKeyEntry[];
+  /** How to pick the active key from apiKeys. */
+  keyPolicy?: ApiKeyPolicy;
+  /** Explicitly pinned active key id; used by sticky and failover policies. */
+  activeKeyId?: string;
 }
 
 /**
@@ -388,6 +411,32 @@ function thinkingFormatOptions(): ReadonlyArray<{ label: string; value?: string 
 export function apiFormatLabel(api: string): string {
   const name = API_FORMAT_NAMES[api];
   return name ? `${name} (${api})` : api;
+}
+
+/** Label keys for the agent identity presets; the record is exhaustive by type. */
+const AGENT_HEADER_PRESET_LABEL_KEYS: Readonly<Record<AgentHeaderPreset, CatalogKey>> = {
+  none: "form.choice.headerPreset.none",
+  "claude-code": "form.choice.headerPreset.claude-code",
+  codex: "form.choice.headerPreset.codex",
+  grok: "form.choice.headerPreset.grok",
+  antigravity: "form.choice.headerPreset.antigravity",
+  opencode: "form.choice.headerPreset.opencode",
+};
+
+function agentHeaderPresetLabel(preset: AgentHeaderPreset): string {
+  return t(AGENT_HEADER_PRESET_LABEL_KEYS[preset]);
+}
+
+function agentHeaderPresetChoices(): ApiModelFormChoice[] {
+  return (Object.keys(AGENT_HEADER_PRESETS) as AgentHeaderPreset[]).map((value) => ({
+    label: agentHeaderPresetLabel(value),
+    value,
+  }));
+}
+
+/** Tolerates a form payload that predates the preset field. */
+function formHeaderPreset(values: ApiModelFormValues): AgentHeaderPreset {
+  return isAgentHeaderPreset(values.headerPreset) ? values.headerPreset : "none";
 }
 
 interface LoadedApiProviderSettings extends ApiProviderSettings {
@@ -425,10 +474,11 @@ export interface ApiRetrySettings {
   maxDelayMs?: number;
 }
 
-export type ApiProviderAction = "cache" | "cache-agent" | "configure" | "delete" | "disable" | "effort" | "enable" | "enhance" | "export" | "import" | "list" | "logout" | "nextsuggest" | "price" | "provider" | "reset" | "retry" | "show" | "stats" | "toggle" | "vision";
+export type ApiProviderAction = "cache" | "cache-agent" | "configure" | "delete" | "disable" | "enable" | "enhance" | "export" | "filter" | "import" | "key" | "list" | "logout" | "nextsuggest" | "optimize" | "price" | "provider" | "reset" | "retry" | "show" | "stats" | "switch-key" | "thinking" | "toggle" | "vision";
 export type ApiThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export const DEFAULT_THINKING_LEVEL: ApiThinkingLevel = "medium";
+const MODEL_THINKING_LEVELS: readonly ApiThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 export const API_RETRY_MAX_RETRIES = NETWORK_RETRY_POLICY.maxRetries;
 // Upper bound for user-configured retry count; deliberately higher than the runtime
 // default so users can raise retries without hitting the runtime's own cap.
@@ -478,151 +528,6 @@ export const PROVIDERS: readonly ProviderDefaults[] = [
 export const mutationQueues = new Map<string, Promise<void>>();
 
 /**
- * Interactive thinking-effort picker backed by api-manager.json (defaultsPath).
- * The picker renders the managed level list (effortLevels section; absent means
- * all canonical levels) filtered to levels the current model supports, plus an
- * entry point into the add/delete/rename management submenu.
- * Shared by the /effort shortcut and the /api-manager effort action.
- */
-async function adjustThinkingEffort(
-  pi: ExtensionAPI,
-  ctx: ExtensionCommandContext,
-  defaultsPath: string,
-): Promise<void> {
-  if (!ctx.model) {
-    ctx.ui.notify(t("effort.noModel"), "warning");
-    return;
-  }
-  const current = pi.getThinkingLevel();
-  const levelMap = ctx.model.thinkingLevelMap;
-  const supportsMax = levelMap?.xhigh === "max" || levelMap?.max === "max";
-  const supported = new Set<ThinkingLevel>([
-    ...getSupportedThinkingLevels(ctx.model).filter(isThinkingLevel),
-    ...(supportsMax ? ["max" as ThinkingLevel] : []),
-  ]);
-  const manageLabel = t("effort.manageEntry");
-  while (true) {
-    const entries = (await loadEffortLevels(defaultsPath)).filter((entry) => supported.has(entry.level));
-    const labels = new Map<string, EffortLevelEntry>();
-    const options = entries.map((entry) => {
-      const base = entry.name === entry.level ? entry.name : `${entry.name} → ${entry.level}`;
-      const label = `${base}${entry.level === current ? t("effort.currentMarker") : ""}`;
-      labels.set(label, entry);
-      return label;
-    });
-    const choice = await ctx.ui.select(t("effort.title", { level: current }), [...options, manageLabel]);
-    if (choice === undefined) return;
-    if (choice === manageLabel) {
-      await manageEffortLevels(ctx, defaultsPath);
-      continue;
-    }
-    const selected = labels.get(choice);
-    if (!selected) continue;
-    try {
-      await saveModelThinkingDefault(ctx.model.provider, ctx.model.id, selected.level, defaultsPath);
-    } catch (error) {
-      ctx.ui.notify(t("effort.saveFailed", { message: errorMessage(error) }), "error");
-      return;
-    }
-    try {
-      setPiThinkingLevel(pi, selected.level);
-    } catch (error) {
-      ctx.ui.notify(t("effort.applyFailed", { message: errorMessage(error) }), "error");
-      return;
-    }
-    syncEffortStatus(ctx, selected.level);
-    ctx.ui.notify(t("effort.applied", { level: selected.level }), "info");
-    return;
-  }
-}
-
-/** Add/delete/rename the managed /effort level list persisted in api-manager.json. */
-async function manageEffortLevels(
-  ctx: ExtensionCommandContext,
-  defaultsPath: string,
-): Promise<void> {
-  const actions = [
-    { label: t("effort.mgmt.add"), run: () => addEffortLevel(ctx, defaultsPath) },
-    { label: t("effort.mgmt.remove"), run: () => removeEffortLevel(ctx, defaultsPath) },
-    { label: t("effort.mgmt.rename"), run: () => renameEffortLevel(ctx, defaultsPath) },
-    { label: t("effort.mgmt.reset"), run: () => resetEffortLevelsAction(ctx, defaultsPath) },
-  ];
-  const choice = await ctx.ui.select(t("effort.mgmt.title"), actions.map((action) => action.label));
-  if (choice === undefined) return;
-  const action = actions.find((entry) => entry.label === choice);
-  if (!action) return;
-  try {
-    await action.run();
-  } catch (error) {
-    ctx.ui.notify(t("effort.saveFailed", { message: errorMessage(error) }), "error");
-  }
-}
-
-async function addEffortLevel(ctx: ExtensionCommandContext, defaultsPath: string): Promise<void> {
-  const nameInput = await ctx.ui.input(t("effort.mgmt.namePrompt"), "");
-  if (nameInput === undefined) return;
-  const name = nameInput.trim();
-  if (!name) return;
-  const entries = await loadEffortLevels(defaultsPath);
-  if (entries.some((entry) => entry.name === name)) {
-    ctx.ui.notify(t("effort.mgmt.duplicateName", { name }), "warning");
-    return;
-  }
-  const level = await ctx.ui.select(t("effort.mgmt.targetPrompt"), [...EFFORT_LEVELS]) as ThinkingLevel | undefined;
-  if (!level) return;
-  await saveEffortLevels([...entries, { name, level }], defaultsPath);
-  ctx.ui.notify(t("effort.mgmt.saved"), "info");
-}
-
-async function removeEffortLevel(ctx: ExtensionCommandContext, defaultsPath: string): Promise<void> {
-  const entries = await loadEffortLevels(defaultsPath);
-  if (entries.length <= 1) {
-    ctx.ui.notify(t("effort.mgmt.lastEntry"), "warning");
-    return;
-  }
-  const target = await pickEffortEntry(ctx, entries);
-  if (!target) return;
-  await saveEffortLevels(entries.filter((entry) => entry !== target), defaultsPath);
-  ctx.ui.notify(t("effort.mgmt.saved"), "info");
-}
-
-async function renameEffortLevel(ctx: ExtensionCommandContext, defaultsPath: string): Promise<void> {
-  const entries = await loadEffortLevels(defaultsPath);
-  const target = await pickEffortEntry(ctx, entries);
-  if (!target) return;
-  const nameInput = await ctx.ui.input(t("effort.mgmt.renamePrompt"), target.name);
-  if (nameInput === undefined) return;
-  const name = nameInput.trim();
-  if (!name || name === target.name) return;
-  if (entries.some((entry) => entry !== target && entry.name === name)) {
-    ctx.ui.notify(t("effort.mgmt.duplicateName", { name }), "warning");
-    return;
-  }
-  await saveEffortLevels(
-    entries.map((entry) => (entry === target ? { ...entry, name } : entry)),
-    defaultsPath,
-  );
-  ctx.ui.notify(t("effort.mgmt.saved"), "info");
-}
-
-async function resetEffortLevelsAction(ctx: ExtensionCommandContext, defaultsPath: string): Promise<void> {
-  await resetEffortLevels(defaultsPath);
-  ctx.ui.notify(t("effort.mgmt.resetDone"), "info");
-}
-
-function effortEntryLabel(entry: EffortLevelEntry): string {
-  return entry.name === entry.level ? entry.name : `${entry.name} → ${entry.level}`;
-}
-
-async function pickEffortEntry(
-  ctx: ExtensionCommandContext,
-  entries: readonly EffortLevelEntry[],
-): Promise<EffortLevelEntry | undefined> {
-  const choice = await ctx.ui.select(t("effort.mgmt.pickPrompt"), entries.map(effortEntryLabel));
-  return entries.find((entry) => effortEntryLabel(entry) === choice);
-}
-
-/**
  * Register API Providers through Pi's documented models.json contract. A Provider
  * owns provider-level connection config (URL, API key, format, headers, auth) and
  * hosts one or more models; models under the same Provider share that connection.
@@ -645,9 +550,20 @@ export function registerApiProviderConfigs(
         pi.registerProvider(provider.id, configuredProviderRegistration(provider.id, modelsPath));
       }
     }
-    for (const id of managedProviderIdsSync(defaultsPath)) {
+    for (const id of managedProviderIdsSync(defaultsPath, modelsPath)) {
       if (findPreset(id) || !hasEnabledProviderSync(id, modelsPath)) continue;
       pi.registerProvider(id, configuredProviderRegistration(id, modelsPath));
+    }
+    // Disabled providers stay in models.json, and pi recomposes that layer on
+    // every refresh — unregistering alone would not hide their models. The
+    // empty-models overlay does. A broken entry must not abort startup.
+    for (const id of providerIdsInModels(modelsPath)) {
+      if (hasEnabledProviderSync(id, modelsPath)) continue;
+      try {
+        suspendProviderRegistration(pi, id);
+      } catch {
+        // Leave the provider as-is; a malformed disabled entry is not fatal.
+      }
     }
   }
   // Persisted cache tiers: main-flow retention lands on PI_CACHE_RETENTION
@@ -671,27 +587,104 @@ export function registerApiProviderConfigs(
       await handle.openManager(ctx, args);
     },
   });
-  pi.registerCommand("effort", {
-    description: t("effort.commandDescription"),
-    async handler(_args, ctx) {
-      await adjustThinkingEffort(pi, ctx, defaultsPath);
-    },
+  const handleModelThinkingCommand = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
+    try {
+      const parsed = parseManagerArgs(`thinking ${args}`.trim());
+      await manageCurrentModelThinkingDefault(pi, parsed.thinking, ctx, modelsPath, defaultsPath, settingsPath);
+    } catch (error) {
+      ctx.ui.notify(t("manager.configFailed", { message: errorMessage(error) }), "error");
+    }
+  };
+  pi.registerCommand("thinking-for-model", {
+    description: "Manage thinking default for the current model",
+    handler: handleModelThinkingCommand,
+  });
+  pi.registerCommand("model-thinking", {
+    description: "Manage thinking default for the current model",
+    handler: handleModelThinkingCommand,
   });
   if (typeof pi.on === "function") {
+    pi.on("after_provider_response", async (event, ctx) => {
+      if (event.status < 400) return;
+      // Only react to auth/quota/server errors that are likely tied to a key.
+      if (![401, 403, 429].includes(event.status) && !(event.status >= 500)) return;
+      const model = ctx.model;
+      if (!model) return;
+      const providerId = model.provider;
+      const root = await readModelsRoot(modelsPath);
+      const providers = isRecord(root.providers) ? root.providers : {};
+      const config = isRecord(providers[providerId]) ? providers[providerId] : {};
+      if (!Array.isArray(config.apiKeys) || config.apiKeys.length === 0) return;
+      const keyPolicy = isApiKeyPolicy(config.keyPolicy) ? config.keyPolicy : "sticky";
+      const resolved = resolveApiKey(config, keyPolicy);
+      if (!resolved || resolved.id === "legacy") return;
+      const switched = await recordApiKeyFailureAndAdvance(providerId, resolved.id, event.status, modelsPath);
+      if (!switched) return;
+      if (hasEnabledProviderSync(providerId, modelsPath)) {
+        pi.registerProvider(providerId, configuredProviderRegistration(providerId, modelsPath));
+        ctx.modelRegistry?.refresh?.();
+      }
+      ctx.ui?.notify?.(
+        `${providerId} key ${resolved.id} failed (HTTP ${event.status}); switched to ${switched.activeKeyId}.`,
+        "warning",
+      );
+    });
     pi.on("session_start", async (_event, ctx) => {
+      let migratedLevel: ThinkingLevel | undefined;
+      try {
+        const migration = await migrateLegacyModelThinkingDefaults(
+          ctx.cwd,
+          modelsPath,
+          defaultsPath,
+          settingsPath,
+        );
+        if (migration.retainedKeys.length > 0) {
+          ctx.ui.notify(`Legacy thinking defaults retained: ${migration.retainedKeys.length}`, "warning");
+        }
+        if (ctx.model) {
+          const currentLegacyKeys = new Set([
+            modelThinkingKey(ctx.model.provider, ctx.model.id),
+            legacyModelThinkingKey(ctx.model.provider, ctx.model.id),
+          ]);
+          const hasPriorThinking = (ctx.sessionManager?.getBranch?.() ?? [])
+            .some((entry) => entry.type === "thinking_level_change");
+          if (!hasPriorThinking && migration.migratedKeys.some((key) => currentLegacyKeys.has(key))) {
+            migratedLevel = await loadModelThinkingDefault(
+              ctx.model.provider,
+              ctx.model.id,
+              settingsPath,
+              ctx.cwd,
+            );
+          }
+        }
+      } catch (error) {
+        ctx.ui.notify(`Model thinking default migration failed: ${errorMessage(error)}`, "warning");
+      }
+      if (migratedLevel !== undefined) {
+        try {
+          setPiThinkingLevel(pi, migratedLevel);
+        } catch (error) {
+          ctx.ui.notify(`Migrated thinking default apply failed: ${errorMessage(error)}`, "warning");
+        }
+      }
       try {
         await ensureApiRetryDefaults(settingsPath);
       } catch (error) {
         ctx.ui.notify(t("retry.initFailed", { message: errorMessage(error) }), "warning");
       }
-      syncEffortStatus(ctx, pi.getThinkingLevel());
+      try {
+        await applyModelFilters(pi, ctx, defaultsPath);
+      } catch (error) {
+        ctx.ui.notify(`Model filter init failed: ${errorMessage(error)}`, "warning");
+      }
+      await syncCurrentModelThinkingStatus(pi, ctx, settingsPath, defaultsPath);
     });
-    pi.on("model_select", async (event, ctx) => {
-      const level = await loadModelThinkingDefault(event.model.provider, event.model.id, defaultsPath);
-      if (level) setPiThinkingLevel(pi, level);
-      syncEffortStatus(ctx, level ?? pi.getThinkingLevel());
+    pi.on("thinking_level_select", (event, ctx) => {
+      void syncCurrentModelThinkingStatus(pi, ctx, settingsPath, defaultsPath, event.level);
     });
-    pi.on("thinking_level_select", (event, ctx) => syncEffortStatus(ctx, event.level));
+    pi.on("model_select", (_event, ctx) => {
+      void syncCurrentModelThinkingStatus(pi, ctx, settingsPath, defaultsPath);
+    });
     pi.on("session_shutdown", (_event, ctx) => syncEffortStatus(ctx, undefined));
   }
   return handle;
@@ -749,11 +742,15 @@ export async function loadApiProviderSettings(
     // model is never assumed to accept images.
     multimodal: Array.isArray(model?.input) && model.input.includes("image"),
     apiKey: typeof config.apiKey === "string" ? config.apiKey : "",
+    apiKeys: Array.isArray(config.apiKeys) ? config.apiKeys.filter((entry): entry is ApiKeyEntry => isRecord(entry) && typeof entry.id === "string" && typeof entry.key === "string") : undefined,
+    keyPolicy: isApiKeyPolicy(config.keyPolicy) ? config.keyPolicy : undefined,
+    activeKeyId: typeof config.activeKeyId === "string" ? config.activeKeyId : undefined,
     maxThinking: thinkingLevelMap.xhigh === "max" || thinkingLevelMap.max === "max",
     api,
     name: typeof config.name === "string" ? config.name : preset?.name,
     compat,
     headers,
+    headerPreset: isAgentHeaderPreset(config.headerPreset) ? config.headerPreset : "none",
     authHeader: typeof config.authHeader === "boolean" ? config.authHeader : undefined,
     maxTokens: typeof model?.maxTokens === "number"
       ? model.maxTokens
@@ -776,6 +773,9 @@ export async function saveApiProviderSettings(
     reasoning: settings.reasoning,
     multimodal: settings.multimodal,
     apiKey: required(settings.apiKey ?? "", "API key config"),
+    apiKeys: settings.apiKeys && settings.apiKeys.length > 0 ? settings.apiKeys : undefined,
+    keyPolicy: isApiKeyPolicy(settings.keyPolicy) ? settings.keyPolicy : undefined,
+    activeKeyId: settings.activeKeyId?.trim() || undefined,
     maxThinking: settings.maxThinking === true,
     api: settings.api,
     name: settings.name?.trim() || undefined,
@@ -785,6 +785,7 @@ export async function saveApiProviderSettings(
       : positiveInteger(settings.maxTokens, "单次最大输出 maxTokens"),
     replaceProviderOptions: settings.replaceProviderOptions === true,
     headers: settings.headers && Object.keys(settings.headers).length > 0 ? settings.headers : undefined,
+    headerPreset: isAgentHeaderPreset(settings.headerPreset) ? settings.headerPreset : undefined,
     authHeader: settings.authHeader,
   };
   let result: SaveApiProviderResult | undefined;
@@ -977,8 +978,8 @@ async function manageRetrySettings(
     return;
   }
 
-  const enabledLabel = `${t("retry.on")}${current.enabled ? t("effort.currentMarker") : ""}`;
-  const disabledLabel = `${t("retry.off")}${current.enabled ? "" : t("effort.currentMarker")}`;
+  const enabledLabel = `${t("retry.on")}${current.enabled ? t("value.currentMarker") : ""}`;
+  const disabledLabel = `${t("retry.off")}${current.enabled ? "" : t("value.currentMarker")}`;
   const enabledChoice = await ctx.ui.select(t("retry.menuTitle"), [enabledLabel, disabledLabel]);
   if (!enabledChoice) return;
   const enabled = enabledChoice === enabledLabel;
@@ -1031,7 +1032,7 @@ export async function managePromptCacheSettings(
   }
 
   const options = PROMPT_CACHE_POLICIES.map((policy) =>
-    `${policy}${policy === current ? t("effort.currentMarker") : ""}`,
+    `${policy}${policy === current ? t("value.currentMarker") : ""}`,
   );
   const choice = await ctx.ui.select(
     "提示缓存策略（auto: 仅 gpt-5.6+ 模型发送；off: 不发送；on: 始终发送）",
@@ -1039,7 +1040,7 @@ export async function managePromptCacheSettings(
   );
   if (!choice) return;
   const policy = PROMPT_CACHE_POLICIES.find(
-    (value) => `${value}${value === current ? t("effort.currentMarker") : ""}` === choice,
+    (value) => `${value}${value === current ? t("value.currentMarker") : ""}` === choice,
   );
   if (!policy || !isPromptCachePolicy(policy)) return;
   const confirmed = await ctx.ui.confirm(
@@ -1356,6 +1357,197 @@ export async function manageEnhanceSettings(
   }
 }
 
+/**
+ * Prompt-optimize settings panel inside the API manager.
+ *
+ * The feature switch, optimize/translate models, thinking level, length cap,
+ * context depth, git/file/knowledge toggles are independent from the session
+ * model and persisted in the api-manager.json `optimize` section.
+ */
+export async function manageOptimizeSettings(
+  ctx: ExtensionCommandContext,
+  defaultsPath: string,
+  modelsPath: string,
+): Promise<void> {
+  if (!ctx.hasUI) {
+    const current = await loadOptimizeConfig(defaultsPath);
+    ctx.ui.notify(
+      `提示词优化：${current.enabled ? "已启用" : "已停用"} · 模型：${current.modelRef} · 翻译模型：${current.translateModelRef} · 思考：${current.thinking} · 上下文：${current.contextDepth} · 长度上限：${current.maxChars}`,
+      "info",
+    );
+    return;
+  }
+
+  let config = await loadOptimizeConfig(defaultsPath);
+  const modelLabel = (value: string): string => value === "session" ? "跟随会话模型" : value;
+  const translateLabel = (value: string): string =>
+    value === "same" ? "同优化模型" : value === "session" ? "跟随会话模型" : value;
+  const pickModel = async (current: string, title: string, extra: readonly string[]): Promise<string | undefined> => {
+    const models = await buildGlobalModelOptions("configure", modelsPath, defaultsPath);
+    const labels = [
+      ...extra,
+      `跟随会话模型${current === "session" ? "（当前）" : ""}`,
+      ...models.map((entry) => `${entry.label}${entry.pick.kind === "model" && current === `${entry.pick.providerId}/${entry.pick.modelId}` ? "（当前）" : ""}`),
+    ];
+    const pick = await ctx.ui.select(title, labels);
+    if (pick === undefined) return undefined;
+    const extraHit = extra.find((label) => label === pick);
+    if (extraHit) return extraHit.replace(/（当前）$/, "");
+    if (pick === `跟随会话模型${current === "session" ? "（当前）" : ""}`) return "session";
+    const entry = models.find((item) => `${item.label}${item.pick.kind === "model" && current === `${item.pick.providerId}/${item.pick.modelId}` ? "（当前）" : ""}` === pick);
+    if (entry && entry.pick.kind === "model") return `${entry.pick.providerId}/${entry.pick.modelId}`;
+    return undefined;
+  };
+  const options = () => [
+    `${config.enabled ? "✓" : "○"} 启用提示词优化（当前：${config.enabled ? "开" : "关"}）`,
+    `优化模型：${modelLabel(config.modelRef)}（点击选择）`,
+    `翻译模型：${translateLabel(config.translateModelRef)}（点击选择）`,
+    `思考级别：${config.thinking}（点击调整）`,
+    `优化结果长度上限：${config.maxChars} 字符（点击修改）`,
+    `上下文深度：${config.contextDepth}（none/session/codebase，点击切换）`,
+    `git log：${config.includeGit ? "✓" : "○"}（点击切换）`,
+    `提及文件上限：${config.maxFiles}（点击修改）`,
+    `Maestro 知识库搜索：${config.knowledgeSearch ? "✓" : "○"}（点击切换）`,
+    `知识库命中条数：${config.knowledgeTopN}（点击修改）`,
+    "重置为默认设置",
+  ];
+
+  for (;;) {
+    const choice = await ctx.ui.select("提示词优化设置（/api-manager prompt-enhance）", options());
+    if (choice === undefined) return;
+
+    if (choice.startsWith("✓") || choice.startsWith("○")) {
+      config.enabled = !config.enabled;
+      await saveOptimizeConfig(config, defaultsPath);
+      ctx.ui.notify(`提示词优化已${config.enabled ? "启用" : "停用"}。`, "info");
+      continue;
+    }
+
+    if (choice.startsWith("优化模型")) {
+      const next = await pickModel(config.modelRef, "选择优化生成模型（独立于会话模型）", []);
+      if (next !== undefined) {
+        config.modelRef = next;
+        await saveOptimizeConfig(config, defaultsPath);
+        ctx.ui.notify(`优化模型已设为：${modelLabel(config.modelRef)}。`, "info");
+      }
+      continue;
+    }
+
+    if (choice.startsWith("翻译模型")) {
+      const next = await pickModel(
+        config.translateModelRef,
+        "选择翻译路由模型（same 跟随优化模型）",
+        [`同优化模型${config.translateModelRef === "same" ? "（当前）" : ""}`],
+      );
+      if (next !== undefined) {
+        config.translateModelRef = next;
+        await saveOptimizeConfig(config, defaultsPath);
+        ctx.ui.notify(`翻译模型已设为：${translateLabel(config.translateModelRef)}。`, "info");
+      }
+      continue;
+    }
+
+    if (choice.startsWith("思考级别")) {
+      const levels = ENHANCE_THINKING_LEVELS.map((level) =>
+        `${level}${level === config.thinking ? "（当前）" : ""}`,
+      );
+      const pick = await ctx.ui.select("选择优化思考级别（default 跟随会话）", levels);
+      if (pick === undefined) continue;
+      const level = ENHANCE_THINKING_LEVELS.find((value) => `${value}${value === config.thinking ? "（当前）" : ""}` === pick);
+      if (level) {
+        config.thinking = level;
+        await saveOptimizeConfig(config, defaultsPath);
+        ctx.ui.notify(`优化思考级别已设为：${level}。`, "info");
+      }
+      continue;
+    }
+
+    if (choice.startsWith("优化结果长度上限")) {
+      const input = await ctx.ui.input(
+        "优化结果长度上限（字符，50–8000）",
+        String(config.maxChars),
+      );
+      if (input === undefined) continue;
+      const parsed = Number.parseInt(input.trim(), 10);
+      if (Number.isNaN(parsed) || parsed < 50 || parsed > 8000) {
+        ctx.ui.notify("长度上限必须是 50–8000 之间的数字。", "warning");
+        continue;
+      }
+      config.maxChars = parsed;
+      await saveOptimizeConfig(config, defaultsPath);
+      ctx.ui.notify(`优化结果长度上限已设为：${parsed} 字符。`, "info");
+      continue;
+    }
+
+    if (choice.startsWith("上下文深度")) {
+      const depths = ENHANCE_CONTEXT_DEPTHS.map((d) => `${d}${d === config.contextDepth ? "（当前）" : ""}`);
+      const pick = await ctx.ui.select("选择上下文深度（none=仅改写 / session=会话 / codebase=会话+代码库+知识库）", depths);
+      if (pick === undefined) continue;
+      const d = ENHANCE_CONTEXT_DEPTHS.find((value) => `${value}${value === config.contextDepth ? "（当前）" : ""}` === pick);
+      if (d) {
+        config.contextDepth = d;
+        await saveOptimizeConfig(config, defaultsPath);
+        ctx.ui.notify(`上下文深度已设为：${d}。`, "info");
+      }
+      continue;
+    }
+
+    if (choice.startsWith("git log")) {
+      config.includeGit = !config.includeGit;
+      await saveOptimizeConfig(config, defaultsPath);
+      ctx.ui.notify(`git log 已${config.includeGit ? "开启" : "关闭"}。`, "info");
+      continue;
+    }
+
+    if (choice.startsWith("提及文件上限")) {
+      const input = await ctx.ui.input("提及文件上限（0–10）", String(config.maxFiles));
+      if (input === undefined) continue;
+      const parsed = Number.parseInt(input.trim(), 10);
+      if (Number.isNaN(parsed) || parsed < 0 || parsed > 10) {
+        ctx.ui.notify("提及文件上限必须是 0–10 之间的数字。", "warning");
+        continue;
+      }
+      config.maxFiles = parsed;
+      await saveOptimizeConfig(config, defaultsPath);
+      ctx.ui.notify(`提及文件上限已设为：${parsed}。`, "info");
+      continue;
+    }
+
+    if (choice.startsWith("Maestro 知识库搜索")) {
+      config.knowledgeSearch = !config.knowledgeSearch;
+      await saveOptimizeConfig(config, defaultsPath);
+      ctx.ui.notify(`Maestro 知识库搜索已${config.knowledgeSearch ? "开启" : "关闭"}。`, "info");
+      continue;
+    }
+
+    if (choice.startsWith("知识库命中条数")) {
+      const input = await ctx.ui.input("知识库命中条数（1–20）", String(config.knowledgeTopN));
+      if (input === undefined) continue;
+      const parsed = Number.parseInt(input.trim(), 10);
+      if (Number.isNaN(parsed) || parsed < 1 || parsed > 20) {
+        ctx.ui.notify("知识库命中条数必须是 1–20 之间的数字。", "warning");
+        continue;
+      }
+      config.knowledgeTopN = parsed;
+      await saveOptimizeConfig(config, defaultsPath);
+      ctx.ui.notify(`知识库命中条数已设为：${parsed}。`, "info");
+      continue;
+    }
+
+    if (choice.startsWith("重置")) {
+      const confirmed = await ctx.ui.confirm(
+        "确认重置提示词优化设置为默认值？",
+        `将恢复为：${DEFAULT_OPTIMIZE_CONFIG.enabled ? "启用" : "停用"} · ${DEFAULT_OPTIMIZE_CONFIG.contextDepth} 上下文 · 长度上限 ${DEFAULT_OPTIMIZE_CONFIG.maxChars}`,
+      );
+      if (!confirmed) continue;
+      config = { ...DEFAULT_OPTIMIZE_CONFIG };
+      await saveOptimizeConfig(config, defaultsPath);
+      ctx.ui.notify("提示词优化设置已重置为默认。", "info");
+      continue;
+    }
+  }
+}
+
 export async function manageAgentCacheRetention(
   ctx: ExtensionCommandContext,
   settingsPath: string,
@@ -1374,13 +1566,13 @@ export async function manageAgentCacheRetention(
   }
 
   const tiers = ["short", "long", "none"] as const;
-  const options = tiers.map((tier) => `${tier}${tier === current ? t("effort.currentMarker") : ""}`);
+  const options = tiers.map((tier) => `${tier}${tier === current ? t("value.currentMarker") : ""}`);
   const choice = await ctx.ui.select(
     "Agent 缓存档位（short: 5m/隐含 30m；long: 1h/24h；none: 不缓存）",
     options,
   );
   if (!choice) return;
-  const tier = tiers.find((value) => `${value}${value === current ? t("effort.currentMarker") : ""}` === choice);
+  const tier = tiers.find((value) => `${value}${value === current ? t("value.currentMarker") : ""}` === choice);
   if (!tier || !isAgentCacheRetention(tier)) return;
   const confirmed = await ctx.ui.confirm(
     "确认修改 Agent 缓存档位",
@@ -1547,6 +1739,149 @@ function notifyRetrySettings(
   ].join("\n"), "info");
 }
 
+async function currentModelThinkingDefault(
+  ctx: Pick<ExtensionContext, "cwd" | "model" | "ui">,
+  settingsPath: string,
+  defaultsPath: string,
+): Promise<ThinkingLevel | undefined> {
+  if (!ctx.model) return undefined;
+  try {
+    return await loadModelThinkingDefault(ctx.model.provider, ctx.model.id, settingsPath, ctx.cwd, defaultsPath);
+  } catch (error) {
+    ctx.ui.notify(`Unable to load current model thinking default: ${errorMessage(error)}`, "warning");
+    return undefined;
+  }
+}
+
+async function syncCurrentModelThinkingStatus(
+  pi: ExtensionAPI,
+  ctx: Pick<ExtensionContext, "cwd" | "model" | "ui">,
+  settingsPath: string,
+  defaultsPath: string,
+  levelOverride?: ThinkingLevel,
+): Promise<void> {
+  syncEffortStatus(ctx, levelOverride ?? pi.getThinkingLevel(), await currentModelThinkingDefault(ctx, settingsPath, defaultsPath));
+}
+
+async function saveCurrentModelThinkingDefault(
+  pi: ExtensionAPI,
+  ctx: Pick<ExtensionContext, "cwd" | "model" | "ui">,
+  settingsPath: string,
+  defaultsPath: string,
+  requestedLevel?: ThinkingLevel,
+): Promise<ThinkingLevel | undefined> {
+  if (!ctx.model) {
+    ctx.ui.notify("当前没有可保存默认思考强度的模型。", "warning");
+    return undefined;
+  }
+  const level = requestedLevel ?? pi.getThinkingLevel();
+  if (!isThinkingLevel(level)) {
+    ctx.ui.notify(`当前思考强度无效，无法保存：${String(level)}`, "warning");
+    return undefined;
+  }
+  await saveModelThinkingDefault(ctx.model.provider, ctx.model.id, level, settingsPath, ctx.cwd, defaultsPath);
+  setPiThinkingLevel(pi, level);
+  await syncCurrentModelThinkingStatus(pi, ctx, settingsPath, defaultsPath);
+  ctx.ui.notify(`已保存当前模型默认思考强度：${ctx.model.provider}/${ctx.model.id} = ${level}`, "info");
+  return level;
+}
+
+async function clearCurrentModelThinkingDefault(
+  pi: ExtensionAPI,
+  ctx: Pick<ExtensionContext, "cwd" | "model" | "ui">,
+  settingsPath: string,
+  defaultsPath: string,
+): Promise<void> {
+  if (!ctx.model) {
+    ctx.ui.notify("当前没有可清除默认思考强度的模型。", "warning");
+    return;
+  }
+  await deleteModelThinkingDefault(ctx.model.provider, ctx.model.id, settingsPath, ctx.cwd, defaultsPath);
+  await syncCurrentModelThinkingStatus(pi, ctx, settingsPath, defaultsPath);
+  ctx.ui.notify(`已清除当前模型默认思考强度：${ctx.model.provider}/${ctx.model.id}`, "info");
+}
+
+function currentModelThinkingLevels(ctx: Pick<ExtensionContext, "model">): ApiThinkingLevel[] {
+  if (!ctx.model?.reasoning) return ["off"];
+  const levels: ApiThinkingLevel[] = MODEL_THINKING_LEVELS.filter((level): level is Exclude<ApiThinkingLevel, "max"> => level !== "max");
+  const thinkingLevelMap = isRecord(ctx.model.thinkingLevelMap) ? ctx.model.thinkingLevelMap : {};
+  if (thinkingLevelMap.xhigh === "max" || thinkingLevelMap.max === "max") levels.push("max");
+  return levels;
+}
+
+async function selectCurrentModelThinkingDefault(
+  pi: ExtensionAPI,
+  ctx: ExtensionCommandContext,
+  modelsPath: string,
+  settingsPath: string,
+  defaultsPath: string,
+): Promise<boolean> {
+  if (!ctx.hasUI) return false;
+  const current = pi.getThinkingLevel();
+  const modelDefault = await currentModelThinkingDefault(ctx, settingsPath, defaultsPath);
+  const globalDefault = currentDefaultThinkingLevel(ctx, modelsPath, settingsPath);
+  const effectiveDefault = modelDefault ?? globalDefault;
+  const labels = new Map<string, ApiThinkingLevel>();
+  for (const level of currentModelThinkingLevels(ctx)) {
+    const markers = [
+      level === modelDefault ? "模型默认" : undefined,
+      level === globalDefault ? "全局默认" : undefined,
+      level === effectiveDefault ? "生效" : undefined,
+      level === current ? "当前" : undefined,
+    ].filter((marker): marker is string => marker !== undefined);
+    labels.set(`${level}${markers.length > 0 ? `（${markers.join(" · ")}）` : ""}`, level);
+  }
+  const clearLabel = "清除模型默认（使用全局）";
+  const choice = await ctx.ui.select(
+    `当前模型默认思考强度（模型：${modelDefault ?? "未设置"} > 全局：${globalDefault}）`,
+    [...labels.keys(), clearLabel],
+  );
+  if (!choice) return true;
+  if (choice === clearLabel) {
+    await clearCurrentModelThinkingDefault(pi, ctx, settingsPath, defaultsPath);
+    return true;
+  }
+  const level = labels.get(choice);
+  if (level) await saveCurrentModelThinkingDefault(pi, ctx, settingsPath, defaultsPath, canonicalThinkingLevel(level));
+  return true;
+}
+
+async function manageCurrentModelThinkingDefault(
+  pi: ExtensionAPI,
+  args: ThinkingManagerArgs | undefined,
+  ctx: ExtensionCommandContext,
+  modelsPath: string,
+  defaultsPath: string,
+  settingsPath: string,
+): Promise<void> {
+  if (!ctx.model) {
+    ctx.ui.notify("当前没有可管理默认思考强度的模型。", "warning");
+    return;
+  }
+  if (args?.subAction === "save") {
+    await saveCurrentModelThinkingDefault(pi, ctx, settingsPath, defaultsPath, args.level ? canonicalThinkingLevel(args.level) : undefined);
+    return;
+  }
+  if (args?.subAction === "clear") {
+    await clearCurrentModelThinkingDefault(pi, ctx, settingsPath, defaultsPath);
+    return;
+  }
+  if (await selectCurrentModelThinkingDefault(pi, ctx, modelsPath, settingsPath, defaultsPath)) return;
+  const modelDefault = await currentModelThinkingDefault(ctx, settingsPath, defaultsPath);
+  ctx.ui.notify([
+    "当前模型默认思考强度",
+    `Model：${ctx.model.provider}/${ctx.model.id}`,
+    `当前思考强度：${pi.getThinkingLevel()}`,
+    `当前模型默认：${modelDefault ?? "global"}`,
+    `全局默认：${currentDefaultThinkingLevel(ctx, modelsPath, settingsPath)}`,
+    "选择 thinking 强度后会立即保存为当前模型默认值",
+    `保存当前强度：/api-manager thinking save`,
+    `保存指定强度：/api-manager thinking <off|minimal|low|medium|high|xhigh|max>`,
+    `清除模型默认：/api-manager thinking clear`,
+  ].join("\n"), "info");
+  await syncCurrentModelThinkingStatus(pi, ctx, settingsPath, defaultsPath);
+}
+
 async function showApiProviderManager(
   pi: ExtensionAPI,
   args: string,
@@ -1555,13 +1890,27 @@ async function showApiProviderManager(
   defaultsPath: string,
   settingsPath: string,
 ): Promise<void> {
+  if (/^effort(?:\s|$)/i.test(args.trim())) {
+    ctx.ui.notify(t("manager.thinkingMoved"), "info");
+    return;
+  }
   const parsed = parseManagerArgs(args);
   if (!ctx.hasUI && !parsed.action) {
     ctx.ui.notify(t("manager.needTui"), "warning");
     return;
   }
+  // --field=value 参数（headless 提交）与 --yes（跳过保存确认）；RPC 模式下
+  // ctx.ui.custom 不可用，字段参数让表单不经 overlay 直接解析。
+  const headless: ApiModelHeadlessOptions | undefined =
+    hasHeadlessFields(parsed.fields) || parsed.assumeYes !== undefined
+      ? { fields: parsed.fields ?? {}, assumeYes: parsed.assumeYes }
+      : undefined;
   const action = parsed.action ?? await chooseAction(ctx, settingsPath, dirname(modelsPath));
   if (!action) return;
+  if (action === "thinking") {
+    await manageCurrentModelThinkingDefault(pi, parsed.thinking, ctx, modelsPath, defaultsPath, settingsPath);
+    return;
+  }
   if (action === "vision") {
     if (!ctx.hasUI) {
       ctx.ui.notify(t("manager.visionNeedTui"), "warning");
@@ -1570,20 +1919,12 @@ async function showApiProviderManager(
     await showVisionDelegationManager(ctx, dirname(modelsPath));
     return;
   }
-  if (action === "effort") {
-    if (!ctx.hasUI) {
-      ctx.ui.notify(t("manager.effortNeedTui"), "warning");
-      return;
-    }
-    await adjustThinkingEffort(pi, ctx, defaultsPath);
-    return;
-  }
   if (action === "list") {
     await listProviders(ctx, modelsPath, defaultsPath, settingsPath);
     return;
   }
   if (action === "provider") {
-    if (!ctx.hasUI) {
+    if (!ctx.hasUI && !hasHeadlessFields(headless?.fields)) {
       ctx.ui.notify(t("manager.actionNeedTui", { action }), "warning");
       return;
     }
@@ -1591,7 +1932,7 @@ async function showApiProviderManager(
     if (!target) return;
     const ref = await resolveChannelRef(target, ctx, modelsPath);
     if (!ref) return;
-    await configureProviderConnection(ctx, ref.id, ref.name, modelsPath, defaultsPath);
+    await configureProviderConnection(pi, ctx, ref.id, ref.name, modelsPath, defaultsPath, headless);
     return;
   }
   if (action === "retry") {
@@ -1614,6 +1955,10 @@ async function showApiProviderManager(
     await manageEnhanceSettings(ctx, defaultsPath, modelsPath);
     return;
   }
+  if (action === "optimize") {
+    await manageOptimizeSettings(ctx, defaultsPath, modelsPath);
+    return;
+  }
   if (action === "export" || action === "import") {
     const fallbackPath = defaultApiManagerExportPath(modelsPath);
     const promptKey = action === "export" ? "manager.exportPathPrompt" : "manager.importPathPrompt";
@@ -1622,7 +1967,7 @@ async function showApiProviderManager(
     const targetPath = input?.trim();
     if (!targetPath) return;
     if (action === "export") {
-      await exportApiManagerConfig(ctx, targetPath, modelsPath, defaultsPath);
+      await exportApiManagerConfig(ctx, targetPath, modelsPath, defaultsPath, settingsPath);
     } else {
       await importApiManagerConfig(pi, ctx, targetPath, modelsPath, defaultsPath, settingsPath);
     }
@@ -1631,7 +1976,7 @@ async function showApiProviderManager(
   if (action === "price") {
     // A literal provider id in models.json (e.g. the native "openai" channel)
     // wins over preset aliases, so native channels are addressable by id too.
-    const rawTarget = args.trim().split(/\s+/).filter(Boolean)[1];
+    const rawTarget = parsed.positionals?.[1];
     const literal = rawTarget && providerIdsInModels(modelsPath).includes(rawTarget)
       ? rawTarget
       : undefined;
@@ -1675,6 +2020,21 @@ async function showApiProviderManager(
     await showUsageStatsPanel(ctx);
     return;
   }
+  if (action === "key" || action === "switch-key") {
+    if (!ctx.hasUI) {
+      ctx.ui.notify(t("manager.actionNeedTui", { action }), "warning");
+      return;
+    }
+    const target = parsed.target ?? await chooseProvider(ctx, modelsPath, defaultsPath);
+    if (!target) return;
+    const ref = await resolveChannelRef(target, ctx, modelsPath);
+    if (!ref) return;
+    const keyArgs = action === "switch-key"
+      ? { subAction: "switch" as const, keyId: parsed.key?.keyId }
+      : parsed.key;
+    await manageProviderKeys(pi, ref.id, ref.name, keyArgs, ctx, modelsPath, parsed.fields);
+    return;
+  }
   if (action === "enable" || action === "disable" || action === "toggle") {
     if (!ctx.hasUI && !parsed.target) {
       ctx.ui.notify(t("manager.needProviderId", { action }), "warning");
@@ -1690,13 +2050,13 @@ async function showApiProviderManager(
     return;
   }
   if (action === "configure") {
-    if (!ctx.hasUI) {
+    if (!ctx.hasUI && !hasHeadlessFields(headless?.fields)) {
       ctx.ui.notify(t("manager.configureNeedTui"), "warning");
       return;
     }
     if (parsed.target) {
       if (parsed.target.kind === "preset") {
-        await configureProvider(pi, parsed.target.preset, ctx, modelsPath, defaultsPath);
+        await configureProvider(pi, parsed.target.preset, ctx, modelsPath, defaultsPath, settingsPath, headless);
       } else {
         const requireNew = parsed.target.id === "";
         await configureCustomChannel(
@@ -1704,15 +2064,17 @@ async function showApiProviderManager(
           ctx,
           modelsPath,
           defaultsPath,
+          settingsPath,
           parsed.target.id || undefined,
           requireNew,
+          headless,
         );
       }
       return;
     }
     const pick = await chooseModelGlobally(ctx, "configure", modelsPath, defaultsPath);
     if (!pick) return;
-    await dispatchGlobalModelPick(pi, pick, "configure", ctx, modelsPath, defaultsPath, settingsPath);
+    await dispatchGlobalModelPick(pi, pick, "configure", ctx, modelsPath, defaultsPath, settingsPath, headless);
     return;
   }
   if (action === "show" || action === "delete") {
@@ -1720,7 +2082,7 @@ async function showApiProviderManager(
       const ref = await resolveChannelRef(parsed.target, ctx, modelsPath);
       if (!ref) return;
       if (action === "show") {
-        await showProvider(ctx, ref.id, ref.name, modelsPath, defaultsPath);
+        await showProvider(ctx, ref.id, ref.name, modelsPath, defaultsPath, settingsPath);
         return;
       }
       if (!ctx.hasUI) {
@@ -1737,6 +2099,19 @@ async function showApiProviderManager(
     const pick = await chooseModelGlobally(ctx, action, modelsPath, defaultsPath);
     if (!pick) return;
     await dispatchGlobalModelPick(pi, pick, action, ctx, modelsPath, defaultsPath, settingsPath);
+    return;
+  }
+  if (action === "filter") {
+    if (!ctx.hasUI) {
+      ctx.ui.notify(t("manager.actionNeedTui", { action }), "warning");
+      return;
+    }
+    let targetProviderId: string | undefined;
+    if (parsed.target) {
+      const ref = await resolveChannelRef(parsed.target, ctx, modelsPath);
+      targetProviderId = ref?.id;
+    }
+    await manageModelFilter(pi, ctx, defaultsPath, targetProviderId);
     return;
   }
   // logout / reset 是 Provider（URL/key）级操作。
@@ -1764,10 +2139,22 @@ async function configureProvider(
   ctx: ExtensionCommandContext,
   modelsPath: string,
   defaultsPath: string,
+  settingsPath: string,
+  headless?: ApiModelHeadlessOptions,
 ): Promise<void> {
-  const target = await chooseModelToConfigure(provider.id, provider.name, ctx, modelsPath);
+  // --model <id> 直接指定目标模型，跳过选择器（headless 提交与 RPC 均可用）。
+  const modelArg = headless?.fields ? headlessField(headless.fields, "model", "modelId")?.trim() : undefined;
+  let target: ConfigureModelTarget | undefined;
+  if (modelArg !== undefined) {
+    const existing = await configuredModelIds(provider.id, modelsPath);
+    target = modelArg && existing.includes(modelArg)
+      ? { modelId: modelArg, adding: false }
+      : { modelId: null, adding: true };
+  } else {
+    target = await chooseModelToConfigure(provider.id, provider.name, ctx, modelsPath);
+  }
   if (!target) return;
-  await configurePresetModelTarget(pi, provider, target, ctx, modelsPath, defaultsPath);
+  await configurePresetModelTarget(pi, provider, target, ctx, modelsPath, defaultsPath, settingsPath, headless);
 }
 
 export async function configurePresetModelTarget(
@@ -1777,12 +2164,23 @@ export async function configurePresetModelTarget(
   ctx: ExtensionCommandContext,
   modelsPath: string,
   defaultsPath: string,
+  settingsPath = join(dirname(modelsPath), "settings.json"),
+  headless?: ApiModelHeadlessOptions,
 ): Promise<void> {
-  if (supportsApiModelForm(ctx)) {
-    await configurePresetModelWithForm(pi, provider, ctx, modelsPath, defaultsPath, target.adding ? null : target.modelId);
+  if (supportsApiModelForm(ctx) || hasHeadlessFields(headless?.fields)) {
+    await configurePresetModelWithForm(
+      pi,
+      provider,
+      ctx,
+      modelsPath,
+      defaultsPath,
+      settingsPath,
+      target.adding ? null : target.modelId,
+      headless,
+    );
     return;
   }
-  await configurePresetModelWithSteps(pi, provider, target, ctx, modelsPath, defaultsPath);
+  await configurePresetModelWithSteps(pi, provider, target, ctx, modelsPath, defaultsPath, settingsPath);
 }
 
 /** Legacy step-by-step fallback for hosts without the custom form overlay. */
@@ -1793,6 +2191,7 @@ async function configurePresetModelWithSteps(
   ctx: ExtensionCommandContext,
   modelsPath: string,
   defaultsPath: string,
+  settingsPath: string,
 ): Promise<void> {
   const current = await loadApiProviderSettings(provider.id, modelsPath, target.modelId);
   const maxThinking = current.maxThinking === true || runtimeSupportsMaxThinking(ctx);
@@ -1822,8 +2221,14 @@ async function configurePresetModelWithSteps(
     ctx,
     provider.api,
     reasoningChoice === enabledLabel,
-    await loadModelThinkingDefault(targetProviderId, target.modelId ?? modelIds[0], defaultsPath)
-      ?? currentDefaultThinkingLevel(ctx, modelsPath),
+    await loadModelThinkingDefault(
+      targetProviderId,
+      target.modelId ?? modelIds[0],
+      settingsPath,
+      ctx.cwd,
+      defaultsPath,
+    )
+      ?? currentDefaultThinkingLevel(ctx, modelsPath, settingsPath),
     maxThinking,
   );
   if (!defaultThinkingLevel) return;
@@ -1890,16 +2295,27 @@ async function configurePresetModelWithSteps(
     };
     result = await saveApiProviderSettings(next, modelsPath);
     if (previousModelId !== undefined && previousModelId !== nextModelId) {
-      await renameModelThinkingDefault(targetProviderId, previousModelId, nextModelId, defaultsPath);
+      await renameModelThinkingDefault(targetProviderId, previousModelId, nextModelId, settingsPath, ctx.cwd, defaultsPath);
       await renameDefaultModelRef(ctx, modelsPath, targetProviderId, previousModelId, nextModelId);
     }
     await saveModelThinkingDefault(
       targetProviderId,
       nextModelId,
       canonicalThinkingLevel(defaultThinkingLevel),
+      settingsPath,
+      ctx.cwd,
       defaultsPath,
     );
-    if (index === 0) await saveDefaultModelAndThinking(ctx, modelsPath, targetProviderId, nextModelId, wasAdding);
+    if (index === 0) {
+      await saveDefaultModelAndThinking(
+        ctx,
+        modelsPath,
+        targetProviderId,
+        nextModelId,
+        wasAdding,
+        settingsPath,
+      );
+    }
   }
   if (!findPreset(targetProviderId)) await addManagedProvider(defaultsPath, targetProviderId);
   reloadProviderRegistration(pi, ctx, targetProviderId, modelsPath);
@@ -1924,10 +2340,16 @@ async function configureCustomChannel(
   ctx: ExtensionCommandContext,
   modelsPath: string,
   defaultsPath: string,
+  settingsPath: string,
   initialId?: string,
   requireNew = false,
+  headless?: ApiModelHeadlessOptions,
 ): Promise<void> {
-  const idInput = await ctx.ui.input("Provider ID", initialId ?? "");
+  // --provider/--id 直接给出 Provider ID 时跳过 input 提示。
+  const providedId = headless?.fields
+    ? headlessField(headless.fields, "provider", "providerId", "id")
+    : undefined;
+  const idInput = providedId ?? await ctx.ui.input("Provider ID", initialId ?? "");
   if (idInput === undefined) return;
   const providerId = normalizeChannelId(idInput);
   if (requireNew && (findPreset(providerId) || await isProviderConfigured(providerId, modelsPath))) {
@@ -1936,7 +2358,7 @@ async function configureCustomChannel(
   }
   const preset = findPreset(providerId);
   if (preset) {
-    await configureProvider(pi, preset, ctx, modelsPath, defaultsPath);
+    await configureProvider(pi, preset, ctx, modelsPath, defaultsPath, settingsPath, headless);
     return;
   }
   if (requireNew) {
@@ -1947,12 +2369,23 @@ async function configureCustomChannel(
       ctx,
       modelsPath,
       defaultsPath,
+      settingsPath,
+      headless,
     );
     return;
   }
-  const target = await chooseModelToConfigure(providerId, await channelDisplayName(providerId, modelsPath), ctx, modelsPath);
+  const modelArg = headless?.fields ? headlessField(headless.fields, "model", "modelId")?.trim() : undefined;
+  let target: ConfigureModelTarget | undefined;
+  if (modelArg !== undefined) {
+    const existing = await configuredModelIds(providerId, modelsPath);
+    target = modelArg && existing.includes(modelArg)
+      ? { modelId: modelArg, adding: false }
+      : { modelId: null, adding: true };
+  } else {
+    target = await chooseModelToConfigure(providerId, await channelDisplayName(providerId, modelsPath), ctx, modelsPath);
+  }
   if (!target) return;
-  await configureCustomModelTarget(pi, providerId, target, ctx, modelsPath, defaultsPath);
+  await configureCustomModelTarget(pi, providerId, target, ctx, modelsPath, defaultsPath, settingsPath, headless);
 }
 
 export async function configureCustomModelTarget(
@@ -1962,12 +2395,23 @@ export async function configureCustomModelTarget(
   ctx: ExtensionCommandContext,
   modelsPath: string,
   defaultsPath: string,
+  settingsPath = join(dirname(modelsPath), "settings.json"),
+  headless?: ApiModelHeadlessOptions,
 ): Promise<void> {
-  if (supportsApiModelForm(ctx)) {
-    await configureCustomModelWithForm(pi, providerId, ctx, modelsPath, defaultsPath, target.adding ? null : target.modelId);
+  if (supportsApiModelForm(ctx) || hasHeadlessFields(headless?.fields)) {
+    await configureCustomModelWithForm(
+      pi,
+      providerId,
+      ctx,
+      modelsPath,
+      defaultsPath,
+      settingsPath,
+      target.adding ? null : target.modelId,
+      headless,
+    );
     return;
   }
-  await configureCustomModelWithSteps(pi, providerId, target, ctx, modelsPath, defaultsPath);
+  await configureCustomModelWithSteps(pi, providerId, target, ctx, modelsPath, defaultsPath, settingsPath);
 }
 
 /** Dynamic model discovery + selective injection into Pi. */
@@ -2045,14 +2489,18 @@ async function discoverAndInjectModels(
     return "manual";
   }
 
+  const specById = new Map(discovered.map((model) => [model.id, model]));
   let result: SaveApiProviderResult | undefined;
   for (const modelId of selected) {
+    // Discovered models carry reference specs (gateway-advertised or models.dev);
+    // only fall back to the conservative defaults when a model has neither.
+    const enriched = specById.get(modelId);
     const next: ApiProviderSettings = {
       provider: providerId,
       baseUrl,
       modelId,
-      contextWindow: 128_000,
-      maxTokens: 16_384,
+      contextWindow: enriched?.contextWindow ?? 128_000,
+      maxTokens: enriched?.maxTokens ?? 16_384,
       reasoning: true,
       apiKey,
       api,
@@ -2074,6 +2522,8 @@ async function discoverAndInjectModels(
 /**
  * Form-level discovery: probe /models using the form's current Base URL/API key
  * (falling back to saved values) and exclude already-configured model ids.
+ * The enriched results (with reference specs) are remembered so the form can
+ * prefill context/max-output fields when a discovered model is picked.
  */
 async function discoverFormModelIds(
   values: ApiModelFormValues,
@@ -2086,8 +2536,21 @@ async function discoverFormModelIds(
   const baseUrl = normalizeBaseUrl(rawBaseUrl);
   const apiKey = formText(values, "apiKey") || current.apiKey;
   const discovered = await discoverModels({ baseUrl, apiKey: apiKey || undefined });
+  lastDiscoveredSpecs = new Map(discovered.map((model) => [model.id, model]));
   const configured = new Set(await configuredModelIds(providerId, modelsPath));
   return discovered.map((model) => model.id).filter((id) => !configured.has(id));
+}
+
+/**
+ * Enriched results from the most recent form-level discovery, used to prefill
+ * context/max-output fields when a discovered model is picked. Module-level
+ * because the editor overlay params are plain callbacks; only the latest
+ * discovery per open form is kept.
+ */
+let lastDiscoveredSpecs: Map<string, DiscoveredModel> = new Map();
+
+function resolveFormModelSpec(modelId: string): { contextWindow?: number; maxTokens?: number } | undefined {
+  return lastDiscoveredSpecs.get(modelId);
 }
 
 /** Legacy step-by-step fallback for hosts without the custom form overlay. */
@@ -2098,6 +2561,7 @@ async function configureCustomModelWithSteps(
   ctx: ExtensionCommandContext,
   modelsPath: string,
   defaultsPath: string,
+  settingsPath: string,
 ): Promise<void> {
   const currentDisplayName = await channelDisplayName(providerId, modelsPath);
   const current = await loadApiProviderSettings(providerId, modelsPath, target.modelId);
@@ -2160,8 +2624,14 @@ async function configureCustomModelWithSteps(
     ctx,
     api,
     reasoning,
-    await loadModelThinkingDefault(targetProviderId, target.modelId ?? modelIds[0], defaultsPath)
-      ?? currentDefaultThinkingLevel(ctx, modelsPath),
+    await loadModelThinkingDefault(
+      targetProviderId,
+      target.modelId ?? modelIds[0],
+      settingsPath,
+      ctx.cwd,
+      defaultsPath,
+    )
+      ?? currentDefaultThinkingLevel(ctx, modelsPath, settingsPath),
     maxThinking,
   );
   if (!defaultThinkingLevel) return;
@@ -2293,16 +2763,27 @@ async function configureCustomModelWithSteps(
     };
     result = await saveApiProviderSettings(next, modelsPath);
     if (previousModelId !== undefined && previousModelId !== nextModelId) {
-      await renameModelThinkingDefault(targetProviderId, previousModelId, nextModelId, defaultsPath);
+      await renameModelThinkingDefault(targetProviderId, previousModelId, nextModelId, settingsPath, ctx.cwd, defaultsPath);
       await renameDefaultModelRef(ctx, modelsPath, targetProviderId, previousModelId, nextModelId);
     }
     await saveModelThinkingDefault(
       targetProviderId,
       nextModelId,
       canonicalThinkingLevel(defaultThinkingLevel),
+      settingsPath,
+      ctx.cwd,
       defaultsPath,
     );
-    if (index === 0) await saveDefaultModelAndThinking(ctx, modelsPath, targetProviderId, nextModelId, wasAdding);
+    if (index === 0) {
+      await saveDefaultModelAndThinking(
+        ctx,
+        modelsPath,
+        targetProviderId,
+        nextModelId,
+        wasAdding,
+        settingsPath,
+      );
+    }
   }
   await addManagedProvider(defaultsPath, targetProviderId);
   reloadProviderRegistration(pi, ctx, targetProviderId, modelsPath);
@@ -2328,7 +2809,9 @@ async function configurePresetModelWithForm(
   ctx: ExtensionCommandContext,
   modelsPath: string,
   defaultsPath: string,
+  settingsPath: string,
   modelId: string | null,
+  headless?: ApiModelHeadlessOptions,
 ): Promise<void> {
   const adding = modelId === null;
   const current = await loadApiProviderSettings(provider.id, modelsPath, modelId);
@@ -2337,9 +2820,9 @@ async function configurePresetModelWithForm(
     : current.maxThinking === true;
   const existingModelIds = await configuredModelIds(provider.id, modelsPath);
   const currentThinking = modelId
-    ? await loadModelThinkingDefault(provider.id, modelId, defaultsPath)
-      ?? currentDefaultThinkingLevel(ctx, modelsPath)
-    : currentDefaultThinkingLevel(ctx, modelsPath);
+    ? await loadModelThinkingDefault(provider.id, modelId, settingsPath, ctx.cwd, defaultsPath)
+      ?? currentDefaultThinkingLevel(ctx, modelsPath, settingsPath)
+    : currentDefaultThinkingLevel(ctx, modelsPath, settingsPath);
   const result = await showApiModelEditor(ctx, {
     title: adding
       ? t("form.title.add", { name: provider.name })
@@ -2392,6 +2875,8 @@ async function configurePresetModelWithForm(
       !adding,
     ),
     discoverModels: (values) => discoverFormModelIds(values, provider.id, current, modelsPath),
+    resolveModelSpecs: resolveFormModelSpec,
+    headless: headless?.fields,
   });
   if (!result) return;
 
@@ -2405,7 +2890,7 @@ async function configurePresetModelWithForm(
   const maxTokens = positiveInteger(formText(result.values, "maxTokens"), t("form.label.maxTokens"));
   validateModelWindow(contextWindow, maxTokens);
   const apiKey = required(formText(result.values, "apiKey"), "API key");
-  const confirmed = await ctx.ui.confirm(
+  const confirmed = headless?.assumeYes === true || await ctx.ui.confirm(
     t("form.confirm.preset", { name: provider.name }),
     modelSavePreview({
       providerId: targetProviderId,
@@ -2438,16 +2923,27 @@ async function configurePresetModelWithForm(
     };
     saveResult = await saveApiProviderSettings(next, modelsPath);
     if (!adding && modelId !== nextModelId) {
-      await renameModelThinkingDefault(targetProviderId, modelId, nextModelId, defaultsPath);
+      await renameModelThinkingDefault(targetProviderId, modelId, nextModelId, settingsPath, ctx.cwd, defaultsPath);
       await renameDefaultModelRef(ctx, modelsPath, targetProviderId, modelId, nextModelId);
     }
     await saveModelThinkingDefault(
       targetProviderId,
       nextModelId,
       canonicalThinkingLevel(defaultThinkingLevel),
+      settingsPath,
+      ctx.cwd,
       defaultsPath,
     );
-    if (index === 0) await saveDefaultModelAndThinking(ctx, modelsPath, targetProviderId, nextModelId, adding);
+    if (index === 0) {
+      await saveDefaultModelAndThinking(
+        ctx,
+        modelsPath,
+        targetProviderId,
+        nextModelId,
+        adding,
+        settingsPath,
+      );
+    }
   }
   if (!findPreset(targetProviderId)) await addManagedProvider(defaultsPath, targetProviderId);
   reloadProviderRegistration(pi, ctx, targetProviderId, modelsPath);
@@ -2477,7 +2973,9 @@ async function configureCustomModelWithForm(
   ctx: ExtensionCommandContext,
   modelsPath: string,
   defaultsPath: string,
+  settingsPath: string,
   modelId: string | null,
+  headless?: ApiModelHeadlessOptions,
 ): Promise<void> {
   const adding = modelId === null;
   const current = await loadApiProviderSettings(providerId, modelsPath, modelId);
@@ -2488,9 +2986,9 @@ async function configureCustomModelWithForm(
   const currentApi = current.api ?? "openai-completions";
   const existingModelIds = await configuredModelIds(providerId, modelsPath);
   const currentThinking = modelId
-    ? await loadModelThinkingDefault(providerId, modelId, defaultsPath)
-      ?? currentDefaultThinkingLevel(ctx, modelsPath)
-    : currentDefaultThinkingLevel(ctx, modelsPath);
+    ? await loadModelThinkingDefault(providerId, modelId, settingsPath, ctx.cwd, defaultsPath)
+      ?? currentDefaultThinkingLevel(ctx, modelsPath, settingsPath)
+    : currentDefaultThinkingLevel(ctx, modelsPath, settingsPath);
   const compat = current.compat ?? {};
   const result = await showApiModelEditor(ctx, {
     title: adding
@@ -2520,10 +3018,20 @@ async function configureCustomModelWithForm(
         help: t("form.help.apiKey"),
       },
       {
+        id: "headerPreset",
+        label: t("form.label.headerPreset"),
+        kind: "choice",
+        value: current.headerPreset ?? "none",
+        choices: agentHeaderPresetChoices(),
+      },
+      {
         id: "headers",
         label: t("form.label.headers"),
         kind: "secret",
-        value: JSON.stringify(current.headers ?? {}),
+        // Only user-authored headers are shown: the preset field already carries
+        // its own values, and echoing them here would re-stamp the previous
+        // identity after the user switches preset.
+        value: JSON.stringify(customAgentHeaders(current.headers, current.headerPreset)),
         help: t("form.help.headers"),
       },
       {
@@ -2621,6 +3129,8 @@ async function configureCustomModelWithForm(
       return errors;
     },
     discoverModels: (values) => discoverFormModelIds(values, providerId, current, modelsPath),
+    resolveModelSpecs: resolveFormModelSpec,
+    headless: headless?.fields,
   });
   if (!result) return;
 
@@ -2636,7 +3146,8 @@ async function configureCustomModelWithForm(
   const maxTokens = positiveInteger(formText(result.values, "maxTokens"), t("form.label.maxTokens"));
   validateModelWindow(contextWindow, maxTokens);
   const apiKey = required(formText(result.values, "apiKey"), "API key");
-  const headers = parseHeadersForm(formText(result.values, "headers"));
+  const headerPreset = formHeaderPreset(result.values);
+  const headers = expandAgentHeaderPreset(headerPreset, parseHeadersForm(formText(result.values, "headers"))) ?? {};
   const nextCompat = { ...compat };
   setOptionalCompatString(nextCompat, "thinkingFormat", formText(result.values, "thinkingFormat"));
   setOptionalCompatBoolean(nextCompat, "supportsDeveloperRole", formText(result.values, "supportsDeveloperRole"));
@@ -2644,7 +3155,7 @@ async function configureCustomModelWithForm(
   setOptionalCompatString(nextCompat, "maxTokensField", formText(result.values, "maxTokensField"));
   const authHeaderValue = formText(result.values, "authHeader");
   const authHeader = authHeaderValue === "auto" ? undefined : authHeaderValue === "true";
-  const confirmed = await ctx.ui.confirm(
+  const confirmed = headless?.assumeYes === true || await ctx.ui.confirm(
     t("form.confirm.provider", { name: nextDisplayName }),
     [
       modelSavePreview({
@@ -2665,6 +3176,7 @@ async function configureCustomModelWithForm(
           ? JSON.stringify(nextCompat)
           : t("form.choice.auto"),
       }),
+      t("form.preview.headerPreset", { value: agentHeaderPresetLabel(headerPreset) }),
       t("form.preview.headers", {
         value: Object.keys(headers).length > 0 ? Object.keys(headers).join(", ") : t("form.value.none"),
       }),
@@ -2694,20 +3206,32 @@ async function configureCustomModelWithForm(
       compat: Object.keys(nextCompat).length > 0 ? nextCompat : undefined,
       replaceProviderOptions: true,
       headers: Object.keys(headers).length > 0 ? headers : undefined,
+      headerPreset,
       authHeader,
     };
     saveResult = await saveApiProviderSettings(next, modelsPath);
     if (!adding && modelId !== nextModelId) {
-      await renameModelThinkingDefault(targetProviderId, modelId, nextModelId, defaultsPath);
+      await renameModelThinkingDefault(targetProviderId, modelId, nextModelId, settingsPath, ctx.cwd, defaultsPath);
       await renameDefaultModelRef(ctx, modelsPath, targetProviderId, modelId, nextModelId);
     }
     await saveModelThinkingDefault(
       targetProviderId,
       nextModelId,
       canonicalThinkingLevel(defaultThinkingLevel),
+      settingsPath,
+      ctx.cwd,
       defaultsPath,
     );
-    if (index === 0) await saveDefaultModelAndThinking(ctx, modelsPath, targetProviderId, nextModelId, adding);
+    if (index === 0) {
+      await saveDefaultModelAndThinking(
+        ctx,
+        modelsPath,
+        targetProviderId,
+        nextModelId,
+        adding,
+        settingsPath,
+      );
+    }
   }
   await addManagedProvider(defaultsPath, targetProviderId);
   reloadProviderRegistration(pi, ctx, targetProviderId, modelsPath);
@@ -2777,7 +3301,8 @@ function triStateChoices(): ApiModelFormChoice[] {
 }
 
 function supportsApiModelForm(ctx: ExtensionCommandContext): boolean {
-  return typeof (ctx.ui as { custom?: unknown }).custom === "function";
+  // RPC 模式下 ctx.ui.custom 存在但直接 resolve undefined —— 不能按函数存在性判断。
+  return supportsCustomOverlay(ctx);
 }
 
 function thinkingFormChoices(_api: string, maxThinking: boolean): ApiModelFormChoice[] {
@@ -2902,6 +3427,7 @@ import {
   applyThinkingLevelToActiveModel,
   canonicalThinkingLevel,
   channelDisplayName,
+  deleteModelThinkingDefault,
   chooseAction,
   chooseDefaultThinkingLevel,
   buildGlobalModelOptions,
@@ -2930,13 +3456,16 @@ import {
   isCost,
   isStringRecord,
   isThinkingLevel,
+  legacyModelThinkingKey,
   listProviders,
-  loadEffortLevels,
   loadModelThinkingDefault,
   managedProviderIdsSync,
+  migrateLegacyModelThinkingDefaults,
+  modelThinkingKey,
   migrateLegacyProviderThinkingMaps,
   normalizeChannelId,
   notifySaved,
+  numberedOptionLabel,
   parseManagerArgs,
   positiveInteger,
   providerIdsInModels,
@@ -2945,25 +3474,27 @@ import {
   removeProviderKey,
   renameDefaultModelRef,
   renameModelThinkingDefault,
-  resetEffortLevels,
   required,
   resetProvider,
   resolveChannelRef,
   retryCount,
   runtimeSupportsMaxThinking,
   saveDefaultModelAndThinking,
-  saveEffortLevels,
   saveModelThinkingDefault,
   serializeMutation,
   setPiThinkingLevel,
+  suspendProviderRegistration,
+  recordApiKeyFailureAndAdvance,
+  resolveApiKey,
   showProvider,
   syncEffortStatus,
   toggleProvider,
   validateModelWindow,
   writeApiProviderSettings,
   writeModelsRoot,
+  manageProviderKeys,
 } from "./api-provider-ops.ts";
-import type { CacheAgentManagerArgs, CacheManagerArgs, ConfigureModelTarget, EffortLevelEntry, RetryManagerArgs } from "./api-provider-ops.ts";
+import type { CacheAgentManagerArgs, CacheManagerArgs, ConfigureModelTarget, RetryManagerArgs, ThinkingManagerArgs } from "./api-provider-ops.ts";
 import { showUsageStatsPanel } from "./usage-stats-panel.ts";
 import {
   applyCacheRetentionEnv,
@@ -2986,6 +3517,177 @@ interface StatsFooterConfig {
   enabled: boolean;
   metric: "tokens" | "cost" | "cache";
   points: number;
+}
+
+// modelFilters section (api-manager.json) — per-provider model allow/block lists.
+// Built-in OAuth providers (openai-codex, kimi-coding, …) load every model
+// their remote catalog advertises once the account logs in, which pollutes the
+// teammate model selector. A filter overrides that by re-registering the
+// provider with a curated model list, so the teammate catalog only sees the
+// models the user wants. Stored outside models.json because these providers
+// have no models.json entry (they are pi-agent-core builtins).
+// ---------------------------------------------------------------------------
+
+export type ModelFilterMode = "allow" | "block";
+
+export interface ProviderModelFilter {
+  /** "allow" = only these models are visible; "block" = these are hidden. */
+  mode: ModelFilterMode;
+  /** Glob patterns matched against `${provider}/${modelId}` and bare `modelId`. */
+  patterns: string[];
+}
+
+export type ProviderModelFilterMap = Record<string, ProviderModelFilter>;
+
+function isModelFilterMode(value: unknown): value is ModelFilterMode {
+  return value === "allow" || value === "block";
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string");
+}
+
+export async function loadModelFilters(defaultsPath: string): Promise<ProviderModelFilterMap> {
+  if (!await fileExists(defaultsPath)) return {};
+  const root = await readModelsRoot(defaultsPath);
+  const section = root.modelFilters;
+  if (!section || typeof section !== "object" || Array.isArray(section)) return {};
+  const entries = section as Record<string, unknown>;
+  const result: ProviderModelFilterMap = {};
+  for (const [providerId, raw] of Object.entries(entries)) {
+    if (!isRecord(raw)) continue;
+    const mode = isModelFilterMode(raw.mode) ? raw.mode : undefined;
+    const patterns = isStringArray(raw.patterns) ? raw.patterns.filter((pattern) => pattern.trim()) : [];
+    if (!mode || patterns.length === 0) continue;
+    result[providerId] = { mode, patterns };
+  }
+  return result;
+}
+
+export async function saveProviderModelFilter(
+  providerId: string,
+  filter: ProviderModelFilter | undefined,
+  defaultsPath: string,
+): Promise<void> {
+  await serializeMutation(defaultsPath, async () => {
+    const exists = await fileExists(defaultsPath);
+    const root = await readModelsRoot(defaultsPath);
+    const current = (isRecord(root.modelFilters) ? { ...root.modelFilters } : {}) as ProviderModelFilterMap;
+    if (filter === undefined || filter.patterns.length === 0) {
+      delete current[providerId];
+    } else {
+      current[providerId] = { mode: filter.mode, patterns: [...filter.patterns] };
+    }
+    const next = { ...root, modelFilters: current } as Record<string, unknown>;
+    if (Object.keys(current).length === 0) delete next.modelFilters;
+    await writeModelsRoot(next, defaultsPath, exists);
+  });
+}
+
+function filterGlobToRegExp(pattern: string): RegExp {
+  let source = "^";
+  for (const char of pattern) {
+    if (char === "*") source += ".*";
+    else if (char === "?") source += ".";
+    else source += char.replace(/[|\\{}()\[\]^$+?.]/g, "\\$&");
+  }
+  return new RegExp(`${source}$`, "i");
+}
+
+/**
+ * Match a model against a single glob pattern. Matches both `${provider}/${id}`
+ * (e.g. `openai-codex/gpt-5.4`) and the bare `id`, mirroring pi's model scope
+ * resolver so a `*sonnet*` pattern works without a provider prefix.
+ */
+export function modelMatchesFilterPattern(providerId: string, modelId: string, pattern: string): boolean {
+  const normalized = pattern.trim().toLowerCase();
+  if (!normalized) return false;
+  const fullId = `${providerId}/${modelId}`.toLowerCase();
+  const id = modelId.toLowerCase();
+  if (normalized.includes("*") || normalized.includes("?")) {
+    const regex = filterGlobToRegExp(normalized);
+    return regex.test(fullId) || regex.test(id);
+  }
+  return normalized === fullId || normalized === id;
+}
+
+/**
+ * Apply a provider's model filter to a list of model ids, returning the ids
+ * that survive. `allow` keeps only matching models; `block` removes matching ones.
+ */
+export function applyProviderModelFilter(
+  providerId: string,
+  modelIds: readonly string[],
+  filter: ProviderModelFilter | undefined,
+): string[] {
+  if (!filter || filter.patterns.length === 0) return [...modelIds];
+  return modelIds.filter((modelId) => {
+    const matched = filter.patterns.some((pattern) => modelMatchesFilterPattern(providerId, modelId, pattern));
+    return filter.mode === "allow" ? matched : !matched;
+  });
+}
+
+/**
+ * Re-register every provider that has a model filter so the teammate model
+ * catalog only sees the surviving models. Built-in OAuth providers (openai-
+ * codex, kimi-coding, …) are not in models.json, so the filter layer is the
+ * only way to curate their catalog. Uses extension.models replacement, which
+ * composes over the builtin provider while keeping its OAuth login intact.
+ */
+export async function applyModelFilters(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  defaultsPath: string,
+): Promise<void> {
+  if (typeof pi.registerProvider !== "function") return;
+  const filters = await loadModelFilters(defaultsPath);
+  if (Object.keys(filters).length === 0) return;
+  const available = ctx.modelRegistry?.getAvailable?.() ?? [];
+  if (available.length === 0) return;
+  const byProvider = new Map<string, typeof available>();
+  for (const model of available) {
+    const list = byProvider.get(model.provider) ?? [];
+    list.push(model);
+    byProvider.set(model.provider, list);
+  }
+  const modelsPath = join(dirname(defaultsPath), "models.json");
+  for (const [providerId, filter] of Object.entries(filters)) {
+    // A disabled provider is suspended via an empty-models overlay; re-applying
+    // its saved filter would resurrect the models the user just hid.
+    if (providerIdsInModels(modelsPath).includes(providerId) && !hasEnabledProviderSync(providerId, modelsPath)) continue;
+    const providerModels = byProvider.get(providerId);
+    if (!providerModels || providerModels.length === 0) continue;
+    const survivorIds = new Set(applyProviderModelFilter(providerId, providerModels.map((m) => m.id), filter));
+    if (survivorIds.size === 0) continue;
+    const survivors = providerModels.filter((m) => survivorIds.has(m.id));
+    const base = providerModels[0];
+    const models: ProviderModelConfig[] = survivors.map((m) => ({
+      id: m.id,
+      name: m.name,
+      reasoning: m.reasoning,
+      input: [...m.input],
+      cost: { ...m.cost },
+      contextWindow: m.contextWindow,
+      maxTokens: m.maxTokens,
+      api: m.api,
+      baseUrl: m.baseUrl,
+      ...(m.thinkingLevelMap ? { thinkingLevelMap: m.thinkingLevelMap } : {}),
+      ...(m.headers ? { headers: m.headers } : {}),
+      ...(m.compat ? { compat: m.compat as ProviderModelConfig["compat"] } : {}),
+    }));
+    try {
+      pi.registerProvider(providerId, {
+        api: base.api,
+        baseUrl: base.baseUrl,
+        models,
+      });
+    } catch (error) {
+      ctx.ui.notify(
+        `Failed to apply model filter for ${providerId}: ${error instanceof Error ? error.message : String(error)}`,
+        "warning",
+      );
+    }
+  }
 }
 
 const DEFAULT_STATS_FOOTER: StatsFooterConfig = { enabled: false, metric: "tokens", points: 12 };
@@ -3030,6 +3732,138 @@ async function manageStatsFooter(
     `Footer 用量 sparkline 已${mode === "on" ? "开启" : "关闭"}。${mode === "on" ? "下个会话起生效，宽度≥100 列时显示。" : ""}`,
     "info",
   );
+}
+
+// modelFilters management (api-manager.json) — curate the teammate model catalog.
+// Built-in OAuth providers dump every model their remote catalog advertises
+// into getAvailable(), which the teammate selector then shows in full. A
+// filter re-registers the provider with a curated model list so only the
+// survivors reach teammates. This is the only way to hide models for an
+// account-scoped provider without taking over its OAuth login flow.
+// ---------------------------------------------------------------------------
+
+/** Enumerate providers that currently advertise models via getAvailable(). */
+async function chooseFilterableProvider(
+  ctx: ExtensionCommandContext,
+  defaultsPath: string,
+): Promise<string | undefined> {
+  const available = ctx.modelRegistry?.getAvailable?.() ?? [];
+  const counts = new Map<string, number>();
+  for (const model of available) {
+    counts.set(model.provider, (counts.get(model.provider) ?? 0) + 1);
+  }
+  if (counts.size === 0) {
+    ctx.ui.notify("没有可配置的 Provider（尚未登录任何账号）。", "info");
+    return undefined;
+  }
+  const filters = await loadModelFilters(defaultsPath);
+  const options: Array<{ label: string; id: string }> = [];
+  for (const [providerId, count] of [...counts.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const filter = filters[providerId];
+    const marker = filter ? ` · ${filter.mode === "allow" ? "白名单" : "黑名单"}${filter.patterns.length} 条` : " · 无过滤";
+    const display = ctx.modelRegistry?.getProviderDisplayName?.(providerId) ?? providerId;
+    options.push({ label: `${display}（${providerId}）· ${count} model${marker}`, id: providerId });
+  }
+  const choice = await ctx.ui.select("选择要配置模型过滤的 Provider", options.map((entry) => entry.label));
+  return options.find((entry) => entry.label === choice)?.id;
+}
+
+/**
+ * Interactive model-filter editor. Lists the provider's full model catalog,
+ * lets the user pick a mode and curate patterns (exact ids or globs), then
+ * re-registers the provider so the teammate catalog updates immediately.
+ */
+export async function manageModelFilter(
+  pi: ExtensionAPI,
+  ctx: ExtensionCommandContext,
+  defaultsPath: string,
+  providerId?: string,
+): Promise<void> {
+  const id = providerId ?? await chooseFilterableProvider(ctx, defaultsPath);
+  if (!id) return;
+  const available = ctx.modelRegistry?.getAvailable?.() ?? [];
+  const providerModels = available.filter((m) => m.provider === id).map((m) => m.id);
+  if (providerModels.length === 0) {
+    ctx.ui.notify(`${id} 当前没有可用模型。`, "warning");
+    return;
+  }
+  const filters = await loadModelFilters(defaultsPath);
+  const current = filters[id];
+  const display = ctx.modelRegistry?.getProviderDisplayName?.(id) ?? id;
+
+  // Step 1: choose mode (or clear).
+  const modeOptions = [
+    `黑名单（屏蔽选定模型，其余可见）${current?.mode === "block" ? " · 当前" : ""}`,
+    `白名单（只留选定模型，其余隐藏）${current?.mode === "allow" ? " · 当前" : ""}`,
+    "清除过滤（恢复全部模型）",
+  ];
+  const modeChoice = await ctx.ui.select(`${display} 模型过滤模式`, modeOptions);
+  if (modeChoice === undefined) return;
+
+  if (modeChoice === modeOptions[2]) {
+    await saveProviderModelFilter(id, undefined, defaultsPath);
+    pi.unregisterProvider(id);
+    await applyModelFilters(pi, ctx, defaultsPath);
+    ctx.ui.notify(`已清除 ${display} 的模型过滤。`, "info");
+    return;
+  }
+
+  const mode: ModelFilterMode = modeChoice === modeOptions[1] ? "allow" : "block";
+
+  // Step 2: show the full model list and let the user toggle membership.
+  // For block mode, `working` = the set of models to HIDE (starts empty).
+  // For allow mode, `working` = the set of models to KEEP (starts with everything).
+  let working = new Set<string>(mode === "allow" ? providerModels : []);
+  while (true) {
+    const lines = providerModels.map((modelId, index) => {
+      const checked = working.has(modelId);
+      const mark = checked ? (mode === "block" ? "🚫" : "✅") : "⬜";
+      return numberedOptionLabel(index, `${mark} ${modelId}`);
+    });
+    const summary = mode === "block"
+      ? `已屏蔽 ${working.size} / ${providerModels.length}（剩余 ${providerModels.length - working.size} 可见）`
+      : `已保留 ${working.size} / ${providerModels.length}（屏蔽 ${providerModels.length - working.size}）`;
+    const title = `${display} 模型过滤（${mode === "block" ? "黑名单" : "白名单"}）· ${summary}\n选择模型切换${mode === "block" ? "屏蔽" : "保留"}，或选“完成”结束`;
+    const choice = await ctx.ui.select(title, [...lines, numberedOptionLabel(lines.length, "✓ 完成编辑")]);
+    if (choice === undefined) return;
+    if (choice.endsWith("✓ 完成编辑")) break;
+    const selectedIndex = lines.findIndex((line) => line === choice);
+    if (selectedIndex < 0) continue;
+    const modelId = providerModels[selectedIndex];
+    if (working.has(modelId)) working.delete(modelId);
+    else working.add(modelId);
+  }
+
+  // Step 3 (optional): add glob patterns for models not in the static list.
+  const addPatterns = await ctx.ui.confirm(
+    "添加通配模式？",
+    "可用 * 匹配任意字符串，如 gpt-5* 或 *sonnet*。留空结束。适合屏蔽未来新增的同类模型。",
+  );
+  if (!addPatterns) return;
+  const extraPatterns: string[] = [];
+  while (true) {
+    const patternInput = await ctx.ui.input("通配模式（留空结束）", "");
+    if (patternInput === undefined) return;
+    const pattern = patternInput.trim();
+    if (!pattern) break;
+    extraPatterns.push(pattern);
+  }
+
+  const patterns = [...working, ...extraPatterns];
+  if (patterns.length === 0) {
+    ctx.ui.notify("未选择任何模型，过滤未保存。", "info");
+    return;
+  }
+
+  const filter: ProviderModelFilter = { mode, patterns };
+  const confirmed = await ctx.ui.confirm(
+    `保存 ${display} 模型过滤？`,
+    `模式：${mode === "block" ? "黑名单" : "白名单"}\n规则：${patterns.length} 条\n效果：${mode === "block" ? "屏蔽选中的模型" : "仅保留选中的模型"}`,
+  );
+  if (!confirmed) return;
+  await saveProviderModelFilter(id, filter, defaultsPath);
+  await applyModelFilters(pi, ctx, defaultsPath);
+  ctx.ui.notify(`${display} 模型过滤已保存并生效。`, "info");
 }
 
 

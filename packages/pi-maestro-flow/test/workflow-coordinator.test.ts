@@ -675,7 +675,7 @@ test("core-execution mutations fail closed for missing support, locator, claim, 
   }
 });
 
-test("legacy session/1.x compatibility projections select legacy-host with a structured core CLI", async () => {
+test("legacy session/1.x compatibility projections fail closed with a structured core CLI", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-workflow-legacy-projection-"));
   const snapshot = workflowSnapshot("running");
   snapshot.locator = {
@@ -708,13 +708,26 @@ test("legacy session/1.x compatibility projections select legacy-host with a str
     coreAdapter([], snapshot),
     new WorkflowLeaseStore(root),
   );
+  const compatible = new WorkflowCoordinator(
+    fakeBridge(snapshot),
+    coreAdapter([], snapshot),
+    new WorkflowLeaseStore(root),
+    10_000,
+    { legacyCompatibility: true },
+  );
   try {
-    assert.equal(await coordinator.selectMode(), "legacy-host");
-    const attached = await coordinator.attach("pi-legacy-projection");
+    assert.equal(await coordinator.selectMode(), "fail-closed");
+    await assert.rejects(
+      coordinator.attach("pi-legacy-projection"),
+      /legacy session\/1\.x lifecycle without core mutation authority/,
+    );
+    assert.equal(await compatible.selectMode(), "legacy-host");
+    const attached = await compatible.attach("pi-legacy-projection");
     assert.equal(attached.snapshot.execution?.legacyProjection, true);
-    assert.equal(coordinator.mode(), "legacy-host");
+    assert.equal(compatible.mode(), "legacy-host");
   } finally {
     await coordinator.release();
+    await compatible.release();
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -1626,6 +1639,34 @@ test("CLI adapter capability-detects and publishes an approved Plan", async () =
   ]);
 });
 
+test("CLI adapter validates catalog choices and portable request IDs before dispatch", async () => {
+  const catalog = {
+    catalog_version: "2.0",
+    commands: [{
+      command: "run complete",
+      option_specs: [
+        { names: ["--request-id"], required: true, value_arity: 1, repeatable: false, choices: [], value_constraint: "portable-path-segment" },
+        { names: ["--verdict"], required: false, value_arity: 1, repeatable: false, choices: ["done", "done_with_concerns"], value_constraint: null },
+      ],
+      positionals: [{ name: "run-id", required: true, variadic: false, choices: [] }],
+    }],
+  };
+  const adapter = new RunCliAdapter("D:/workspace", async (args) => {
+    if (args.join(" ") === "help --json") return result(args, JSON.stringify(catalog));
+    return result(args, "ok");
+  });
+
+  await assert.rejects(
+    adapter.exec(["run", "complete", "run-1", "--request-id", "run-control:0#abc", "--verdict", "bad"]),
+    /COMMANDER_USAGE: INVALID_VALUE --request-id/,
+  );
+  await assert.rejects(
+    adapter.exec(["run", "complete", "run-1", "--request-id", "req-1", "--verdict", "bad"]),
+    /COMMANDER_USAGE: INVALID_VALUE --verdict/,
+  );
+  await adapter.exec(["run", "complete", "run-1", "--request-id", "req-1", "--verdict", "done"]);
+});
+
 test("CLI adapter keeps top-level passthrough commands rooted by cwd", async () => {
   const calls: string[][] = [];
   const adapter = new RunCliAdapter("D:/workspace", async (args) => {
@@ -2142,6 +2183,9 @@ test("run-control preserves success semantics and returns failure for a sanitize
   assert.equal(projected.disposition, "control_flow");
   assert.equal(projected.error.code, "LEASE_BUSY");
   assert.equal(projected.error.details.visible, true);
+  assert.equal(failureValue.error?.code, "LEASE_BUSY");
+  assert.equal(failureValue.error?.retryable, true);
+  assert.equal(failureValue.error?.next_actions, undefined);
   assert.equal(JSON.stringify(failureValue).includes("private-"), false);
 });
 
@@ -2710,11 +2754,11 @@ test("core new-Session Plan publication creates and replays one deterministic au
   }
 });
 
-test("real Maestro v3 coordinator publishes and replays a new statusless Plan Session after response loss", { timeout: 120_000 }, async () => {
+test("real Maestro v3 coordinator publishes and replays a Plan Session after response loss", { timeout: 120_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-workflow-real-v3-plan-"));
   const maestroBin = "D:/maestro2/bin/maestro.js";
   const calls: string[][] = [];
-  let discardFirstPlanInsert = true;
+  let discardFirstPublish = true;
   const runner = async (args: readonly string[], cwd: string): Promise<RunCliResult> => {
     calls.push([...args]);
     const completed = await defaultRunner([maestroBin, ...args], cwd, {
@@ -2722,12 +2766,14 @@ test("real Maestro v3 coordinator publishes and replays a new statusless Plan Se
       timeoutMs: 30_000,
       maxOutputBytes: 1024 * 1024,
     });
-    if (discardFirstPlanInsert
-      && args[0] === "session" && args[1] === "chain" && args[2] === "insert"
-      && flagValue(args, "--goal-ref")?.startsWith(join(root, ".workflow", "plans"))
+    // Simulate response loss after the first `plan publish` commits: the core
+    // sealed the producer Run and registered the plan/1.0 artifact, but the
+    // CLI response never reached the coordinator. The retry must replay.
+    if (discardFirstPublish
+      && args[0] === "plan" && args[1] === "publish"
       && completed.exitCode === 0) {
-      discardFirstPlanInsert = false;
-      throw new Error("injected response loss after the plan chain step committed");
+      discardFirstPublish = false;
+      throw new Error("injected response loss after the plan publish Run committed");
     }
     return completed;
   };
@@ -2757,18 +2803,10 @@ test("real Maestro v3 coordinator publishes and replays a new statusless Plan Se
       approvedAt: "2026-08-12T02:00:00.000Z",
     };
     const expectedRequestId = `req_plan_publish_${createHash("sha256").update(options.handoffKey).digest("hex").slice(0, 32)}`;
-    const deterministicSessionId = `plan-${createHash("sha256").update(expectedRequestId).digest("hex").slice(0, 12)}`;
 
     assert.equal(await coordinator.selectMode(), "session-v3");
     assert.equal(await coordinator.supportsNewPlanSession(), true);
-    // v3 workspaces carry no state.json: open the deterministic Plan Session
-    // through the coordinator and bind it on the bridge so publishPlanV3 can
-    // resolve the orchestration revision for its chain insert.
-    const preOpenArgv = ["session", "open", options.intent!, "--id", deterministicSessionId];
-    const preOpen = await coordinator.exec(preOpenArgv, classifyRunControlArgv(preOpenArgv), "pi-real-v3-plan");
-    assert.equal(preOpen.command.exitCode, 0);
-    assert.equal(JSON.parse(preOpen.command.stdout).operation, "session-open");
-    await bridge.refreshSession(deterministicSessionId);
+
     await assert.rejects(
       coordinator.publishPlan(options, { hostSessionId: "pi-real-v3-plan" }),
       (error: unknown) => {
@@ -2786,16 +2824,21 @@ test("real Maestro v3 coordinator publishes and replays a new statusless Plan Se
     assert.equal(recoveredEnvelope.operation, "plan-publish");
     assert.equal(recoveredEnvelope.ok, true);
     const sessionId = recoveredEnvelope.result.session_id as string;
-    assert.match(sessionId, /^plan-[a-f0-9]{12}$/);
     assert.equal(recoveredEnvelope.result.request_id, expectedRequestId);
     assert.equal(
       recoveredEnvelope.result.source_checksum,
       `sha256:${createHash("sha256").update(source, "utf8").digest("hex")}`,
     );
-    assert.equal(recoveredEnvelope.result.run_id, `plan-${sessionId}-1`);
-    assert.equal(recoveredEnvelope.result.artifact_id, `plan:${sessionId}:1`);
+    // v3 core produces a real sealed artifact: run_id and artifact_id are
+    // canonical identities, not synthetic plan:<session>:<rev> strings.
+    assert.equal(typeof recoveredEnvelope.result.run_id, "string");
+    assert.match(recoveredEnvelope.result.run_id, /^run-/);
+    assert.equal(typeof recoveredEnvelope.result.artifact_id, "string");
+    assert.doesNotMatch(recoveredEnvelope.result.artifact_id, /^plan:/);
     assert.equal(replayEnvelope.ok, true);
     assert.equal(replayEnvelope.result.session_id, sessionId);
+    assert.equal(replayEnvelope.result.run_id, recoveredEnvelope.result.run_id);
+    assert.equal(replayEnvelope.result.artifact_id, recoveredEnvelope.result.artifact_id);
 
     const sessionsRoot = join(root, ".workflow", "sessions");
     const sessionDirectories = (await readdir(sessionsRoot, { withFileTypes: true }))
@@ -2807,23 +2850,30 @@ test("real Maestro v3 coordinator publishes and replays a new statusless Plan Se
     ) as Record<string, any>;
     assert.equal(recoveredIdentity.schema_version, "session/3.0");
     assert.equal(recoveredIdentity.session_id, sessionId);
-    const recoveredRevision = Number(recoveredIdentity.orchestration_revision);
-    const chainSteps = recoveredIdentity.chain as Array<{ step_id: string }>;
-    assert.equal(chainSteps.some((step) => step.step_id === "plan-1"), true, "the plan chain step is inserted");
+    const chainSteps = recoveredIdentity.chain as Array<{ command: string; status: string }>;
+    assert.equal(chainSteps.some((step) => step.command === "plan-publish"), true, "the plan-publish chain step exists");
+    assert.equal(chainSteps.every((step) => step.status === "completed"), true, "chain step is completed");
 
-    const planFile = join(root, ".workflow", "plans", `${sessionId}-1.md`);
-    assert.equal(await readFile(planFile, "utf8"), source);
+    // The sealed plan/1.0 artifact is in the Session Artifact Registry under
+    // the current-plan alias (no .workflow/plans/ file is written by the v3 path).
+    const artifacts = JSON.parse(
+      await readFile(join(sessionDir, "artifacts.json"), "utf8"),
+    ) as { artifacts: Record<string, { status: string; kind: string; schema_version?: string }>; aliases: Record<string, string> };
+    assert.equal(artifacts.aliases["current-plan"], recoveredEnvelope.result.artifact_id);
+    const artifact = artifacts.artifacts[recoveredEnvelope.result.artifact_id];
+    assert.equal(artifact.status, "sealed");
+    assert.equal(artifact.kind, "plan");
+    assert.equal(artifact.schema_version, "plan/1.0");
 
     const replayIdentity = JSON.parse(
       await readFile(join(sessionDir, "session.json"), "utf8"),
     ) as Record<string, any>;
     assert.equal(replayIdentity.session_id, sessionId, "replay does not recreate the Session");
     assert.equal(
-      Number(replayIdentity.orchestration_revision) > 1,
+      Number(replayIdentity.orchestration_revision) >= Number(recoveredIdentity.orchestration_revision),
       true,
       "replay does not reset the orchestration revision",
     );
-    assert.equal(Number(replayIdentity.orchestration_revision) >= recoveredRevision, true);
   } finally {
     await coordinator.release().catch(() => {});
     await rm(root, { recursive: true, force: true });
@@ -2881,25 +2931,28 @@ test("real Maestro v3 coordinator publishes into an existing Session and surface
     assert.equal(firstEnvelope.operation, "plan-publish");
     assert.equal(firstEnvelope.ok, true);
     assert.equal(firstEnvelope.result.session_id, "real-plan-current");
-    const planFile = join(root, ".workflow", "plans", "real-plan-current-1.md");
-    assert.equal(await readFile(planFile, "utf8"), source);
+    // v3 core seals a real plan/1.0 artifact under the current-plan alias.
+    assert.match(firstEnvelope.result.run_id, /^run-/);
+    assert.doesNotMatch(firstEnvelope.result.artifact_id, /^plan:/);
+    const sessionDir = join(root, ".workflow", "sessions", "real-plan-current");
+    const artifacts = JSON.parse(
+      await readFile(join(sessionDir, "artifacts.json"), "utf8"),
+    ) as { artifacts: Record<string, { status: string; kind: string }>; aliases: Record<string, string> };
+    assert.equal(artifacts.aliases["current-plan"], firstEnvelope.result.artifact_id);
+    assert.equal(artifacts.artifacts[firstEnvelope.result.artifact_id].status, "sealed");
+    assert.equal(artifacts.artifacts[firstEnvelope.result.artifact_id].kind, "plan");
 
-    // Replay into the same Session: no new Session directory is created.
+    // Replay into the same Session: no new Session directory is created, and
+    // the same run_id / artifact_id are returned.
     const replay = await coordinator.publishPlan(publishOptions, { hostSessionId: host });
     const replayEnvelope = JSON.parse(replay.command.stdout) as Record<string, any>;
     assert.equal(replayEnvelope.ok, true);
+    assert.equal(replayEnvelope.result.run_id, firstEnvelope.result.run_id);
+    assert.equal(replayEnvelope.result.artifact_id, firstEnvelope.result.artifact_id);
     const sessionsRoot = join(root, ".workflow", "sessions");
     const sessionDirectories = (await readdir(sessionsRoot, { withFileTypes: true }))
       .filter((entry) => entry.isDirectory() && entry.name !== ".backups");
     assert.deepEqual(sessionDirectories.map((entry) => entry.name), ["real-plan-current"]);
-
-    // run next allocates the plan chain Run.
-    const nextArgv = ["run", "next"];
-    const next = await coordinator.exec(nextArgv, classifyRunControlArgv(nextArgv), host);
-    assert.equal(next.command.exitCode, 0);
-    const nextEnvelope = JSON.parse(next.command.stdout) as Record<string, any>;
-    assert.equal(nextEnvelope.operation, "next");
-    assert.equal(typeof nextEnvelope.result.run_id, "string");
 
     // Mutate authority through the raw shell so the coordinator's cached
     // orchestration revision goes stale, then verify a coordinator chain
@@ -3122,16 +3175,23 @@ test("session-v3 exec injects participant/actor/request-id/reason/json and expec
     assert.equal(await coordinator.selectMode(), "session-v3");
     assert.equal(coordinator.mode(), "session-v3");
 
+    const toolCallId = "run-control:0#2e91423eb01d4f4b94281705e9d0687a";
+    const expectedToolRequestId = `req_pi_tool_${createHash("sha256")
+      .update(`pi-run-control-tool\0${toolCallId}`, "utf8")
+      .digest("hex")
+      .slice(0, 32)}`;
     const open = await coordinator.exec(
       ["session", "open", "Complete integration", "--id", "session-2"],
       classifyRunControlArgv(["session", "open"]),
       "pi-v3",
+      toolCallId,
     );
     assert.equal(open.command.exitCode, 0);
     const openCall = calls.find((call) => call[0] === "exec" && call[1] === "session" && call[2] === "open")!;
     assert.equal(flagValue(openCall, "--participant"), "pi-v3");
     assert.equal(flagValue(openCall, "--actor"), "pi-v3");
-    assert.ok(flagValue(openCall, "--request-id"));
+    assert.equal(flagValue(openCall, "--request-id"), expectedToolRequestId);
+    assert.doesNotMatch(flagValue(openCall, "--request-id")!, /[:#]/);
     assert.equal(flagValue(openCall, "--reason"), "Pi run-control v3 mutation");
     assert.ok(openCall.includes("--json"));
     assert.equal(openCall.some((argument) => argument.startsWith("--expected-")), false, "open has no CAS expected revision");

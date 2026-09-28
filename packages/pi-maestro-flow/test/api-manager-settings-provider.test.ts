@@ -11,20 +11,24 @@ interface Harness {
   provider: ReturnType<typeof createApiManagerSettingsProvider>;
   modelsPath: string;
   settingsPath: string;
+  defaultsPath: string;
   context: SettingsContextV1;
 }
 
-function harness(initialModels: Record<string, unknown> = {}, initialSettings: Record<string, unknown> = {}): Harness {
+function harness(initialModels: Record<string, unknown> = {}, initialSettings: Record<string, unknown> = {}, initialDefaults: Record<string, unknown> | null = null): Harness {
   const directory = mkdtempSync(join(tmpdir(), "api-settings-e2e-"));
   const modelsPath = join(directory, "models.json");
   const settingsPath = join(directory, "settings.json");
+  const defaultsPath = join(directory, "api-manager.json");
   writeFileSync(modelsPath, JSON.stringify(initialModels, null, 2));
   writeFileSync(settingsPath, JSON.stringify(initialSettings, null, 2));
+  if (initialDefaults !== null) writeFileSync(defaultsPath, JSON.stringify(initialDefaults, null, 2));
   const provider = createApiManagerSettingsProvider({
     getModelsPath: () => modelsPath,
     getSettingsPath: () => settingsPath,
+    getDefaultsPath: () => defaultsPath,
   });
-  return { provider, modelsPath, settingsPath, context: { cwd: "/project", locale: "en" } };
+  return { provider, modelsPath, settingsPath, defaultsPath, context: { cwd: "/project", locale: "en" } };
 }
 
 test("api manager read surfaces providers with a masked apiKey placeholder", async () => {
@@ -412,6 +416,32 @@ test("api manager commit expands an agent header preset into headers", async () 
   assert.equal(written.headers["X-Stainless-Lang"], "js");
 });
 
+test("api manager commit expands the official OpenCode request headers preset", async () => {
+  const { provider, modelsPath, context } = harness({
+    providers: { "opencode-go": { baseUrl: "https://opencode.ai/zen/go/v1", api: "openai-completions", models: [{ id: "deepseek-v4-flash" }] } },
+  });
+  const transactionId = "tx-opencode-headers";
+  await provider.prepare!({
+    context, transactionId,
+    changes: [{
+      operation: "set", key: "api.providers", scope: "global",
+      value: [
+        { id: "opencode-go", baseUrl: "https://opencode.ai/zen/go/v1", api: "openai-completions", enabled: true, headerPreset: "opencode", models: [{ id: "deepseek-v4-flash" }] },
+      ],
+    }],
+  });
+  await provider.commit!({ context, transactionId, prepareToken: transactionId });
+  const written = (JSON.parse(readFileSync(modelsPath, "utf8")) as { providers: Record<string, any> }).providers["opencode-go"];
+  assert.equal(written.headerPreset, "opencode");
+  assert.deepEqual(written.headers, {
+    "User-Agent": "opencode/1.15.3",
+    "x-opencode-client": "cli",
+    "x-opencode-session": "ses_01JQXYZ3K7MN0RSTUVWXYZabcd",
+    "x-opencode-request": "msg_01JQXYZ3K7MN0RSTUVWXYZefgh",
+    "x-opencode-project": "global",
+  }, "OpenCode receives its official static request headers");
+});
+
 test("api manager commit keeps hand-edited headers when no preset is chosen", async () => {
   const { provider, modelsPath, context } = harness({
     providers: { "p": { baseUrl: "https://p/v1", api: "openai-completions", headers: { "X-Keep": "yes" }, models: [{ id: "m1" }] } },
@@ -447,13 +477,176 @@ test("api manager validate rejects non-string header values", async () => {
   assert.equal(valid.valid, true);
 });
 
-test("agent header presets cover all sub2api agent identities", () => {
+test("agent header presets cover supported agent identities", () => {
   assert.ok("claude-code" in AGENT_HEADER_PRESETS);
   assert.ok("codex" in AGENT_HEADER_PRESETS);
   assert.ok("grok" in AGENT_HEADER_PRESETS);
   assert.ok("antigravity" in AGENT_HEADER_PRESETS);
+  assert.ok("opencode" in AGENT_HEADER_PRESETS);
+  assert.deepEqual(AGENT_HEADER_PRESETS.opencode, {
+    "User-Agent": "opencode/1.15.3",
+    "x-opencode-client": "cli",
+    "x-opencode-session": "ses_01JQXYZ3K7MN0RSTUVWXYZabcd",
+    "x-opencode-request": "msg_01JQXYZ3K7MN0RSTUVWXYZefgh",
+    "x-opencode-project": "global",
+  });
   assert.match(AGENT_HEADER_PRESETS["claude-code"]["User-Agent"], /^claude-cli\//);
   assert.match(AGENT_HEADER_PRESETS["codex"]["User-Agent"], /^codex-tui\//);
   assert.match(AGENT_HEADER_PRESETS["grok"]["User-Agent"], /^xai-grok-workspace\//);
   assert.match(AGENT_HEADER_PRESETS["antigravity"]["User-Agent"], /^antigravity\//);
+});
+
+// The ChatGPT Codex backend 404s when the originator and the leading User-Agent
+// segment disagree, or when `version` disagrees with the User-Agent version
+// segment or falls below the 0.144.0 floor.
+test("codex header preset keeps originator, User-Agent, and version consistent", () => {
+  const preset = AGENT_HEADER_PRESETS.codex as Record<string, string>;
+  const userAgent = preset["User-Agent"] ?? "";
+  const match = /^(?<originator>[^/\s]+)\/(?<version>[^\s]+) /.exec(userAgent);
+  assert.ok(match?.groups, `unexpected Codex User-Agent shape: ${userAgent}`);
+  assert.equal(preset.originator, match.groups.originator);
+  assert.equal(preset.version, match.groups.version);
+  const [major, minor] = match.groups.version.split(".").map(Number);
+  assert.ok((major ?? 0) > 0 || (minor ?? 0) >= 144, `version below the 0.144.0 floor: ${match.groups.version}`);
+  assert.equal(preset["OpenAI-Beta"], "responses=experimental");
+});
+
+test("api manager commit syncs new custom providers into api-manager.json managedProviders", async () => {
+  const { provider, modelsPath, defaultsPath, context } = harness(
+    { providers: {} },
+    { retry: {} },
+    { version: 1, modelDefaults: {} },
+  );
+  const transactionId = "tx-managed";
+  const prepared = await provider.prepare!({
+    context,
+    transactionId,
+    changes: [
+      {
+        operation: "set",
+        key: "api.providers",
+        scope: "global",
+        value: [
+          { id: "new-vendor", baseUrl: "https://n.example.com/v1", api: "anthropic-messages", enabled: true, apiKey: "sk-new" },
+        ],
+      },
+    ],
+    expectedRevisions: [],
+  });
+  assert.equal(prepared.prepared, true);
+  await provider.commit!({ context, transactionId, prepareToken: transactionId });
+
+  const models = JSON.parse(readFileSync(modelsPath, "utf8")) as { providers: Record<string, unknown> };
+  assert.ok(models.providers["new-vendor"], "provider written to models.json");
+  const defaults = JSON.parse(readFileSync(defaultsPath, "utf8")) as { managedProviders?: string[] };
+  assert.ok(defaults.managedProviders?.includes("new-vendor"), "new custom provider synced into api-manager.json managedProviders");
+});
+
+test("api manager commit appends to existing managedProviders without duplicating preset ids", async () => {
+  const { provider, defaultsPath, context } = harness(
+    { providers: { "maestro-openai": { baseUrl: "https://g.example.com/v1", api: "openai-responses", enabled: true, apiKey: "sk" } } },
+    { retry: {} },
+    { version: 1, managedProviders: ["existing-vendor"], modelDefaults: {} },
+  );
+  const transactionId = "tx-managed-2";
+  const prepared = await provider.prepare!({
+    context,
+    transactionId,
+    changes: [
+      {
+        operation: "set",
+        key: "api.providers",
+        scope: "global",
+        value: [
+          { id: "existing-vendor", baseUrl: "https://n.example.com/v1", api: "openai-responses", enabled: true, apiKey: "sk2" },
+        ],
+      },
+    ],
+    expectedRevisions: [],
+  });
+  assert.equal(prepared.prepared, true);
+  await provider.commit!({ context, transactionId, prepareToken: transactionId });
+
+  const defaults = JSON.parse(readFileSync(defaultsPath, "utf8")) as { managedProviders?: string[] };
+  assert.deepEqual(defaults.managedProviders, ["existing-vendor"], "existing managed id kept without duplication");
+});
+
+test("api manager read masks apiKeys and commit preserves plaintext keys", async () => {
+  const { provider, modelsPath, context } = harness({
+    providers: {
+      "multi-key": {
+        baseUrl: "https://gateway.example.com/v1",
+        api: "openai-responses",
+        apiKeys: [
+          { id: "a", key: "sk-a", weight: 2 },
+          { id: "b", key: "sk-b" },
+        ],
+        keyPolicy: "round-robin",
+        activeKeyId: "a",
+        models: [{ id: "gpt-5.6" }],
+      },
+    },
+  });
+  const snapshot = await provider.read({ context });
+  const providers = snapshot.effective.values.find((entry) => entry.key === "api.providers")?.value as Array<Record<string, unknown>>;
+  const multi = providers.find((entry) => entry.id === "multi-key")!;
+  const keys = multi.apiKeys as Array<Record<string, unknown>>;
+  assert.equal(keys[0].key, SETTINGS_SECRET_SET_PLACEHOLDER, "api key pool values are masked on read");
+  assert.equal(keys[0].weight, 2, "key metadata is preserved");
+  assert.equal(multi.keyPolicy, "round-robin");
+  assert.equal(multi.activeKeyId, "a");
+
+  // Simulate a baseUrl-only edit: the editor echoes back the masked pool.
+  const transactionId = "tx-multi-key";
+  const prepared = await provider.prepare!({
+    context,
+    transactionId,
+    changes: [{
+      operation: "set" as const,
+      key: "api.providers",
+      scope: "global" as const,
+      value: [{
+        id: "multi-key",
+        baseUrl: "https://gateway.example.com/v2",
+        api: "openai-responses",
+        enabled: true,
+        apiKey: null,
+        apiKeys: keys,
+        keyPolicy: "round-robin",
+        activeKeyId: "a",
+      }],
+    }],
+  });
+  assert.equal(prepared.prepared, true);
+  await provider.commit!({ context, transactionId, prepareToken: prepared.prepareToken! });
+  const written = JSON.parse(readFileSync(modelsPath, "utf8")) as Record<string, any>;
+  const writtenKeys = written.providers["multi-key"].apiKeys as Array<Record<string, unknown>>;
+  assert.equal(writtenKeys[0].key, "sk-a", "plaintext keys are restored from previous config");
+  assert.equal(writtenKeys[1].key, "sk-b");
+  assert.equal(written.providers["multi-key"].keyPolicy, "round-robin");
+  assert.equal(written.providers["multi-key"].activeKeyId, "a");
+});
+
+test("api manager validate rejects malformed apiKeys", async () => {
+  const { provider, context } = harness({
+    providers: {
+      "multi-key": {
+        baseUrl: "https://gateway.example.com/v1",
+        api: "openai-responses",
+        apiKeys: [{ id: "a", key: "sk-a" }],
+        models: [{ id: "gpt-5.6" }],
+      },
+    },
+  });
+  const invalid = await provider.validate!({
+    context,
+    changes: [{
+      operation: "set" as const,
+      key: "api.providers",
+      scope: "global" as const,
+      value: [{ id: "multi-key", apiKeys: [{ id: "", key: "sk-a" }], keyPolicy: "bogus" }],
+    }],
+  });
+  assert.equal(invalid.valid, false);
+  assert.equal(invalid.issues[0]?.code, "invalid-apiKeys");
 });

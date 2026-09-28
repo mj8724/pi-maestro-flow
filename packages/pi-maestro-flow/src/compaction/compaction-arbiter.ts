@@ -1,6 +1,6 @@
 import type { CompactionThresholdReason } from "./compaction-threshold.ts";
 
-export type CompactionRequestOwner = "mid-turn" | "plan-handoff" | "output-limit";
+export type CompactionRequestOwner = "mid-turn" | "plan-handoff" | "output-limit" | "new-context";
 export type CompactionOwner = CompactionRequestOwner | "native";
 
 /**
@@ -38,15 +38,29 @@ export interface PlanHandoffCompactionTrigger {
   reason: string;
 }
 
+/** Deterministic same-session context reset requested by Todo, Plan confirmation, the tool, or the command. */
+export interface NewContextCompactionTrigger {
+  owner: "new-context";
+  /** Stable scheduler request identity; never reused across session generations. */
+  requestId: number;
+  source: "todo-transition" | "plan-confirm" | "tool" | "command";
+}
+
 export type CompactionTrigger =
   | MidTurnCompactionTrigger
   | OutputLimitCompactionTrigger
-  | PlanHandoffCompactionTrigger;
+  | PlanHandoffCompactionTrigger
+  | NewContextCompactionTrigger;
 
 export function isProviderPressureCompactionTrigger(
   trigger: CompactionTrigger | undefined,
 ): trigger is MidTurnCompactionTrigger & { recovery: "provider-pressure" } {
   return trigger?.owner === "mid-turn" && trigger.recovery === "provider-pressure";
+}
+
+/** Deterministic recovery requests must never fall through to native model summarization. */
+export function blocksNativeCompactionFallback(trigger: CompactionTrigger | undefined): boolean {
+  return trigger?.owner === "new-context" || isProviderPressureCompactionTrigger(trigger);
 }
 
 export type CompactionOutcome = "success" | "cancel" | "error" | "timeout";
@@ -93,6 +107,7 @@ interface ActiveCompaction {
   id: number;
   owner: CompactionOwner;
   trigger?: CompactionTrigger;
+  started: boolean;
   cleanup?: () => void;
 }
 
@@ -103,8 +118,9 @@ interface ActiveCompaction {
  * session_before_compact and participate in the same arbitration. The extension
  * may replace their summary through its session_before_compact handler, while
  * the completed-turn threshold policy may cancel a native threshold request to
- * preserve an active transcript. Native starts still win an in-flight race with
- * an extension request.
+ * preserve an active transcript. Native starts still win a race with an
+ * extension request that has only reserved ownership; once compaction starts,
+ * ownership remains fenced until authoritative settlement.
  */
 export class CompactionArbiter {
   private nextId = 0;
@@ -138,7 +154,7 @@ export class CompactionArbiter {
     if (this.active) return undefined;
     if (this.timeoutTombstone()) return undefined;
     const id = ++this.nextId;
-    this.active = { id, owner, trigger };
+    this.active = { id, owner, trigger, started: false };
     return {
       owner,
       operationId: id,
@@ -149,9 +165,10 @@ export class CompactionArbiter {
   }
 
   observeStart(request?: CompactionRequest, signal?: AbortSignal): ObservedCompaction {
-    // Pi-native compaction wins a race with an extension request. This preserves
-    // both native automatic behavior and the built-in manual command semantics.
-    if (!request && this.active && this.active.owner !== "native") {
+    // Pi-native compaction may win only before an extension reservation starts.
+    // Clearing an already-started owner cannot cancel its host operation and
+    // would let two summaries race against the same session snapshot.
+    if (!request && this.active && this.active.owner !== "native" && !this.active.started) {
       this.active.cleanup?.();
       this.active = undefined;
     }
@@ -169,16 +186,18 @@ export class CompactionArbiter {
     }
     if (this.active) {
       const observed = this.active;
-      const allowed = request !== undefined
+      const matchesReservation = request !== undefined
         && observed.owner === request.owner
         && observed.id === request.id;
+      const allowed = matchesReservation && !observed.started;
       // Extension-triggered compactions arrive without a cleanup/timeout.
       // Arm the same bounded deadline as native compactions only after the
-      // matching request starts; a stale/mismatched observation must not
-      // shorten the legitimate lease's lifetime. Abort means the host proved
-      // the compaction dead (cancel, no tombstone); a wall-clock expiry does
-      // not (timeout, tombstone).
-      if (allowed && !observed.cleanup) {
+      // matching request starts; a stale, duplicate, or mismatched observation
+      // must not shorten or share the legitimate lease. Abort means the host
+      // proved the compaction dead (cancel, no tombstone); a wall-clock expiry
+      // does not (timeout, tombstone).
+      if (allowed) {
+        observed.started = true;
         const expire = () => this.finalize(observed.id, "timeout");
         const onAbort = () => this.finalize(observed.id, "cancel");
         const timeout = setTimeout(expire, this.leaseTimeoutMs);
@@ -217,6 +236,7 @@ export class CompactionArbiter {
       this.active = {
         id,
         owner: "native",
+        started: true,
       };
       const timeout = setTimeout(expire, this.leaseTimeoutMs);
       timeout.unref?.();
@@ -262,6 +282,10 @@ export class CompactionArbiter {
     return this.active?.id;
   }
 
+  currentTrigger(): CompactionTrigger | undefined {
+    return this.active?.trigger;
+  }
+
   private finalize(id: number, outcome: CompactionOutcome): boolean {
     if (this.active?.id !== id) return false;
     this.active.cleanup?.();
@@ -292,7 +316,7 @@ function tagCompactionInstructions(request: CompactionRequest, instructions: str
 export function compactionRequestFromInstructions(
   instructions: string | undefined,
 ): CompactionRequest | undefined {
-  const match = instructions?.match(/^\[maestro-compaction-owner:(mid-turn|plan-handoff|output-limit):(\d+)\]/);
+  const match = instructions?.match(/^\[maestro-compaction-owner:(mid-turn|plan-handoff|output-limit|new-context):(\d+)\]/);
   if (!match) return undefined;
   return {
     owner: match[1] as CompactionRequestOwner,

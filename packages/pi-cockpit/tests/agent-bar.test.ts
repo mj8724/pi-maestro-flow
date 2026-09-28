@@ -20,6 +20,8 @@ function stripAnsi(line: string): string {
 	return line.replace(/\x1b\[[0-9;]*m/g, "");
 }
 
+const LOCAL_OWNER = "b".repeat(32);
+
 const row: AgentRow = {
 	correlationId: "c1",
 	agent: "general",
@@ -42,6 +44,20 @@ const endpoints: CockpitEndpoint[] = [{
 	contentRevision: "root-r1",
 	routeSelector: "root",
 	source: "registry",
+	registryEndpoint: {
+		version: 1,
+		id: "root",
+		kind: "root",
+		scope: "local",
+		transport: "local-root",
+		workspaceId: "workspace",
+		ownerId: LOCAL_OWNER,
+		ownerNonce: "c".repeat(32),
+		status: "running",
+		capabilities: [],
+		ordinal: 0,
+		contentRevision: "root-r1",
+	},
 }, {
 	id: "agent",
 	logicalKey: "agent:c1",
@@ -65,10 +81,10 @@ test("Agent Bar renders chips with the selected session highlighted and per-chip
 		mainRunning: true,
 		now: 10_000,
 	});
-	assert.match(stripAnsi(line), /@main/);
+	assert.match(stripAnsi(line), new RegExp(`@main·${LOCAL_OWNER.slice(0, 6)}`));
 	assert.match(stripAnsi(line), /@builder/);
 	// The selected (root) chip is highlighted with the ▸ marker.
-	assert.match(stripAnsi(line), /▸ @main/);
+	assert.match(stripAnsi(line), new RegExp(`▸ @main·${LOCAL_OWNER.slice(0, 6)}`));
 	// Unread stays as a per-chip badge, not a summary line.
 	assert.match(stripAnsi(line), /•1/);
 	// The removed right-edge summary (● @label · status · ctx N%) stays gone.
@@ -160,13 +176,13 @@ test("Agent Bar pans so every selection stays visible and highlighted at a fixed
 	}
 });
 
-test("Agent Bar renders every chip without markers at the exact-fit width", () => {
+test("Agent Bar renders every chip without markers when content plus the reserved column fits", () => {
 	const state = new SessionUiState();
 	state.reconcile("agent", endpoints, "root");
 	state.select("agent");
 	const wide = renderAgentBar(endpoints, state, 200, theme as Theme, { now: 10_000 })[0];
 	const exact = visibleWidth(wide);
-	const plain = stripAnsi(renderAgentBar(endpoints, state, exact, theme as Theme, { now: 10_000 })[0]);
+	const plain = stripAnsi(renderAgentBar(endpoints, state, exact + 1, theme as Theme, { now: 10_000 })[0]);
 	assert.match(plain, /▸ @builder/);
 	assert.match(plain, /@main/);
 	assert.doesNotMatch(plain, /◀|▶/);
@@ -193,20 +209,37 @@ test("Agent Bar is safe at widths 1 through 120 and never exceeds the width", ()
 	for (let width = 1; width <= 120; width++) {
 		state.select("agent7");
 		const [line] = renderAgentBar(many, state, width, theme as Theme, { now: 10_000 });
-		assert.ok(visibleWidth(line) <= width, `width ${width}: ${visibleWidth(line)}`);
+		const liveWidth = Math.max(1, width - 1);
+		assert.ok(visibleWidth(line) <= liveWidth, `width ${width}: ${visibleWidth(line)} > ${liveWidth}`);
 	}
 });
 
-test("Agent Bar shows the Alt+R list hint only when the surface is not covered by an overlay", () => {
+test("Agent Bar shows the concise Alt+R Agent hint only when the surface is not covered by an overlay", () => {
 	const state = new SessionUiState();
 	state.reconcile("agent", endpoints, "root");
 	const visible = stripAnsi(renderAgentBar(endpoints, state, 80, theme as Theme, {
 		now: 10_000,
-		shortcutHint: `${altKey("R")} list`,
+		shortcutHint: `${altKey("R")} Agent`,
 	})[0]);
 	const hidden = stripAnsi(renderAgentBar(endpoints, state, 80, theme as Theme, { now: 10_000 })[0]);
-	assert.match(visible, new RegExp(`${altRe("R")} list$`));
+	assert.match(visible, new RegExp(`${altRe("R")} Agent$`));
+	assert.equal(visibleWidth(visible), 79, "the live bar reserves the terminal's final column");
 	assert.doesNotMatch(hidden, new RegExp(`${altRe("R")}`));
+});
+
+test("Agent Bar renders the /artifact replacement hint in the requested accent color", () => {
+	const state = new SessionUiState();
+	state.reconcile("agent", endpoints, "root");
+	const taggedTheme: Pick<Theme, "fg" | "bold"> = {
+		fg: (color, text) => `<${color}>${text}</${color}>`,
+		bold: (text) => text,
+	};
+	const line = renderAgentBar(endpoints, state, 100, taggedTheme as Theme, {
+		now: 10_000,
+		shortcutHint: { text: "/artifact", color: "accent" },
+	})[0]!;
+	assert.match(line, /<accent>\/artifact<\/accent>$/);
+	assert.doesNotMatch(line, new RegExp(`${altRe("R")} list`));
 });
 
 test("Agent Bar appends the live tool to a running agent chip", () => {
@@ -241,10 +274,22 @@ test("Agent Bar does not show a tool suffix on a sleeping agent", () => {
 	assert.doesNotMatch(plain, /· bash/);
 });
 
-test("Agent Bar marks stalled chips with a leading error bang", () => {
-	// stalled: derived from a stale lastActivityAt, no terminal outcome yet.
+test("Agent Bar marks canonically stalled chips with a leading error bang", () => {
 	const stalled = endpoints.map((endpoint) => endpoint.kind === "agent"
-		? { ...endpoint, agentRow: { ...row, status: "running" as const, lastActivityAt: -30_000 } }
+		? {
+			...endpoint,
+			agentRow: {
+				...row,
+				status: "running" as const,
+				runtime: {
+					lifecycle: "running" as const,
+					health: "stalled" as const,
+					activity: "running" as const,
+					toolActivity: "active" as const,
+					resultReady: false,
+				},
+			},
+		}
 		: endpoint);
 	const state = new SessionUiState();
 	state.reconcile("agent", stalled, "root");
@@ -361,6 +406,45 @@ test("Agent Bar appends selected-session tool/token metrics when width allows", 
 	const plain = stripAnsi(renderAgentBar(withMetrics, state, 120, theme as Theme, { now: 10_000 })[0]);
 	assert.match(plain, /3 .*tools|3 .*工具/);
 	assert.match(plain, /1\.2k/);
+});
+
+test("Agent Bar preserves status, active tool, and metrics for a read-only external chip", () => {
+	const external: CockpitEndpoint = {
+		id: "external",
+		logicalKey: "external:ssh-gateway:remote-1",
+		kind: "agent",
+		label: "remote-builder",
+		ordinal: 1,
+		status: "running",
+		contentRevision: "external-r1",
+		routeSelector: "",
+		source: "external",
+		readOnly: true,
+		externalAgent: {
+			version: 1,
+			source: "ssh-gateway",
+			sessionId: "session",
+			id: "remote-1",
+			label: "remote-builder",
+			status: "stalled",
+			activeTool: "bash",
+			activeToolArgs: "command=git status",
+			metrics: { toolCount: 4, tokens: 2_500 },
+			updatedAt: 1,
+		},
+	};
+	const projected = [endpoints[0]!, external];
+	const state = new SessionUiState();
+	state.reconcile("agent", projected, "external");
+	const plain = stripAnsi(renderAgentBar(projected, state, 160, theme as Theme, { now: 10_000 })[0]);
+	assert.match(plain, /!▸ @remote-builder/);
+	assert.doesNotMatch(plain, /command=git status/, "stalled agents do not advertise a live tool");
+	assert.match(plain, /4 .*tools|4 .*工具/);
+	assert.match(plain, /2\.5k/);
+
+	const running = [{ ...external, externalAgent: { ...external.externalAgent!, status: "running" as const } }];
+	state.reconcile("agent", running, "external");
+	assert.match(stripAnsi(renderAgentBar(running, state, 160, theme as Theme, { now: 10_000 })[0]), /@remote-builder · bash command=git status/);
 });
 
 test("Agent Bar drops the metrics summary before the chips when width is tight", () => {

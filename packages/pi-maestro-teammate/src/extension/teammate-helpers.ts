@@ -7,6 +7,8 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { logDiagnosticError, logDiagnosticWarn } from "../shared/diagnostic-log.ts";
+
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
@@ -37,23 +39,8 @@ import {
   MONITOR_STATUS_KEY,
   MONITOR_DEFAULT_TIMEOUT_MS,
   MONITOR_DEFAULT_LINES,
-  createEngineState,
-  startEngine,
-  stopEngine,
-  addBinding,
-  removeBinding,
-  clearBindings,
-  formatEngineStatusBar,
-  buildAutoAnalysisPrompt,
-  buildCustomAnalysisPrompt,
-  parseAnalysisResult,
-  ENGINE_TICK_MS,
   type MonitorTargetSnapshot,
   type MonitorParams,
-  type MonitorEngineState,
-  type MonitorSupervisionMode,
-  type EngineAgentInfo,
-  type AnalysisResult,
 } from "./monitor.ts";
 import {
   createWorkspacePeerCommandConsumer,
@@ -131,7 +118,6 @@ import {
   type DecodedInputToken,
 } from "../tui/input-text.ts";
 import { showModelMappingOverlay } from "../tui/model-mapping-overlay.ts";
-import { showMonitorOverlay, type MonitorSessionRow } from "../tui/monitor-overlay.ts";
 import type {
   Details,
   TeammateState,
@@ -145,6 +131,7 @@ import type {
   AgentStatus,
   AgentTerminalStatus,
   MessageEnvelope,
+  SessionProjectionIdentity,
   SettledAgentRecord,
   SingleResult,
   StructuredResult,
@@ -202,7 +189,7 @@ import {
   schedulePermissionRequestAudit,
   type PermissionAuditSource,
 } from "../runs/shared/permission-audit.ts";
-import { setQuietMode } from "../quiet-state.ts";
+import { setQuietMode } from "pi-maestro-settings-core/ui";
 import { type ReplyTarget } from "../shared/routing.ts";
 
 import {
@@ -592,7 +579,8 @@ export function buildWatchOutput(target: WatchTarget, lineCount: number): string
     const activity = projectAgentActivity(agent);
     const output = [
       `[${agent.agent}/${label}] id=${agent.correlationId.slice(0, 8)} | ${activity}${agent.phase ? `/${agent.phase}` : ""} | up ${uptime}s | idle ${idle}s | log ${agent.outputLog.length} | inbox ${agent.inbox.length}`,
-      "---",
+      ...(agent.task ? ["--- task ---", ...agent.task.split("\n").slice(0, lineCount)] : []),
+      "--- activity ---",
       ...log,
     ];
     if (agent.resolvedModel || agent.requestedModel) {
@@ -1022,9 +1010,11 @@ export function emitComplete(
   wakeable?: boolean,
   cancelled?: boolean,
   structuredResults?: StructuredResult[],
+  projection?: SessionProjectionIdentity,
 ): void {
   pi.events.emit(TEAMMATE_COMPLETE_EVENT, {
     ...(id ? { id } : {}),
+    ...(projection ? { projection } : {}),
     agent, correlationId, exitCode, durationMs,
     ...(wakeable !== undefined ? { wakeable } : {}),
     ...(cancelled !== undefined ? { cancelled } : {}),
@@ -1061,14 +1051,14 @@ export function safeSendMessage(
       // but nothing came back" case that misreads as a hang. The completion
       // event already fired and state is settled, so this is observability,
       // not a delivery retry.
-      console.warn(
+      logDiagnosticWarn(
         "[pi-maestro-teammate] deferred completion notification dropped: the extension "
         + "ctx became stale (session switched/reloaded). The result is settled and "
         + "inspectable via observe; it will not arrive as a new turn.",
       );
       return false;
     }
-    console.error("[pi-maestro-teammate] deferred sendMessage failed:", error);
+    logDiagnosticError("[pi-maestro-teammate] deferred sendMessage failed:", error);
     return false;
   }
 }
@@ -1086,6 +1076,7 @@ export function deliverTeammateCompleteNotification(options: {
   parentCid?: string;
   parentSessionId?: string;
   sessionGeneration?: number;
+  parentRuntimeGeneration?: number;
 }): boolean {
   const {
     pi,
@@ -1095,6 +1086,7 @@ export function deliverTeammateCompleteNotification(options: {
     parentCid,
     parentSessionId,
     sessionGeneration,
+    parentRuntimeGeneration,
   } = options;
 
   if (replyTarget === "main" || !parentCid) {
@@ -1104,6 +1096,8 @@ export function deliverTeammateCompleteNotification(options: {
   const parentAgent = state.activeRuns.get(parentCid);
   if (parentSessionId
     && parentAgent?.sessionId === parentSessionId
+    && (parentRuntimeGeneration === undefined
+      || parentAgent.runtimeGeneration === parentRuntimeGeneration)
     && parentAgent.sendControl
     && parentAgent.status !== "completed"
     && parentAgent.status !== "failed"
@@ -1112,11 +1106,60 @@ export function deliverTeammateCompleteNotification(options: {
       type: "teammate_complete_delivery",
       correlationId: parentCid,
       generation: sessionGeneration ?? 0,
+      runtimeGeneration: parentRuntimeGeneration ?? parentAgent.runtimeGeneration ?? 0,
       sessionId: parentSessionId,
       envelope,
     });
   }
   return false;
+}
+
+export function trackAgentSettlement<T>(
+  state: TeammateState,
+  settlement: Promise<T>,
+): Promise<T> {
+  const tracked = settlement as Promise<unknown>;
+  (state.dispatchSettlements ??= new Set()).add(tracked);
+  void tracked.finally(() => {
+    state.dispatchSettlements?.delete(tracked);
+    if (state.dispatchSettlements?.size === 0) state.dispatchSettlements = undefined;
+  }).catch(() => undefined);
+  return settlement;
+}
+
+export async function drainAgentSettlements(state: TeammateState): Promise<void> {
+  while ((state.dispatchSettlements?.size ?? 0) > 0) {
+    await Promise.allSettled([...state.dispatchSettlements!]);
+  }
+}
+
+export interface DurableFailureFallbackOptions {
+  publishDurableFailure(): Promise<boolean>;
+  ownsDispatchGeneration(): boolean;
+  fallback(): void;
+  onDurabilityError?(error: unknown): void;
+}
+
+/**
+ * Resolves a durable failure publication without letting either continuation
+ * escape the session fence captured by the dispatch. The isolated rejection
+ * path is intentional: an exception from fallback itself must not enter a
+ * branch that invokes the same fallback a second time.
+ */
+export async function deliverDurableFailureWithFallback(
+  options: DurableFailureFallbackOptions,
+): Promise<void> {
+  let durable: boolean;
+  try {
+    durable = await options.publishDurableFailure();
+  } catch (error) {
+    if (!options.ownsDispatchGeneration()) return;
+    options.onDurabilityError?.(error);
+    options.fallback();
+    return;
+  }
+  if (!options.ownsDispatchGeneration()) return;
+  if (!durable) options.fallback();
 }
 
 export function notifyBackgroundFailure(
@@ -1126,6 +1169,7 @@ export function notifyBackgroundFailure(
   correlationId: string,
   error: unknown,
   state?: TeammateState,
+  projection?: SessionProjectionIdentity,
 ): void {
   const message =
     `Background teammate failed (agent=${agent}, correlationId=${correlationId}, phase=background-promise): `
@@ -1137,6 +1181,10 @@ export function notifyBackgroundFailure(
     correlationId,
     1,
     0,
+    undefined,
+    undefined,
+    undefined,
+    projection,
   );
   const delivered = safeSendMessage(
     pi,
@@ -1174,13 +1222,18 @@ export function recordChildReclamationOutcome(
   correlationId: string,
   outcome: ChildReclamationOutcome,
 ): void {
-  if (outcome.status === "reclaimed") return;
-  const diagnostic =
-    `Child process reclamation ended unreaped (correlationId=${correlationId}, `
-    + `forced=${outcome.forced}, reason=${outcome.reason}).`;
+  const treeConfirmationMissing = outcome.status === "reclaimed"
+    && outcome.treeCleanupConfirmed === false;
+  if (outcome.status === "reclaimed" && !treeConfirmationMissing) return;
+  const diagnostic = outcome.status === "unreaped"
+    ? `Child process reclamation ended unreaped (correlationId=${correlationId}, `
+      + `forced=${outcome.forced}, reason=${outcome.reason}).`
+    : `Child process exited before Windows tree cleanup confirmation `
+      + `(correlationId=${correlationId}, forced=${outcome.forced}).`;
   const agent = state.activeRuns.get(correlationId);
   if (agent) {
-    agent.outputLog.push(`[${new Date().toISOString().slice(11, 19)}] ! ${diagnostic}`);
+    const marker = outcome.status === "unreaped" ? "!" : "~";
+    agent.outputLog.push(`[${new Date().toISOString().slice(11, 19)}] ${marker} ${diagnostic}`);
     agent.lastActivityAt = Date.now();
     trimAgentBuffers(agent);
   }
@@ -1191,7 +1244,9 @@ export function recordChildReclamationOutcome(
       AGENT_BUFFER_LIMITS.lastResultBytes,
     );
   }
-  console.error(`[pi-maestro-teammate] ${diagnostic}`);
+  if (outcome.status === "unreaped") {
+    logDiagnosticError(`[pi-maestro-teammate] ${diagnostic}`);
+  }
 }
 
 export function retireAgent(
@@ -1360,6 +1415,7 @@ export function reclaimResultReadyAgents(
   state: TeammateState,
   pi?: ExtensionAPI,
   now = Date.now(),
+  projection: SessionProjectionIdentity | undefined = currentSessionProjectionIdentity(state),
 ): string[] {
   const reclaimed: string[] = [];
   for (const [correlationId, agent] of [...state.activeRuns]) {
@@ -1383,6 +1439,9 @@ export function reclaimResultReadyAgents(
         0,
         Math.max(0, now - agent.startedAt),
         true,
+        undefined,
+        undefined,
+        projection,
       );
     }
     reclaimed.push(correlationId);
@@ -1637,6 +1696,52 @@ export function resolveLocalAgentSenderContext(
 /** How many settled agents stay recallable after leaving `activeRuns`. */
 export const SETTLED_AGENT_MEMO_LIMIT = 32;
 
+export function currentSessionProjectionIdentity(
+  state: TeammateState,
+): SessionProjectionIdentity | undefined {
+  if (state.settlementOwner) return { ...state.settlementOwner };
+  if (!state.currentWorkspaceId || !state.currentSessionId || !state.currentSourceId
+    || !Number.isSafeInteger(state.sessionGeneration) || (state.sessionGeneration ?? 0) < 1) return undefined;
+  return {
+    workspaceId: state.currentWorkspaceId,
+    sessionId: state.currentSessionId,
+    sourceId: state.currentSourceId,
+    generation: state.sessionGeneration!,
+  };
+}
+
+export function settledAgentBelongsToCurrentSession(
+  state: TeammateState,
+  record: SettledAgentRecord,
+): boolean {
+  const owner = currentSessionProjectionIdentity(state);
+  if (!owner) return true;
+  return record.workspaceId === owner.workspaceId
+    && record.sessionId === owner.sessionId
+    && record.sourceId === owner.sourceId
+    && record.sessionGeneration === owner.generation;
+}
+
+/** Rebind exact resume history and discard every record owned by another session/source. */
+export function reconcileSettledAgentsForSession(
+  state: TeammateState,
+  options: { preserveExact: boolean },
+): void {
+  const memo = state.recentlySettled;
+  const owner = currentSessionProjectionIdentity(state);
+  if (!memo || !owner) return;
+  for (const [correlationId, record] of memo) {
+    const exact = record.workspaceId === owner.workspaceId
+      && record.sessionId === owner.sessionId
+      && record.sourceId === owner.sourceId;
+    if (!options.preserveExact || !exact) {
+      memo.delete(correlationId);
+      continue;
+    }
+    record.sessionGeneration = owner.generation;
+  }
+}
+
 export function recordSettledAgent(
   state: TeammateState,
   agent: ActiveAgent,
@@ -1645,13 +1750,23 @@ export function recordSettledAgent(
   const memo = state.recentlySettled ??= new Map<string, SettledAgentRecord>();
   // Re-insert so a repeat settle moves to the back of the eviction order.
   memo.delete(agent.correlationId);
+  const projection = currentSessionProjectionIdentity(state);
   memo.set(agent.correlationId, {
     correlationId: agent.correlationId,
     agent: agent.agent,
+    ...(projection ? {
+      workspaceId: projection.workspaceId,
+      sessionId: projection.sessionId,
+      sourceId: projection.sourceId,
+      sessionGeneration: projection.generation,
+    } : {}),
     ...(agent.name ? { name: agent.name } : {}),
+    ...(agent.task ? { task: agent.task } : {}),
     status,
     settledAt: Date.now(),
     ...(agent.lastResult ? { lastResult: agent.lastResult } : {}),
+    ...(agent.sessionFile ? { sessionFile: agent.sessionFile } : {}),
+    ...(agent.outputLog.length > 0 ? { outputLog: [...agent.outputLog] } : {}),
     ...(agent.structuredOutput !== undefined
       ? { structuredOutput: structuredClone(agent.structuredOutput) }
       : {}),
@@ -1676,9 +1791,10 @@ export function findSettledAgent(
   const value = target.trim().replace(/^@/, "");
   const bare = value.includes("#") ? value.slice(0, value.lastIndexOf("#")) : value;
   const direct = memo.get(value);
-  if (direct) return direct;
+  if (direct && settledAgentBelongsToCurrentSession(state, direct)) return direct;
   let prefixMatch: SettledAgentRecord | undefined;
   for (const record of memo.values()) {
+    if (!settledAgentBelongsToCurrentSession(state, record)) continue;
     if (record.name === bare) return record;
     if (record.correlationId.startsWith(value)) prefixMatch ??= record;
   }
@@ -1726,7 +1842,7 @@ function correctSettledStatus(
 ): void {
   if (waitStatus === "completed") return;
   const record = state.recentlySettled?.get(correlationId);
-  if (!record || record.status !== "completed") return;
+  if (!record || !settledAgentBelongsToCurrentSession(state, record) || record.status !== "completed") return;
   record.status = waitStatus;
 }
 
@@ -2171,6 +2287,10 @@ export function createTeammateDirectChildRequestHandler(
     }
 
     if (event.type === "teammate_proxy_cancel" && typeof event.requestId === "string") {
+      interactionQueue.cancelByRequest(
+        event.requestId,
+        "The requesting teammate cancelled this interaction.",
+      );
       cancelProxyDispatch(state, event.requestId);
       return;
     }
@@ -2225,6 +2345,8 @@ export interface TeammateInteractionQueue {
     ctx: ExtensionContext | null | undefined,
     fallbackCorrelationId?: string,
   ): void;
+  /** Settles one exact request by its child-provided requestId. */
+  cancelByRequest(requestId: string, reason: string): boolean;
   /** Settles every request belonging to a gone agent. Returns how many. */
   cancelForAgent(correlationId: string, reason: string): number;
   /** Requests still waiting for an answer, in flight or queued. */

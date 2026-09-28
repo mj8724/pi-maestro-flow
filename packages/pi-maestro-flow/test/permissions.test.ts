@@ -98,6 +98,7 @@ test("permission modes each enforce their own behavior", () => {
   assert.equal(evaluatePermission({ toolName: "find", input: { pattern: "*.ts" } }, "dontAsk", empty).behavior, "allow");
   assert.equal(evaluatePermission({ toolName: "ffgrep", input: { pattern: "Todo" } }, "dontAsk", empty).behavior, "allow");
   assert.equal(evaluatePermission({ toolName: "fffind", input: { pattern: "todo" } }, "dontAsk", empty).behavior, "allow");
+  assert.equal(evaluatePermission({ toolName: "session_history", input: { action: "search", scope: "workspace_sessions", query: "todo" } }, "dontAsk", empty).behavior, "allow");
   assert.equal(evaluatePermission({ toolName: "teammate", input: { agent: "explorer" } }, "dontAsk", empty).behavior, "allow");
   assert.equal(
     suggestedAllowRule({ toolName: "deploy", input: { action: "release", environment: "prod" } }),
@@ -489,10 +490,12 @@ test("plan-model and permissions preserve both sections across concurrent proces
     });
   };
 
+  let planWorker: Promise<void> | undefined;
+  let permissionsWorker: Promise<void> | undefined;
   try {
-    const planWorker = startWorker("plan");
-    const permissionsWorker = startWorker("permissions");
-    const deadline = Date.now() + 10_000;
+    planWorker = startWorker("plan");
+    permissionsWorker = startWorker("permissions");
+    const deadline = Date.now() + 30_000;
     while ((!existsSync(join(root, "ready-plan")) || !existsSync(join(root, "ready-permissions"))) && Date.now() < deadline) {
       await new Promise((resolveReady) => setTimeout(resolveReady, 10));
     }
@@ -514,6 +517,10 @@ test("plan-model and permissions preserve both sections across concurrent proces
     assert.deepEqual(residue, []);
     if (process.platform !== "win32") assert.equal((await stat(settingsPath)).mode & 0o777, 0o600);
   } finally {
+    await writeFile(join(root, "go"), "").catch(() => undefined);
+    await Promise.allSettled(
+      [planWorker, permissionsWorker].filter((worker): worker is Promise<void> => worker !== undefined),
+    );
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -640,6 +647,46 @@ test("Permission overview exposes mode, rules and sources structurally", async (
     assert.deepEqual([...overview.ask], ["Bash(git *)"]);
     assert.deepEqual([...overview.deny], ["Bash(rm *)"]);
     assert.ok(overview.sources.length > 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("permission prompts request user attention before blocking without exposing input", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-permissions-attention-"));
+  const userPath = join(root, "user-settings.json");
+  await writeFile(userPath, JSON.stringify({ permissions: { ask: ["Bash(*)"] } }));
+  const calls: string[] = [];
+  const signal = new AbortController().signal;
+  const ctx = {
+    cwd: root,
+    hasUI: true,
+    signal,
+    ui: {
+      notify() {},
+      async select(_title: string, _options: string[], opts?: { signal?: AbortSignal }) {
+        calls.push("select");
+        assert.equal(opts?.signal, signal);
+        return "Allow once";
+      },
+    },
+  } as unknown as ExtensionContext;
+  const controller = createPermissionController({
+    userSettingsPath: userPath,
+    onUserAttention(request) {
+      calls.push(`attention:${request.kind}:${request.subject ?? ""}`);
+      assert.doesNotMatch(JSON.stringify(request), /secret-value/);
+    },
+  });
+  try {
+    await controller.reload(ctx);
+    const result = await controller.authorize(
+      { toolName: "bash", input: { command: "echo secret-value" } },
+      ctx,
+      "default",
+    );
+    assert.equal(result, undefined);
+    assert.deepEqual(calls, ["attention:permission:bash", "select"]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

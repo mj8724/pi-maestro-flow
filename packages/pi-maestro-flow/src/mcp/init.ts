@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { McpExtensionState } from "./state.ts";
-import type { ToolMetadata } from "./types.ts";
+import type { ServerDefinition, ToolMetadata } from "./types.ts";
 import { existsSync } from "node:fs";
 import { loadMcpConfig } from "./config.ts";
 import { ConsentManager } from "./consent-manager.ts";
@@ -24,8 +24,14 @@ import { logger } from "./logger.ts";
 import { authenticate, supportsOAuth } from "./mcp-auth-flow.ts";
 import { getMissingConfiguredDirectToolServers } from "./direct-tools.ts";
 import { throwIfAborted } from "./abort.ts";
+import { FabricMcpMountRegistry, type FabricMcpMountRegistryOptions } from "./fabric-mount-registry.ts";
+import { combineMcpSignals, type FabricMcpRouteLease } from "./fabric-route-guard.ts";
 
 const FAILURE_BACKOFF_MS = 60 * 1000;
+
+export interface InitializeMcpOptions {
+  fabricMounts?: Omit<FabricMcpMountRegistryOptions, "manager" | "onHidden">;
+}
 
 export function isTuiMode(ctx: Pick<ExtensionContext, "hasUI">): boolean {
   return ctx.hasUI;
@@ -33,7 +39,8 @@ export function isTuiMode(ctx: Pick<ExtensionContext, "hasUI">): boolean {
 
 export async function initializeMcp(
   pi: ExtensionAPI,
-  ctx: ExtensionContext
+  ctx: ExtensionContext,
+  options: InitializeMcpOptions = {},
 ): Promise<McpExtensionState> {
   const configPath = pi.getFlag("mcp-config") as string | undefined;
   const config = loadMcpConfig(configPath, ctx.cwd, { includeProject: ctx.isProjectTrusted() });
@@ -77,6 +84,17 @@ export async function initializeMcp(
     ui,
     sendMessage: (message, options) => pi.sendMessage(message as unknown as Parameters<typeof pi.sendMessage>[0], options),
   };
+  if (options.fabricMounts !== undefined) {
+    state.fabricMounts = new FabricMcpMountRegistry({
+      ...options.fabricMounts,
+      manager,
+      reservedServerNames: Object.keys(config.mcpServers),
+      onHidden: (serverName) => {
+        state.toolMetadata.delete(serverName);
+        state.failureTracker.delete(serverName);
+      },
+    });
+  }
 
   const serverEntries = Object.entries(config.mcpServers);
   if (serverEntries.length === 0) {
@@ -237,20 +255,45 @@ export async function initializeMcp(
   return state;
 }
 
+export function captureFabricRoute(
+  state: McpExtensionState,
+  serverName: string,
+): FabricMcpRouteLease | undefined {
+  return state.fabricMounts?.capture(serverName);
+}
+
+export function getRuntimeServerDefinition(state: McpExtensionState, serverName: string): ServerDefinition | undefined {
+  return state.config.mcpServers[serverName] ?? state.fabricMounts?.getDefinition(serverName);
+}
+
+export function getRuntimeServerNames(state: McpExtensionState): string[] {
+  return [...new Set([
+    ...Object.keys(state.config.mcpServers),
+    ...(state.fabricMounts?.list().map((mount) => mount.serverName) ?? []),
+  ])];
+}
+
 export function updateServerMetadata(state: McpExtensionState, serverName: string): void {
+  const routeLease = captureFabricRoute(state, serverName);
+  routeLease?.assertCurrent();
   const connection = state.manager.getConnection(serverName);
   if (!connection || connection.status !== "connected") return;
 
-  const definition = state.config.mcpServers[serverName];
+  const definition = getRuntimeServerDefinition(state, serverName);
   if (!definition) return;
 
-  const prefix = state.config.settings?.toolPrefix ?? "server";
+  const prefix = state.fabricMounts?.hasServer(serverName)
+    ? "server"
+    : state.config.settings?.toolPrefix ?? "server";
 
   const { metadata } = buildToolMetadata(connection.tools, connection.resources, definition, serverName, prefix);
+  routeLease?.assertCurrent();
   state.toolMetadata.set(serverName, metadata);
 }
 
 export function updateMetadataCache(state: McpExtensionState, serverName: string): void {
+  const routeLease = captureFabricRoute(state, serverName);
+  if (routeLease !== undefined) return;
   const connection = state.manager.getConnection(serverName);
   if (!connection || connection.status !== "connected") return;
 
@@ -294,7 +337,7 @@ export function flushMetadataCache(state: McpExtensionState): void {
 export function updateStatusBar(state: McpExtensionState): void {
   const ui = state.ui;
   if (!ui) return;
-  const total = Object.keys(state.config.mcpServers).length;
+  const total = getRuntimeServerNames(state).length;
   if (total === 0) {
     ui.setStatus("mcp", undefined);
     return;
@@ -358,6 +401,8 @@ async function tryAutoAuth(state: McpExtensionState, serverName: string): Promis
 }
 
 export async function lazyConnect(state: McpExtensionState, serverName: string, signal?: AbortSignal): Promise<boolean> {
+  const routeLease = captureFabricRoute(state, serverName);
+  const operationSignal = combineMcpSignals(signal, routeLease?.signal);
   const connection = state.manager.getConnection(serverName);
   if (connection?.status === "needs-auth") {
     if (await tryAutoAuth(state, serverName)) {
@@ -367,6 +412,7 @@ export async function lazyConnect(state: McpExtensionState, serverName: string, 
     }
   }
   if (state.manager.getConnection(serverName)?.status === "connected") {
+    routeLease?.assertCurrent();
     updateServerMetadata(state, serverName);
     return true;
   }
@@ -374,18 +420,20 @@ export async function lazyConnect(state: McpExtensionState, serverName: string, 
   const failedAgo = getFailureAgeSeconds(state, serverName);
   if (failedAgo !== null) return false;
 
-  const definition = state.config.mcpServers[serverName];
+  const definition = getRuntimeServerDefinition(state, serverName);
   if (!definition) return false;
 
   try {
     if (state.ui) {
       state.ui.setStatus("mcp", `MCP: connecting to ${serverName}...`);
     }
-    const newConnection = await state.manager.connect(serverName, definition, signal);
+    const newConnection = await state.manager.connect(serverName, definition, operationSignal);
+    if (routeLease !== undefined) await routeLease.validateCurrent();
     if (newConnection.status === "needs-auth") {
       if (await tryAutoAuth(state, serverName)) {
         await state.manager.close(serverName);
-        const retryConnection = await state.manager.connect(serverName, definition, signal);
+        const retryConnection = await state.manager.connect(serverName, definition, operationSignal);
+        if (routeLease !== undefined) await routeLease.validateCurrent();
         if (retryConnection.status === "needs-auth") {
           autoAuthFailed.add(serverName);
           return false;
@@ -404,8 +452,8 @@ export async function lazyConnect(state: McpExtensionState, serverName: string, 
     updateStatusBar(state);
     return true;
   } catch (error) {
-    if (signal?.aborted) {
-      throwIfAborted(signal);
+    if (operationSignal?.aborted) {
+      throwIfAborted(operationSignal);
     }
     state.failureTracker.set(serverName, Date.now());
     const message = error instanceof Error ? error.message : String(error);

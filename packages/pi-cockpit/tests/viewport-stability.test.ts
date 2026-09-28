@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { TUI, type Component, type Terminal } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, TuiAltScreen, TuiMainScreen, type Component, type Terminal, type TUI } from "@earendil-works/pi-tui";
 import { attachViewportStability } from "../src/viewport-stability.ts";
 import { createDynamicTuiReference, createSwitchingDynamicTuiReference } from "./dynamic-tui-reference.ts";
 
@@ -29,11 +29,20 @@ interface TuiInternals {
 	previousLines: string[];
 	previousViewportTop: number;
 	previousHeight: number;
+	previousWidth: number;
+	hardwareCursorRow: number;
+}
+
+function methodOwner(target: object, method: string): object {
+	let owner = Object.getPrototypeOf(target) as object | null;
+	while (owner && !Object.hasOwn(owner, method)) owner = Object.getPrototypeOf(owner) as object | null;
+	assert.ok(owner, `${method} must exist on the renderer prototype chain`);
+	return owner;
 }
 
 function renderHarness(initialLines: string[]) {
 	const terminal = new FakeTerminal();
-	const tui = new TUI(terminal);
+	const tui = new TuiMainScreen(terminal);
 	let lines = [...initialLines];
 	const component: Component = {
 		render: () => [...lines],
@@ -50,8 +59,14 @@ function renderHarness(initialLines: string[]) {
 	};
 }
 
-test("equal-height hidden changes fold into the baseline without host clearing", () => {
-	const h = renderHarness(["zero", "one", "two", "three", "four"]);
+const ANSI_ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/g;
+
+function plainLines(lines: readonly string[]): string[] {
+	return lines.map((line) => line.replace(ANSI_ESCAPE, ""));
+}
+
+test("equal-height hidden Agent Bar changes stay frozen without replaying scrollback", () => {
+	const h = renderHarness(["▸ @main  @builder · teammate •2", "one", "two", "three", "four"]);
 	const patch = attachViewportStability(h.tui);
 	assert.equal(patch.active, true);
 
@@ -60,29 +75,79 @@ test("equal-height hidden changes fold into the baseline without host clearing",
 	assert.equal(h.internals.previousViewportTop, 2);
 	h.terminal.writes.length = 0;
 
-	h.setLines(["ZERO", "ONE", "two", "three", "four"]);
+	h.setLines(["▸ @main  @builder · read path=src •3", "one", "two", "three", "four"]);
 	h.render();
-	assert.equal(h.tui.fullRedraws, 1, "must not enter pi-tui's fullRender(true) branch");
+	assert.equal(h.tui.fullRedraws, 1, "hidden Agent activity must not clear and replay scrollback");
 	assert.equal(h.terminal.writes.some((value) => value.includes("\x1b[3J")), false);
-	assert.ok(h.internals.previousLines[0]?.startsWith("ZERO\x1b[0m"));
-	assert.ok(h.internals.previousLines[1]?.startsWith("ONE\x1b[0m"));
+	assert.equal(h.terminal.writes.some((value) => value.includes("read path=src")), false);
+	assert.ok(h.internals.previousLines[0]?.includes("@builder · teammate •2"), "the diff baseline must match terminal scrollback");
 });
 
-test("visible changes still render differentially after hidden changes are absorbed", () => {
+test("a hidden Agent Bar change does not block a visible differential update", () => {
+	const h = renderHarness(["▸ @main  @builder · teammate •2", "one", "two", "three", "four"]);
+	attachViewportStability(h.tui);
+	h.render();
+	h.terminal.writes.length = 0;
+
+	h.setLines(["▸ @main  @builder · read path=src •3", "one", "two", "three", "FOUR"]);
+	h.render();
+	assert.equal(h.tui.fullRedraws, 1);
+	assert.equal(h.terminal.writes.some((value) => value.includes("\x1b[3J")), false);
+	assert.equal(h.terminal.writes.some((value) => value.includes("read path=src")), false);
+	assert.equal(h.terminal.writes.some((value) => value.includes("FOUR")), true);
+	assert.ok(h.internals.previousLines[0]?.startsWith("▸ @main  @builder · teammate •2\x1b[0m"));
+	assert.ok(h.internals.previousLines[4]?.startsWith("FOUR\x1b[0m"));
+});
+
+test("same-height rows crossing the viewport boundary retain the native canonical redraw", () => {
+	const initial = ["agent one", "agent two", "todo", "editor", "footer"];
+	const shifted = ["agent new", "agent one", "agent two", "editor", "footer"];
+	const h = renderHarness(initial);
+	attachViewportStability(h.tui);
+	h.render();
+	assert.equal(h.internals.previousViewportTop, 2);
+	h.terminal.writes.length = 0;
+
+	h.setLines(shifted);
+	h.render();
+	assert.equal(h.tui.fullRedraws, 2, "a stable row crossing into the viewport requires canonical reflow");
+	assert.equal(h.terminal.writes.some((value) => value.includes("\x1b[3J")), true);
+	assert.deepEqual(plainLines(h.internals.previousLines), shifted);
+});
+
+test("mutable rows interleaved across the viewport boundary retain the native canonical redraw", () => {
+	const initial = ["history", "Todo 1/2", "@main · 9s", "editor", "footer"];
+	const interleaved = ["history", "@main · 10s", "Todo 2/2", "editor", "footer"];
+	const h = renderHarness(initial);
+	attachViewportStability(h.tui);
+	h.render();
+	assert.equal(h.internals.previousViewportTop, 2);
+	h.terminal.writes.length = 0;
+
+	h.setLines(interleaved);
+	h.render();
+	assert.equal(h.tui.fullRedraws, 2, "an ambiguous boundary change must not combine old and new rows");
+	assert.equal(h.terminal.writes.some((value) => value.includes("\x1b[3J")), true);
+	assert.deepEqual(plainLines(h.internals.previousLines), interleaved);
+});
+
+test("changes at the first visible line remain live", () => {
 	const h = renderHarness(["zero", "one", "two", "three", "four"]);
 	attachViewportStability(h.tui);
 	h.render();
 	h.terminal.writes.length = 0;
 
-	h.setLines(["ZERO", "one", "two", "three", "FOUR"]);
+	h.setLines(["ZERO", "ONE", "TWO", "three", "four"]);
 	h.render();
 	assert.equal(h.tui.fullRedraws, 1);
-	assert.equal(h.terminal.writes.length, 1);
-	assert.equal(h.terminal.writes[0].includes("\x1b[3J"), false);
-	assert.match(h.terminal.writes[0], /FOUR/);
+	assert.equal(h.terminal.writes.some((value) => value.includes("\x1b[3J")), false);
+	assert.equal(h.terminal.writes.some((value) => value.includes("TWO")), true);
+	assert.ok(h.internals.previousLines[0]?.startsWith("zero\x1b[0m"));
+	assert.ok(h.internals.previousLines[1]?.startsWith("one\x1b[0m"));
+	assert.ok(h.internals.previousLines[2]?.startsWith("TWO\x1b[0m"));
 });
 
-test("visible Kitty image lines do not block hidden equal-height baseline folding", () => {
+test("a Kitty image at the first visible line does not block hidden scrollback preservation", () => {
 	const image = "\x1b_Ga=T,f=100,r=1,i=1;image\x1b\\";
 	const h = renderHarness(["zero", "one", image, "three", "four"]);
 	attachViewportStability(h.tui);
@@ -92,10 +157,10 @@ test("visible Kitty image lines do not block hidden equal-height baseline foldin
 
 	h.setLines(["ZERO", "ONE", image, "three", "four"]);
 	h.render();
-	assert.equal(h.tui.fullRedraws, 1, "a visible Kitty image must not force host clearing");
+	assert.equal(h.tui.fullRedraws, 1);
 	assert.equal(h.terminal.writes.some((value) => value.includes("\x1b[3J")), false);
-	assert.ok(h.internals.previousLines[0]?.startsWith("ZERO\x1b[0m"));
-	assert.ok(h.internals.previousLines[1]?.startsWith("ONE\x1b[0m"));
+	assert.ok(h.internals.previousLines[0]?.startsWith("zero\x1b[0m"));
+	assert.ok(h.internals.previousLines[1]?.startsWith("one\x1b[0m"));
 	assert.ok(h.internals.previousLines[2]?.includes("\x1b_G"));
 });
 
@@ -109,30 +174,132 @@ test("content height changes retain pi-tui full redraw behavior", () => {
 	h.render();
 	assert.equal(h.tui.fullRedraws, 2);
 	assert.equal(h.terminal.writes.some((value) => value.includes("\x1b[3J")), true);
+	assert.ok(h.internals.previousLines[0]?.startsWith("ZERO\x1b[0m"));
 });
 
-test("terminal height changes leave the old diff baseline untouched", () => {
+test("content shrink retains pi-tui full redraw behavior", () => {
+	const h = renderHarness(["zero", "one", "two", "three", "four", "five"]);
+	attachViewportStability(h.tui);
+	h.render();
+	h.terminal.writes.length = 0;
+
+	h.setLines(["ZERO", "one", "two", "three", "four"]);
+	h.render();
+	assert.equal(h.tui.fullRedraws, 2);
+	assert.equal(h.terminal.writes.some((value) => value.includes("\x1b[3J")), true);
+	assert.ok(h.internals.previousLines[0]?.startsWith("ZERO\x1b[0m"));
+	assert.equal(h.internals.previousLines.length, 5);
+});
+
+test("terminal height changes retain the native canonical redraw", () => {
 	const h = renderHarness(["zero", "one", "two", "three", "four"]);
 	attachViewportStability(h.tui);
 	h.render();
 	assert.equal(h.internals.previousHeight, 3);
-	const oldHiddenLine = h.internals.previousLines[1];
+	h.terminal.writes.length = 0;
 
 	h.terminal.rows = 4;
-	h.internals.applyLineResets(["ZERO", "ONE", "two", "three", "four"]);
-	assert.equal(h.internals.previousLines[1], oldHiddenLine);
+	h.setLines(["ZERO", "ONE", "two", "three", "four"]);
+	h.render();
+	assert.equal(h.tui.fullRedraws, 2);
+	assert.equal(h.terminal.writes.some((value) => value.includes("\x1b[3J")), true);
+	assert.ok(h.internals.previousLines[0]?.startsWith("ZERO\x1b[0m"));
+	assert.ok(h.internals.previousLines[1]?.startsWith("ONE\x1b[0m"));
+});
+
+test("terminal width changes in either direction retain the native canonical redraw", () => {
+	for (const [initialWidth, nextWidth] of [[40, 50], [50, 40]]) {
+		const h = renderHarness(["zero", "one", "two", "three", "four"]);
+		h.terminal.columns = initialWidth;
+		attachViewportStability(h.tui);
+		h.render();
+		assert.equal(h.internals.previousWidth, initialWidth);
+		h.terminal.writes.length = 0;
+
+		h.terminal.columns = nextWidth;
+		h.setLines(["ZERO", "ONE", "two", "three", "four"]);
+		h.render();
+		assert.equal(h.tui.fullRedraws, 2, `${initialWidth} -> ${nextWidth} must use a full redraw`);
+		assert.equal(h.terminal.writes.some((value) => value.includes("\x1b[3J")), true);
+		assert.ok(h.internals.previousLines[0]?.startsWith("ZERO\x1b[0m"));
+		assert.ok(h.internals.previousLines[1]?.startsWith("ONE\x1b[0m"));
+	}
+});
+
+test("capturing overlays repaint visible rows without replaying hidden main-screen churn", () => {
+	const h = renderHarness(["history old", "one", "two", "three", "four"]);
+	attachViewportStability(h.tui);
+	let overlayText = "overlay old";
+	const handle = h.tui.showOverlay({
+		render: () => [overlayText],
+		invalidate: () => undefined,
+	}, { row: 0, col: 0, width: 20 });
+	h.tui.renderNow();
+	assert.equal(h.internals.previousViewportTop, 2);
+	h.terminal.writes.length = 0;
+
+	h.setLines(["history NEW", "ONE", "two", "three", "four"]);
+	overlayText = "overlay NEW";
+	h.tui.renderNow();
+	assert.equal(h.tui.fullRedraws, 1);
+	assert.equal(h.terminal.writes.some((value) => value.includes("\x1b[3J")), false);
+	assert.equal(h.terminal.writes.some((value) => value.includes("overlay NEW")), true);
+	assert.ok(h.internals.previousLines[0]?.startsWith("history old\x1b[0m"));
+	assert.ok(h.internals.previousLines[1]?.startsWith("one\x1b[0m"));
+
+	handle.hide();
+	h.tui.renderNow();
+});
+
+test("cursor positioning stays live while hidden content remains immutable", () => {
+	const h = renderHarness(["history old", "one", "two", "three", `four${CURSOR_MARKER}`]);
+	attachViewportStability(h.tui);
+	h.render();
+	assert.equal(h.internals.hardwareCursorRow, 4);
+	h.terminal.writes.length = 0;
+
+	h.setLines(["history NEW", "ONE", "two", `three${CURSOR_MARKER}`, "four"]);
+	h.render();
+	assert.equal(h.tui.fullRedraws, 1);
+	assert.equal(h.terminal.writes.some((value) => value.includes("\x1b[3J")), false);
+	assert.equal(h.terminal.writes.some((value) => value.includes("\x1b[1A")), true);
+	assert.equal(h.internals.hardwareCursorRow, 3);
+	assert.ok(h.internals.previousLines[0]?.startsWith("history old\x1b[0m"));
 });
 
 test("hidden Kitty image controls stay in the native redraw path", () => {
-	const h = renderHarness(["zero", "one", "two", "three", "four"]);
-	attachViewportStability(h.tui);
-	h.render();
 	const oldImage = "\x1b_Ga=T,f=100,r=2,i=1;old\x1b\\";
 	const newImage = "\x1b_Ga=T,f=100,r=2,i=1;new\x1b\\";
-	h.internals.previousLines[0] = oldImage;
+	const h = renderHarness([oldImage, "one", "two", "three", "four"]);
+	attachViewportStability(h.tui);
+	h.render();
+	h.terminal.writes.length = 0;
 
-	h.internals.applyLineResets([newImage, "one", "two", "three", "four"]);
-	assert.equal(h.internals.previousLines[0], oldImage);
+	h.setLines([newImage, "ONE", "two", "three", "four"]);
+	h.render();
+	assert.equal(h.tui.fullRedraws, 2);
+	assert.equal(h.terminal.writes.some((value) => value.includes("\x1b[3J")), true);
+	assert.ok(h.internals.previousLines[0]?.includes("new"));
+	assert.ok(h.internals.previousLines[1]?.startsWith("ONE\x1b[0m"));
+});
+
+test("native fullscreen misses are not cached by a dynamic TUI reference", () => {
+	const fullscreen = new TuiAltScreen(new FakeTerminal());
+	const regular = renderHarness(["zero", "one", "two", "three", "four"]);
+	let current: TUI = fullscreen;
+	const reference = createSwitchingDynamicTuiReference(() => current);
+	assert.equal(attachViewportStability(reference).active, false);
+
+	current = regular.tui;
+	const patch = attachViewportStability(reference);
+	assert.equal(patch.active, true);
+	regular.render();
+	regular.terminal.writes.length = 0;
+	regular.setLines(["ZERO", "ONE", "two", "three", "four"]);
+	regular.render();
+	assert.equal(regular.tui.fullRedraws, 1);
+	assert.equal(regular.terminal.writes.some((value) => value.includes("\x1b[3J")), false);
+	patch.detach();
 });
 
 test("overlapping attachments retain the hook until the last detach", () => {
@@ -185,7 +352,7 @@ test("detach restores an existing instance descriptor exactly", () => {
 
 test("dynamic TUI references patch the stable renderer prototype without wrapping dispatch closures", () => {
 	const h = renderHarness(["zero", "one", "two", "three", "four"]);
-	const owner = Object.getPrototypeOf(h.tui) as object;
+	const owner = methodOwner(h.tui, "applyLineResets");
 	const original = Object.getOwnPropertyDescriptor(owner, "applyLineResets")?.value;
 	const reference = createDynamicTuiReference(h.tui);
 
@@ -198,8 +365,10 @@ test("dynamic TUI references patch the stable renderer prototype without wrappin
 	h.terminal.writes.length = 0;
 	h.setLines(["ZERO", "ONE", "two", "three", "four"]);
 	h.render();
-	assert.equal(h.tui.fullRedraws, 1, "dynamic references receive the same hidden-line fast path");
+	assert.equal(h.tui.fullRedraws, 1, "dynamic references preserve hidden scrollback without a full redraw");
 	assert.equal(h.terminal.writes.some((value) => value.includes("\x1b[3J")), false);
+	assert.ok(h.internals.previousLines[0]?.startsWith("zero\x1b[0m"));
+	assert.ok(h.internals.previousLines[1]?.startsWith("one\x1b[0m"));
 
 	patch.detach();
 	assert.equal(Object.getOwnPropertyDescriptor(owner, "applyLineResets")?.value, original);
@@ -207,7 +376,7 @@ test("dynamic TUI references patch the stable renderer prototype without wrappin
 
 test("dynamic TUI prototype attachments stay installed until every owner detaches", () => {
 	const h = renderHarness(["zero"]);
-	const owner = Object.getPrototypeOf(h.tui) as object;
+	const owner = methodOwner(h.tui, "applyLineResets");
 	const original = Object.getOwnPropertyDescriptor(owner, "applyLineResets")?.value;
 	const first = attachViewportStability(createDynamicTuiReference(h.tui));
 	const wrapped = Object.getOwnPropertyDescriptor(owner, "applyLineResets")?.value;
@@ -234,7 +403,7 @@ test("dynamic TUI probing fails closed for throwing, cyclic, or shadowed methods
 	assert.equal(attachViewportStability(cyclic).active, false);
 
 	const shadowed = renderHarness(["zero"]);
-	const owner = Object.getPrototypeOf(shadowed.tui) as object;
+	const owner = methodOwner(shadowed.tui, "applyLineResets");
 	const original = Object.getOwnPropertyDescriptor(owner, "applyLineResets")?.value;
 	Object.defineProperty(shadowed.tui, "applyLineResets", {
 		configurable: true,
@@ -245,7 +414,7 @@ test("dynamic TUI probing fails closed for throwing, cyclic, or shadowed methods
 	assert.equal(Object.getOwnPropertyDescriptor(owner, "applyLineResets")?.value, original);
 });
 
-test("dynamic TUI references retain viewport stability when the renderer instance changes", () => {
+test("dynamic TUI references preserve hidden scrollback when the renderer instance changes", () => {
 	const first = renderHarness(["zero", "one", "two", "three", "four"]);
 	const second = renderHarness(["zero", "one", "two", "three", "four"]);
 	let current = first.tui;
@@ -260,6 +429,8 @@ test("dynamic TUI references retain viewport stability when the renderer instanc
 	second.render();
 	assert.equal(second.tui.fullRedraws, 1);
 	assert.equal(second.terminal.writes.some((value) => value.includes("\x1b[3J")), false);
+	assert.ok(second.internals.previousLines[0]?.startsWith("zero\x1b[0m"));
+	assert.ok(second.internals.previousLines[1]?.startsWith("one\x1b[0m"));
 
 	patch.detach();
 });

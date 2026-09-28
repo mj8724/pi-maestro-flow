@@ -3,7 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import type { ExtensionAPI, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import {
 	BASH_BG_QUERY_EVENT,
 	BASH_BG_UPDATE_EVENT,
@@ -11,10 +12,12 @@ import {
 	type BashBgDetails,
 	type BashBgJobSnapshot,
 	type BashBgSnapshotPayload,
+	classifyWindowsTaskkill,
 	type RegisterBashBgOptions,
 	registerBashBg,
+	windowsTaskkillFailure,
 } from "../src/tools/bash-bg.ts";
-import { setQuietMode } from "../src/quiet-state.ts";
+import { setQuietMode } from "pi-maestro-settings-core/ui";
 import {
 	observeTargets,
 	registerObservationProvider,
@@ -23,8 +26,46 @@ import {
 
 test("bash_bg action description recommends run without implying an omitted default", () => {
 	const action = BashBgParams.properties.action as unknown as { description?: string };
+	const timeout = BashBgParams.properties.timeout as unknown as { description?: string };
 	assert.match(action.description ?? "", /recommended for uncertain-duration commands/);
 	assert.doesNotMatch(action.description ?? "", /recommended default/);
+	assert.match(timeout.description ?? "", /run: foreground seconds.*wait: max seconds to block/);
+	assert.doesNotMatch(timeout.description ?? "", /start|max(?:imum)? runtime/i, "background jobs remain intentionally unbounded");
+});
+
+test("bash_bg classifies Windows taskkill outcomes instead of trusting direct process exit", () => {
+	assert.deepEqual(classifyWindowsTaskkill({ status: 0, signal: null }), { treeCleanupConfirmed: true });
+	assert.deepEqual(
+		classifyWindowsTaskkill({ status: 128, signal: null }),
+		{ treeCleanupConfirmed: false },
+		"a leader-exit race is idempotent without claiming descendant cleanup",
+	);
+	assert.equal(windowsTaskkillFailure({ status: 0, signal: null }), undefined);
+	assert.equal(windowsTaskkillFailure({ status: 128, signal: null }), undefined, "a target that exits during cleanup is idempotent");
+	assert.equal(
+		windowsTaskkillFailure({ status: 128, signal: null }, false),
+		"taskkill failed (exit 128)",
+		"a target that was already gone cannot confirm descendant cleanup",
+	);
+	assert.equal(windowsTaskkillFailure({ status: 5, signal: null }), "taskkill failed (exit 5)");
+	assert.equal(windowsTaskkillFailure({ status: null, signal: null }), "taskkill failed (unknown status)");
+	assert.equal(windowsTaskkillFailure({ status: null, signal: "SIGKILL" }), "taskkill failed (signal SIGKILL)");
+	assert.equal(
+		windowsTaskkillFailure({
+			status: null,
+			signal: null,
+			error: Object.assign(new Error("spawn taskkill ENOENT"), { code: "ENOENT" }),
+		}),
+		"taskkill failed to start: spawn taskkill ENOENT",
+	);
+	assert.equal(
+		windowsTaskkillFailure({
+			status: null,
+			signal: "SIGKILL",
+			error: Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }),
+		}),
+		"taskkill timed out",
+	);
 });
 
 interface ToolLike {
@@ -38,6 +79,8 @@ interface ToolLike {
 			tail?: number;
 		},
 		signal?: AbortSignal,
+		onUpdate?: unknown,
+		ctx?: ExtensionContext,
 	): Promise<AgentToolResult<BashBgDetails>>;
 	renderResult(
 		result: AgentToolResult<BashBgDetails>,
@@ -46,14 +89,22 @@ interface ToolLike {
 	): { render(width: number): string[] };
 }
 
+type MessageRendererLike = (
+	message: { customType?: string; content: string; details?: unknown },
+	options: { expanded: boolean },
+	theme: Theme,
+) => { render(width: number): string[] } | undefined;
+
 interface Harness {
 	tool: ToolLike;
 	emit: (channel: string, payload?: unknown) => void;
 	snapshots: BashBgSnapshotPayload[];
 	messages: Array<{
-		message: { customType?: string; content?: string };
+		message: { customType?: string; content?: string; details?: unknown };
 		options?: { triggerTurn?: boolean; deliverAs?: string };
 	}>;
+	renderers: Map<string, MessageRendererLike>;
+	sendTerminalInput: (data: string) => unknown;
 	shutdown: () => Promise<void>;
 	startSession: () => void;
 }
@@ -64,6 +115,19 @@ function createHarness(options: RegisterBashBgOptions = {}): Harness {
 	const lifecycleHandlers = new Map<string, Array<(event?: unknown) => unknown>>();
 	const snapshots: BashBgSnapshotPayload[] = [];
 	const messages: Harness["messages"] = [];
+	const renderers = new Map<string, MessageRendererLike>();
+	let terminalInput: ((data: string) => unknown) | undefined;
+	const context = {
+		hasUI: true,
+		ui: {
+			onTerminalInput(handler: (data: string) => unknown) {
+				terminalInput = handler;
+				return () => {
+					if (terminalInput === handler) terminalInput = undefined;
+				};
+			},
+		},
+	} as unknown as ExtensionContext;
 	const emit = (channel: string, payload?: unknown): void => {
 		if (channel === BASH_BG_UPDATE_EVENT) snapshots.push(payload as BashBgSnapshotPayload);
 		for (const handler of eventHandlers.get(channel) ?? []) handler(payload);
@@ -87,14 +151,27 @@ function createHarness(options: RegisterBashBgOptions = {}): Harness {
 		sendMessage(message: Harness["messages"][number]["message"], options?: Harness["messages"][number]["options"]) {
 			messages.push({ message, options });
 		},
+		registerMessageRenderer(type: string, renderer: MessageRendererLike) {
+			renderers.set(type, renderer);
+		},
 	} as unknown as ExtensionAPI;
 	registerBashBg(api, options);
 	assert.ok(registeredTool);
+	const tool = registeredTool;
 	return {
-		tool: registeredTool,
+		tool: {
+			execute: (id, params, signal) => tool.execute(id, params, signal, undefined, context),
+			renderResult: (result, renderOptions, theme) => tool.renderResult(result, renderOptions, theme),
+		},
 		emit,
 		snapshots,
 		messages,
+		renderers,
+		sendTerminalInput: (data) => {
+			const handler = terminalInput;
+			assert.ok(handler, "foreground run must register a terminal input listener");
+			return handler(data);
+		},
 		shutdown: async () => {
 			await Promise.all((lifecycleHandlers.get("session_shutdown") ?? []).map((handler) => handler()));
 		},
@@ -213,6 +290,40 @@ test("bash_bg treats process exit as completion when a descendant keeps stdio op
 	}
 });
 
+test("bash_bg Windows kill never reports confirmed cleanup after the direct shell already exited", { skip: process.platform !== "win32" }, async () => {
+	const harness = createHarness();
+	let descendantPid: number | undefined;
+	try {
+		const script = [
+			"const {spawn}=require('node:child_process')",
+			"const child=spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{detached:true,stdio:'ignore'})",
+			"child.unref()",
+			"console.log(child.pid)",
+		].join(";");
+		const started = await harness.tool.execute("detached-descendant", {
+			action: "start",
+			command: `node -e ${JSON.stringify(script)}`,
+		});
+		const jobId = started.details?.jobId;
+		assert.ok(jobId);
+		const completed = await waitForStatus(harness.snapshots, jobId, "completed");
+		descendantPid = Number(completed.outputTail.match(/^(\d+)/)?.[1]);
+		assert.ok(descendantPid);
+		assert.equal(isProcessRunning(descendantPid), true);
+
+		await assert.rejects(
+			harness.tool.execute("kill-after-shell-exit", { action: "kill", jobId }),
+			/Windows process-tree cleanup is unconfirmed/,
+		);
+		assert.equal(isProcessRunning(descendantPid), true, "an unconfirmed tree must not be reported as reclaimed");
+	} finally {
+		if (descendantPid && isProcessRunning(descendantPid)) {
+			try { process.kill(descendantPid, "SIGKILL"); } catch { /* already gone */ }
+		}
+		await harness.shutdown();
+	}
+});
+
 test("bash_bg start queues one completion turn after returning control", async () => {
 	const harness = createHarness();
 	try {
@@ -228,6 +339,36 @@ test("bash_bg start queues one completion turn after returning control", async (
 		assert.equal(harness.messages[0]?.options?.triggerTurn, true);
 		assert.equal(harness.messages[0]?.options?.deliverAs, undefined);
 		assert.doesNotMatch(harness.messages[0]?.message.content ?? "", /\nlog: |\nview: /);
+
+		const renderer = harness.renderers.get("bash-bg-complete");
+		assert.ok(renderer, "bash-bg-complete must own its custom-message renderer");
+		const renderTheme = { fg: (_name: string, text: string) => text, bold: (text: string) => text } as Theme;
+		const component = renderer(harness.messages[0]!.message as never, { expanded: false }, renderTheme);
+		assert.ok(component);
+		const lines = component.render(80);
+		assert.match(lines[0], /^╭ ✓ bash-bg-complete · bg-.* · completed · exit 0.*╮$/);
+		assert.ok(lines.some((line) => line.includes("command node -e")));
+		assert.ok(lines.some((line) => line.includes("background done")));
+		assert.ok(lines.every((line) => visibleWidth(line) === 79));
+
+		const hostile = renderer({
+			customType: "bash-bg-complete",
+			content: "ignored",
+			details: {
+				jobId: "bg-hostile",
+				exitCode: 1,
+				status: "failed\u001b[31m",
+				command: `echo\tbad\u001b[31m ${"command".repeat(200)}`,
+				outputTail: `first\n${"output".repeat(700)}\u0000`,
+			},
+		}, { expanded: false }, renderTheme)!;
+		const hostileLines = hostile.render(24);
+		assert.match(hostileLines[0], /^╭ ✕ bash-bg-complete/);
+		assert.doesNotMatch(hostileLines.join(""), /\x1b\[31m/, "untrusted ANSI is stripped before rendering");
+		assert.doesNotMatch(hostileLines.join(""), /[\r\n\t\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]/);
+		assert.ok(hostileLines.length <= 10, "collapsed completion is capped at 8 body rows plus borders");
+		assert.ok(hostileLines.every((line) => visibleWidth(line) === 23));
+		assert.deepEqual(hostile.render(1), [], "width one must not occupy the autowrap column");
 	} finally {
 		await harness.shutdown();
 	}
@@ -269,6 +410,37 @@ test("bash_bg run follows teammate detach semantics after the foreground timeout
 		assert.equal(harness.messages.length, 1);
 		assert.equal(harness.messages[0]?.options?.triggerTurn, true);
 		assert.equal(harness.messages[0]?.options?.deliverAs, undefined);
+	} finally {
+		await harness.shutdown();
+	}
+});
+
+test("bash_bg run Alt+B detaches to background without terminating the process", async () => {
+	const harness = createHarness();
+	try {
+		const running = harness.tool.execute("manual-background", {
+			action: "run",
+			command: 'node -e "setTimeout(()=>console.log(\'manual done\'),1500)"',
+			timeout: 30,
+		});
+		const started = harness.snapshots.at(-1)?.jobs[0];
+		assert.ok(started);
+		assert.equal(started.status, "running");
+		assert.equal(started.background, false);
+
+		assert.deepEqual(harness.sendTerminalInput("\x1bb"), { consume: true });
+		const result = await running;
+		const text = result.content[0] && "text" in result.content[0] ? result.content[0].text : "";
+		assert.match(text, /Detached to background as job/);
+		assert.equal(result.details?.jobId, started.id);
+		assert.equal(result.details?.running, true);
+		assert.equal(harness.snapshots.at(-1)?.jobs.find((job) => job.id === started.id)?.background, true);
+		assert.deepEqual(harness.messages, []);
+
+		const completed = await waitForStatus(harness.snapshots, started.id, "completed");
+		assert.equal(completed.pid, started.pid);
+		await waitForMessage(harness.messages, "bash-bg-complete");
+		assert.equal(harness.messages.length, 1);
 	} finally {
 		await harness.shutdown();
 	}
@@ -382,6 +554,43 @@ test("bash_bg shutdown escalates and retains POSIX process ownership through the
 		assert.equal(isProcessGroupRunning(running.pid), false);
 		assert.deepEqual(harness.messages, []);
 	} finally {
+		await harness.shutdown();
+	}
+});
+
+test("bash_bg shutdown reclaims remaining POSIX jobs when one process group cannot be killed", { skip: process.platform === "win32" }, async () => {
+	const harness = createHarness();
+	const originalKill = process.kill;
+	let blockedPid: number | undefined;
+	let otherPid: number | undefined;
+	let processKillPatched = false;
+	try {
+		const command = 'node -e "console.log(\'ready\');setInterval(()=>{},1000)"';
+		const blocked = await harness.tool.execute("shutdown-blocked", { action: "start", command });
+		const other = await harness.tool.execute("shutdown-other", { action: "start", command });
+		const blockedId = blocked.details?.jobId;
+		const otherId = other.details?.jobId;
+		assert.ok(blockedId);
+		assert.ok(otherId);
+		blockedPid = (await waitForOutput(harness.snapshots, blockedId, /ready/)).pid;
+		otherPid = (await waitForOutput(harness.snapshots, otherId, /ready/)).pid;
+
+		process.kill = ((targetPid: number, signal?: string | number) => {
+			if (targetPid === -blockedPid) return true;
+			return originalKill(targetPid, signal);
+		}) as typeof process.kill;
+		processKillPatched = true;
+
+		await assert.rejects(
+			harness.shutdown(),
+			/Failed to fully reclaim 1 bash background resource during session shutdown/,
+		);
+		assert.equal(isProcessGroupRunning(otherPid), false, "one failed termination must not skip the other job");
+	} finally {
+		if (processKillPatched) process.kill = originalKill;
+		if (blockedPid && isProcessGroupRunning(blockedPid)) {
+			try { originalKill(-blockedPid, "SIGKILL"); } catch { /* already gone */ }
+		}
 		await harness.shutdown();
 	}
 });
@@ -526,12 +735,17 @@ test("bash_bg records terminal failure when the final POSIX group boundary remai
 	}
 });
 
-test("bash_bg Windows taskkill has a source-enforced timeout", () => {
+test("bash_bg Windows taskkill has a source-enforced cleanup timeout and validates its result", () => {
 	const source = fs.readFileSync(new URL("../src/tools/bash-bg.ts", import.meta.url), "utf8");
 	assert.match(
 		source,
 		/spawnSync\("taskkill"[\s\S]{0,500}timeout: WINDOWS_TASKKILL_TIMEOUT_MS[\s\S]{0,100}killSignal: "SIGKILL"/,
 	);
+	assert.match(source, /const taskkillOutcome = classifyWindowsTaskkill\(result, targetWasRunningBeforeCleanup\)/);
+	assert.match(source, /job\.treeCleanupConfirmed = treeCleanupConfirmed/);
+	assert.match(source, /treeCleanupConfirmed: job\.treeCleanupConfirmed/);
+	assert.match(source, /Leader exited; Windows descendant cleanup is unconfirmed/);
+	assert.match(source, /const terminationTargets = retiringJobs\.filter\(jobIsActive\);[\s\S]{0,200}Promise\.allSettled/);
 });
 
 test("bash_bg Windows taskkill termination behavior is bounded", { skip: process.platform !== "win32" }, async () => {

@@ -6,6 +6,7 @@ import test, { after, before } from "node:test";
 
 const { createResourceTool, parseResourceUri, parseGhTarget, resolveResource } = await import("../src/tools/resource.ts");
 const { persistAgentOutput, persistAgentOutputChecked } = await import("../src/teammate/agent-output-store.ts");
+const { MAX_SESSION_HISTORY_FILES } = await import("pi-maestro-teammate/v1/session-history");
 
 const theme = {
 	fg: (_name: string, text: string) => text,
@@ -105,9 +106,51 @@ test("resource prompt contract distinguishes agent names, correlation ids and pu
   assert.match(description, /correlation ID follows that task's latest publication/);
   assert.match(description, /publication ID pins one immutable result/);
   assert.match(description, /Agent resources are not cached/);
+  assert.match(description, /Obtain exact URIs from `session_history`/);
+  assert.doesNotMatch(description, /compact_history/);
   assert.match(guidelines, /smallest required agent:\/\/<exact-id>\/key\/index subtree/);
   assert.match(guidelines, /do not reload an unchanged immutable URI/);
   assert.doesNotMatch(description, /publicationId remains a compatibility alias/);
+});
+
+test("resource reads an exact entry discovered from an authorized workspace session", async () => {
+  const sessions = join(root, "workspace-sessions");
+  const currentFile = join(sessions, "2026-09-03T00-00-00-000Z_resource-current.jsonl");
+  const priorFile = join(sessions, "2026-01-01T00-00-00-000Z_resource-prior.jsonl");
+  await mkdir(sessions, { recursive: true });
+  await Promise.all(Array.from({ length: MAX_SESSION_HISTORY_FILES }, (_, index) => writeFile(
+    join(sessions, `2026-09-02T00-00-00-000Z_decoy-${String(index).padStart(3, "0")}.jsonl`),
+    [
+      { type: "session", version: 3, id: `resource-decoy-${index}`, timestamp: "2026-08-01T00:00:00.000Z", cwd: root },
+      { type: "message", id: `u-decoy-${index}`, parentId: null, timestamp: "2026-08-01T00:00:01.000Z", message: { role: "user", content: "decoy", timestamp: 1 } },
+    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+  )));
+  await writeFile(currentFile, [
+    { type: "session", version: 3, id: "resource-current", timestamp: "2026-08-01T00:00:00.000Z", cwd: root },
+    { type: "message", id: "u-current", parentId: null, timestamp: "2026-08-01T00:00:01.000Z", message: { role: "user", content: "current", timestamp: 1 } },
+  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  await writeFile(priorFile, [
+    { type: "session", version: 3, id: "resource-prior", timestamp: "2026-08-01T00:00:00.000Z", cwd: root },
+    { type: "message", id: "u-prior", parentId: null, timestamp: "2026-08-01T00:00:01.000Z", message: { role: "user", content: "prior workspace evidence", timestamp: 1 } },
+  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+
+  const tool = createResourceTool();
+  const call = tool.execute as unknown as (
+    id: string,
+    params: { uri: string },
+    signal: AbortSignal,
+    onUpdate: undefined,
+    ctx: { cwd: string; sessionManager: { getSessionFile(): string } },
+  ) => Promise<{ content: Array<{ type: string; text?: string }> }>;
+  const result = await call(
+    "workspace-entry",
+    { uri: "session://resource-prior/entry/u-prior" },
+    new AbortController().signal,
+    undefined,
+    { cwd: root, sessionManager: { getSessionFile: () => currentFile } },
+  );
+  assert.match(result.content[0]?.text ?? "", /prior workspace evidence/);
+  assert.doesNotMatch(result.content[0]?.text ?? "", /prior\.jsonl/);
 });
 
 test("resource quiet call row shows the uri and settles empty once complete", () => {

@@ -1,6 +1,6 @@
 {
   "name": "pi-maestro-backend-core",
-  "version": "0.1.1",
+  "version": "0.1.4",
   "description": "Versioned teammate execution-backend contracts shared by Pi Maestro plugins.",
   "type": "module",
   "engines": {
@@ -15,7 +15,8 @@
     "./v1": "./src/public/v1/index.ts",
     "./v1/spec": "./src/public/v1/spec.ts",
     "./v1/backend": "./src/public/v1/backend.ts",
-    "./v1/registry": "./src/public/v1/registry.ts"
+    "./v1/registry": "./src/public/v1/registry.ts",
+    "./v1/ssh": "./src/public/v1/ssh.ts"
   },
   "files": [
     "src/**/*.ts"
@@ -26,5 +27,8 @@
     "teammate",
     "backend"
   ],
-  "license": "ISC"
+  "license": "ISC",
+  "dependencies": {
+    "pi-maestro-fabric-core": "0.1.0"
+  }
 }

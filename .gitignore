@@ -13,6 +13,7 @@ dist/
 *.swo
 *~
 scripts
+!packages/pi-fluent-tui/scripts/
 
 # OS
 .DS_Store
@@ -33,6 +34,10 @@ Thumbs.db
 # Runtime Monitor sessions and editable delegation drafts.
 .pi/monitor-sessions/
 .pi/delegations/
+# Flow-schedule v2 runtime state (owner identity, leases, dispatches, schedules).
+.pi/flow-schedule/
+# Gateway runtime state (boards, jobs, sessions, tasks, and private receipts).
+.pi/gateway/
 # Materialized by prepare-package-skills/sync-pi; canonical sources live at
 # the workspace root .pi.
 packages/pi-maestro-flow/.pi/
@@ -41,6 +46,7 @@ packages/pi-maestro-flow/.pi/
 .pi-sync/
 .maestro-lifecycle.coordinator
 .workflow/*.pid
+.workflow/*.lock
 .workflow/.backups/
 .workflow/recovery/
 .workflow/.csv-wave/
@@ -103,6 +109,7 @@ nul
 
 # Reference clones (nested repos, not vendored)
 .references/
+.reference/
 
 # Team swarm runtime session artifacts
 .workflow/.team/
@@ -126,3 +133,26 @@ instr.txt
 pi-session-*.html
 # Unrelated local Python experiment scripts
 /fit_engine*.py
+wechat_E4f4Eqpn_HPuJqPGLOzE1g/combined.jpg
+wechat_E4f4Eqpn_HPuJqPGLOzE1g/images/01.jpg
+wechat_E4f4Eqpn_HPuJqPGLOzE1g/images/02.jpg
+wechat_E4f4Eqpn_HPuJqPGLOzE1g/images/03.jpg
+wechat_E4f4Eqpn_HPuJqPGLOzE1g/images/04.jpg
+wechat_E4f4Eqpn_HPuJqPGLOzE1g/images/05.jpg
+wechat_E4f4Eqpn_HPuJqPGLOzE1g/images/06.jpg
+wechat_E4f4Eqpn_HPuJqPGLOzE1g/images/07.jpg
+wechat_E4f4Eqpn_HPuJqPGLOzE1g/images/08.jpg
+wechat_E4f4Eqpn_HPuJqPGLOzE1g/images/09.jpg
+wechat_E4f4Eqpn_HPuJqPGLOzE1g/images/10.jpg
+wechat_E4f4Eqpn_HPuJqPGLOzE1g/images/11.jpg
+
+# Reverse-engineering artifacts (devin.exe analysis dump)
+devin-re/
+
+# Rust build artifacts
+pi-tui/target/
+pi-tui/target-check/
+pi-tui/target-test/
+pi-tui/spikes/*/target/
+packages/pi-fluent-tui/platforms/
+target-check/

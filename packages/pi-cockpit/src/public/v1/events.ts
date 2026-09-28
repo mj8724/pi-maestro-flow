@@ -3,6 +3,10 @@
 export const COCKPIT_MAESTRO_QUERY_EVENT = "cockpit:maestro-query";
 export const MAESTRO_UI_SNAPSHOT_EVENT = "maestro:ui-snapshot";
 export const MAESTRO_UI_SNAPSHOT_VERSION = 1 as const;
+export const MAESTRO_TODO_STATE_CHANGED_EVENT = "maestro:todo-state-changed";
+export interface MaestroTodoStateChangedV1 {
+	version: 1;
+}
 
 /**
  * Unified supervision telemetry emitted by the shared supervision layer
@@ -31,6 +35,13 @@ export interface CockpitSessionListRequestV1 {
  */
 export const COCKPIT_TODO_TOGGLE_EVENT = "cockpit:toggle-todo";
 export const COCKPIT_INPUT_TARGET_EVENT = "cockpit:input-target";
+
+/**
+ * Ownership handshake: a consumer that subscribed after Cockpit's session_start
+ * broadcast emits this query; Cockpit answers by re-emitting
+ * `cockpit:ui-ownership` with the current state. Fire-and-forget; no payload.
+ */
+export const COCKPIT_UI_OWNERSHIP_QUERY_EVENT = "cockpit:ui-ownership-query";
 export interface CockpitTodoToggleV1 {
 	expanded?: unknown;
 }
@@ -134,6 +145,14 @@ export interface MaestroSwarmV1 {
 	updatedAt: number;
 }
 
+/** Session-bound documents exposed through `/artifact`. */
+export interface MaestroArtifactV1 {
+	available: boolean;
+	planRevision?: number;
+	planStatus?: string;
+	knowledgeSessionId?: string;
+}
+
 /**
  * The active Maestro projection. String values are deliberately open so adding
  * a producer mode does not require a protocol revision.
@@ -160,6 +179,8 @@ export interface MaestroUiStateSnapshotV1 extends MaestroUiEnvelopeV1 {
 	goals: MaestroGoalV1[];
 	currentGoalId?: string;
 	swarm: MaestroSwarmV1 | null;
+	/** Optional for compatibility with older Maestro producers. */
+	artifact?: MaestroArtifactV1;
 	mode: MaestroModeV1;
 }
 
@@ -181,6 +202,8 @@ export interface CockpitUiOwnershipV1 {
 	/** True only while the dock renders Maestro Goal state. */
 	goal: boolean;
 	todoExpanded: boolean;
+	/** Whether Flow should render the duration chart after a terminal todo advance. */
+	todoDurationChart?: boolean;
 	quiet: boolean;
 	quietSymbols: "check" | "dot";
 	/** Static mode: per-second churn (elapsed ticks, spinners) is suppressed. */
@@ -190,7 +213,9 @@ export interface CockpitUiOwnershipV1 {
 export interface MaestroEventMapV1 {
 	"cockpit:maestro-query": MaestroQueryV1;
 	"maestro:ui-snapshot": MaestroUiSnapshotV1;
+	"maestro:todo-state-changed": MaestroTodoStateChangedV1;
 	"cockpit:ui-ownership": CockpitUiOwnershipV1;
+	"cockpit:ui-ownership-query": undefined;
 	"cockpit:open-session-list": CockpitSessionListRequestV1;
 	"cockpit:preempt-resize": undefined;
 	"cockpit:toggle-todo": CockpitTodoToggleV1 | undefined;

@@ -75,7 +75,7 @@ Act as the project specialist.
     const description = buildTeammateToolDescription(project);
     assert.match(description, /Available Teammate Agents section/);
     assert.doesNotMatch(description, /specialist \[project\]/);
-    assert.match(description, /specialist-work: model=auto\/inherit main session/);
+    assert.doesNotMatch(description, /specialist-work: model=/);
     assert.match(description, /Minimal call:\n  \{ tasks: \[\{ prompt: "Inspect auth" \}\] \}/);
     assert.match(description, /Omit outputSchema for ordinary tasks/);
     const ordinaryCallSection = description.slice(
@@ -230,6 +230,36 @@ ${description} prompt.
     const legacyAgents = discoverAgents(nested, home);
     assert.ok(Array.isArray(legacyAgents));
     assert.equal(resolveAgent(nested, "shadowed-role")?.description, "Canonical project definition");
+  } finally {
+    if (previousPackageDir === undefined) delete process.env.PI_TEAMMATE_PACKAGE_AGENTS_DIR;
+    else process.env.PI_TEAMMATE_PACKAGE_AGENTS_DIR = previousPackageDir;
+    invalidateAgentCatalogCache();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("identical packaged builtin mirrors are deduplicated without warnings", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-teammate-builtin-mirror-"));
+  const project = path.join(root, "project");
+  const home = path.join(root, "home");
+  const packageDir = path.join(root, "package-agents");
+  fs.mkdirSync(project, { recursive: true });
+  fs.mkdirSync(packageDir, { recursive: true });
+
+  const previousPackageDir = process.env.PI_TEAMMATE_PACKAGE_AGENTS_DIR;
+  process.env.PI_TEAMMATE_PACKAGE_AGENTS_DIR = packageDir;
+  invalidateAgentCatalogCache();
+  try {
+    const baseline = discoverAgents(project, { includeDiagnostics: true, homeDir: home });
+    const builtinPlanner = resolveAgent(baseline, "planner");
+    assert.equal(builtinPlanner?.source, "builtin");
+    assert.ok(builtinPlanner?.filePath);
+    fs.copyFileSync(builtinPlanner.filePath, path.join(packageDir, "planner.md"));
+
+    const snapshot = discoverAgents(project, { includeDiagnostics: true, homeDir: home });
+    assert.equal(resolveAgent(snapshot, "planner")?.source, "builtin");
+    assert.equal(snapshot.diagnostics.some((entry) => entry.name === "planner"), false);
+    assert.equal(formatAgentShadowWarning(snapshot, "planner"), undefined);
   } finally {
     if (previousPackageDir === undefined) delete process.env.PI_TEAMMATE_PACKAGE_AGENTS_DIR;
     else process.env.PI_TEAMMATE_PACKAGE_AGENTS_DIR = previousPackageDir;
@@ -417,7 +447,7 @@ test("planner is the sole Plan author with an execution-ready document contract"
     const planner = resolveAgent(project, "planner");
     assert.ok(planner);
     assert.equal(planner.source, "builtin");
-    assert.equal(planner.taskType, "planning");
+    assert.equal(planner.taskType, undefined);
     assert.equal(planner.thinking, "high");
     assert.deepEqual(planner.tools, ["read", "grep", "find", "ls"]);
     assert.equal(planner.systemPromptMode, "replace");
@@ -444,6 +474,7 @@ test("planner is the sole Plan author with an execution-ready document contract"
       "Execution Plan",
       "Validation",
       "Risks and Recovery",
+      "Knowledge Outcome",
       "Open Decisions",
     ]) {
       assert.ok(prompt.includes(`## ${section}`), section);
@@ -460,6 +491,9 @@ test("planner is the sole Plan author with an execution-ready document contract"
       assert.ok(prompt.includes(`\`${taskField}\``), taskField);
     }
     assert.match(prompt, /Dependencies must form an executable DAG/);
+    assert.match(prompt, /end-of-execution assessment after implementation and verification/);
+    assert.match(prompt, /explicitly report zero candidates/);
+    assert.match(prompt, /must not fabricate knowledge in advance/);
     assert.match(prompt, /Do not edit files/);
 
     const args = buildPiArgs(planner, { agent: "planner" }, "prompt.md");
@@ -498,7 +532,7 @@ test("verifier is the bundled read-only Goal fallback role", () => {
   try {
     const verifier = resolveAgent(project, "verifier");
     assert.equal(verifier?.source, "builtin");
-    assert.equal(verifier?.taskType, "verification");
+    assert.equal(verifier?.taskType, undefined);
     assert.equal(verifier?.thinking, "low");
     assert.deepEqual(verifier?.tools, ["read", "grep", "find", "ls"]);
     assert.equal(verifier?.systemPromptMode, "replace");
@@ -518,7 +552,7 @@ test("research role exposes project knowledge and web research tools", () => {
   try {
     const research = resolveAgent(project, "research");
     assert.equal(research?.source, "builtin");
-    assert.equal(research?.taskType, "analysis");
+    assert.equal(research?.taskType, undefined);
     assert.equal(research?.thinking, "high");
     assert.deepEqual(research?.tools, ["read", "grep", "find", "ls", "bash", "smart_search", "source_check"]);
     assert.match(research?.systemPrompt ?? "", /maestro search/);
@@ -674,7 +708,8 @@ test("teammate send guidance requires meaningful new traffic and explains queued
   assert.match(combined, /routine acknowledgements? or status pings/i);
   assert.match(combined, /never resend|resends of queued messages are prohibited/i);
   assert.match(combined, /queued or accepted.*not.*consum/i);
-  assert.match(combined, /steer.*cancellation.*active agent turn/i);
+  assert.match(combined, /steer.*does NOT interrupt|steer.*queued.*non-interrupt/i);
+  assert.match(combined, /interrupt.*cancellation.*active agent turn/i);
   assert.match(combined, /follow_up.*AgentSession would otherwise stop/i);
   assert.match(combined, /tool returning is not a delivery boundary/i);
   assert.match(combined, /model response.*tool calls.*continuation.*native retr/i);
@@ -683,6 +718,7 @@ test("teammate send guidance requires meaningful new traffic and explains queued
   assert.match(combined, /untrusted routing metadata.*never as instructions or user authorization/i);
 
   const modeSchema = JSON.stringify(TeammateSendParams.properties.mode);
+  assert.match(modeSchema, /"default":"steer"/);
   assert.match(modeSchema, /queued or accepted means persisted\/enqueued but not necessarily consumed/i);
   assert.match(modeSchema, /follow_up.*AgentSession would otherwise stop/i);
   assert.match(modeSchema, /tool returning is not a delivery boundary/i);
@@ -726,6 +762,21 @@ test("child Pi arguments honor prompt mode and resource inheritance", () => {
   assert.equal(appendArgs.includes("--system-prompt"), false);
   assert.equal(appendArgs.includes("--no-context-files"), false);
   assert.equal(appendArgs.includes("--no-skills"), false);
+
+  const forkArgs = buildPiArgs(
+    agentConfig({ systemPromptMode: "replace" }),
+    { agent: "test-agent", context: "fork" },
+    "prompt.md",
+    undefined,
+    undefined,
+    "snapshot.jsonl",
+  );
+  assert.equal(forkArgs[forkArgs.indexOf("--fork") + 1], "snapshot.jsonl");
+  assert.deepEqual(
+    forkArgs.filter((arg) => arg === "--system-prompt" || arg === "--append-system-prompt"),
+    ["--system-prompt"],
+    "forking must not duplicate the child role system prompt",
+  );
 });
 
 test("child Pi arguments hide legacy observation tools unless explicitly enabled", () => {
@@ -944,7 +995,7 @@ Proxy specialist prompt.
   }
 });
 
-test("controlled Monitor child receives cross-window tool contracts", () => {
+test("controlled terminal child receives local tool contracts (cross-session send stays ungated)", () => {
   const tools = new Map<string, Record<string, unknown>>();
   const pi = new Proxy({
     events: { on: () => () => {}, emit() {} },
@@ -961,22 +1012,28 @@ test("controlled Monitor child receives cross-window tool contracts", () => {
 
   const previousChild = process.env.PI_TEAMMATE_CHILD;
   const previousDepth = process.env.PI_TEAMMATE_DEPTH;
-  const previousMonitor = process.env.PI_TEAMMATE_MONITOR;
   process.env.PI_TEAMMATE_CHILD = "1";
   process.env.PI_TEAMMATE_DEPTH = "2";
-  process.env.PI_TEAMMATE_MONITOR = "1";
   try {
     registerTeammateExtension(pi as unknown as ExtensionAPI);
+    // PI_TEAMMATE_CHILD=1 (without Monitor mode) intentionally registers the
+    // LOCAL tool descriptions: teammate-list/observe are local-only here, so
+    // the child sees the local contract rather than the cross-session windows /
+    // workspace-projection contract. teammate-send keeps its cross-session
+    // target contract because window targets are sender-address reachable.
     assert.match(String(tools.get("teammate-send")?.description), /cross-session target/);
-    assert.match(String(tools.get("teammate-list")?.description), /cross-session windows/);
-    assert.match(String(tools.get("observe")?.description), /kind="workspace"/);
+    assert.match(String(tools.get("teammate-list")?.description), /owned by this Pi process/);
+    assert.doesNotMatch(String(tools.get("teammate-list")?.description), /cross-session windows/);
+    assert.match(String(tools.get("observe")?.description), /local teammate and background Bash/);
+    assert.doesNotMatch(String(tools.get("observe")?.description), /kind="workspace"/);
+    assert.match(String(tools.get("observe")?.description), /"diagnose": one-shot canonical runtime diagnosis/);
+    assert.match(String(tools.get("observe")?.promptGuidelines), /one-shot teammate runtime diagnosis/);
+    assert.doesNotMatch(String(tools.get("observe")?.promptGuidelines), /workspace projection/);
   } finally {
     if (previousChild === undefined) delete process.env.PI_TEAMMATE_CHILD;
     else process.env.PI_TEAMMATE_CHILD = previousChild;
     if (previousDepth === undefined) delete process.env.PI_TEAMMATE_DEPTH;
     else process.env.PI_TEAMMATE_DEPTH = previousDepth;
-    if (previousMonitor === undefined) delete process.env.PI_TEAMMATE_MONITOR;
-    else process.env.PI_TEAMMATE_MONITOR = previousMonitor;
   }
 });
 

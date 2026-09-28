@@ -10,6 +10,9 @@ export const TEAMMATE_OPEN_AGENT_EVENT = "teammate:open-agent";
 // Payload: { correlationId, action: "interrupt" | "steer", message? }.
 export const TEAMMATE_AGENT_COMMAND_EVENT = "teammate:agent-command";
 export const COCKPIT_UI_OWNERSHIP_EVENT = "cockpit:ui-ownership";
+// Late subscribers emit this query; Cockpit answers with a fresh
+// COCKPIT_UI_OWNERSHIP_EVENT broadcast (see public/v1/events.ts).
+export const COCKPIT_UI_OWNERSHIP_QUERY_EVENT = "cockpit:ui-ownership-query";
 export const BASH_BG_UPDATE_EVENT = "bash-bg:update";
 export const BASH_BG_QUERY_EVENT = "bash-bg:query";
 // Unified supervision telemetry from the shared layer (pi-maestro-teammate/v1/supervision).
@@ -33,6 +36,64 @@ export const EXPERT_LEADER_NAME = "expert-leader";
 // appendEntry customType the todo tool persists after every mutation (tools/todo.ts:145).
 export const TODO_STATE_ENTRY_TYPE = "todo-state";
 
+export type FabricHealth = "online" | "degraded" | "offline" | "disabled" | "unknown";
+export type FabricStoreKind = "registry" | "lease" | "presence" | "invocation" | "event";
+export type FabricEndpointStatus = "unknown" | "online" | "offline" | "disabled";
+
+export interface FabricMonitorCursor {
+	readonly handle: string;
+	readonly storeKind: FabricStoreKind;
+	readonly cursor: number;
+}
+
+export interface FabricMonitorConnector {
+	readonly kind: "connector";
+	readonly connectorId: string;
+	readonly label: string;
+	readonly transport: string;
+	readonly health: FabricHealth;
+	readonly enabled: boolean;
+	readonly revision: number;
+	readonly connectionId?: string;
+	readonly connectionGeneration?: number;
+}
+
+export interface FabricMonitorDevice {
+	readonly kind: "device";
+	readonly deviceId: string;
+	readonly connectorId: string;
+	readonly label: string;
+	readonly health: FabricHealth;
+	readonly enabled: boolean;
+	readonly revision: number;
+}
+
+export interface FabricMonitorEndpoint {
+	readonly kind: "endpoint";
+	readonly endpointId: string;
+	readonly deviceId: string;
+	readonly connectorId: string;
+	readonly endpointKind: "agent" | "mcp";
+	readonly label: string;
+	readonly health: FabricHealth;
+	readonly status: FabricEndpointStatus;
+	readonly generation: number;
+	readonly revision: number;
+}
+
+export interface FabricMonitorSnapshot {
+	readonly version: 1;
+	readonly sourceId: string;
+	readonly revision: number;
+	readonly capturedAt: number;
+	readonly truncated: boolean;
+	readonly itemCount: number;
+	readonly cursors: readonly FabricMonitorCursor[];
+	readonly connectors: readonly FabricMonitorConnector[];
+	readonly devices: readonly FabricMonitorDevice[];
+	readonly endpoints: readonly FabricMonitorEndpoint[];
+}
+
 export type AgentStatus = "pending" | "running" | "retrying" | "sleeping" | "done" | "failed" | "terminated";
 
 export interface AgentLastOutcome {
@@ -41,15 +102,35 @@ export interface AgentLastOutcome {
 	settledAt: number;
 }
 
+export interface AgentConversationEntry {
+	role: "user" | "assistant";
+	text: string;
+}
+
 export interface AgentRow {
 	correlationId: string;
+	/** Exact session/source projection owner; absent only for legacy event rows. */
+	workspaceId?: string;
+	sessionId?: string;
+	sourceId?: string;
+	sessionGeneration?: number;
+	/** Spawn attribution is distinct from the visible hierarchy edge. */
+	spawnedBy?: string;
 	parentCorrelationId?: string;
+	/** Runtime incarnation used to fence late V2 tombstones. */
+	runtimeGeneration?: number;
 	agent: string;
 	name: string | undefined;
 	role: string;
 	task: string;
+	/** Bounded turn-aware conversation reconstructed from lifecycle events. */
+	conversation?: AgentConversationEntry[];
 	status: AgentStatus;
 	phase?: string;
+	/** Canonical teammate runtime projection; absent on legacy event streams. */
+	runtime?: import("pi-maestro-teammate/v1/types").AgentRuntimeProjection;
+	/** Current or preserved conversation turn; absent on legacy event streams. */
+	turn?: import("pi-maestro-teammate/v1/types").AgentTurnSnapshot;
 	lastOutcome?: AgentLastOutcome;
 	tail: string;
 	startedAt: number;
@@ -72,6 +153,8 @@ export interface AgentRow {
 	error?: string;
 	/** Current tool name while running, from the progress snapshot's recent tools. */
 	activeTool?: string;
+	/** Recent tool history for the current turn. */
+	recentTools?: Array<{ name: string; status: string; argsPreview?: string }>;
 	/** Redacted one-line argument summary of the current tool call. */
 	activeToolArgs?: string;
 	requestedModel?: string;
@@ -187,6 +270,26 @@ export interface TitleConfig {
 	maxLength: number;
 }
 
+/**
+ * Provider usage bars (quota, balance, spend). Ports the
+ * hknet/pi-usage-bars extension's 11-provider fetching into the Cockpit
+ * footer and a `/usage` selector overlay. Off by default keeps the footer
+ * clean; the `/usage` command still works while `footer` alone toggles the
+ * footer segment.
+ */
+export interface UsageConfig {
+	/** Master switch. Off hides the footer segment and unregisters the command. */
+	enabled: boolean;
+	/** Show the live quota bar in the Cockpit footer (a dedicated footer line). */
+	footer: boolean;
+	/** Poll interval in milliseconds; clamped 30s..30min. Default 2min. 0 = manual refresh (no polling, no footer bar; /usage fetches on open and on `r`). */
+	pollIntervalMs: number;
+	/** Characters per quota bar in the footer; clamped 4..16. Default 8. */
+	barWidth: number;
+	/** `/`-command key that opens the usage selector overlay. Default "usage". Requires /reload. */
+	commandKey: string;
+}
+
 export interface CockpitConfig {
 	enabled: boolean;
 	/**
@@ -218,6 +321,8 @@ export interface CockpitConfig {
 	agentsMode: ViewMode;
 	todoMode: ViewMode;
 	todoExpanded: boolean;
+	/** Show the duration chart after a terminal todo advance. */
+	todoDurationChart: boolean;
 	/** Above-editor stack projection: classic Todo/Agents widgets or the unified Zen stack. */
 	stackStyle: StackStyle;
 	hideNativeAgents: boolean;
@@ -258,9 +363,11 @@ export interface CockpitConfig {
 	sidebar: SidebarConfig;
 	/** Terminal tab title surface (session summary + working state + optional tags). */
 	title: TitleConfig;
+	/** Provider usage bars (quota, balance, spend) in the footer + `/usage` overlay. */
+	usage: UsageConfig;
 	/**
-	 * Theme to apply at session start. Empty means "leave whatever pi is using",
-	 * so cockpit never overrides a theme the user picked elsewhere.
+	 * Theme to apply at session start. An empty value leaves the active Pi theme
+	 * unchanged.
 	 */
 	theme: string;
 }
@@ -268,12 +375,13 @@ export interface CockpitConfig {
 export const DEFAULT_CONFIG: CockpitConfig = {
 	enabled: true,
 	staticMode: false,
-	quietMode: false,
-	quietSymbols: "check",
+	quietMode: true,
+	quietSymbols: "dot",
 	toolPalette: "family",
 	agentsMode: "list",
 	todoMode: "list",
 	todoExpanded: false,
+	todoDurationChart: true,
 	stackStyle: "classic",
 	hideNativeAgents: true,
 	pinEditorBottom: false,
@@ -288,13 +396,20 @@ export const DEFAULT_CONFIG: CockpitConfig = {
 	title: {
 		enabled: true,
 		showSession: true,
-		showCwd: false,
-		showModel: false,
-		showThinking: false,
-		showGit: false,
-		showMaestro: false,
+		showCwd: true,
+		showModel: true,
+		showThinking: true,
+		showGit: true,
+		showMaestro: true,
 		generationModel: "",
 		maxLength: 80,
 	},
-	theme: "",
+	usage: {
+		enabled: true,
+		footer: true,
+		pollIntervalMs: 120_000,
+		barWidth: 8,
+		commandKey: "usage",
+	},
+	theme: "cockpit-zen",
 };

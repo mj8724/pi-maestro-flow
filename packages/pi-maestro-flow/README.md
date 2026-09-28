@@ -34,6 +34,7 @@ The companion plugins are dependencies and **auto-register on postinstall** — 
 - 📝 **Durable Plan mode** — read-only Markdown draft, approve-before-act, dedicated Plan model
 - 🧠 **Persistent knowledge system** — semantic search · specs · knowhow, survives across sessions
 - 🔌 **Full protocol connectivity** — MCP (OAuth auto-auth) · LSP · Browser (CDP) · Smart Search · source verification
+- 🌉 **Native Gateway ingress** — standalone configuration TUI plus managed Cloudflare Quick/Named, experimental OpenAI Secure, and persistent OpenSSH Reverse tunnel profiles
 - 🛰️ **Live cockpit visualization** — running teammates & todo plan in real time, 9 built-in themes
 - 🧐 **Turn-level Advisor** — optional second-model quality reviewer (`/advisor on`); raises `concern`/`blocker` notes into the session, throttled by the shared supervision gate
 - 👁️ **Unified supervision telemetry** — goal/monitor/advisor events on one bus; cockpit `SUP` footer segment + `/supervision` command
@@ -48,7 +49,7 @@ The companion plugins are dependencies and **auto-register on postinstall** — 
 |----------|-------|-------------|
 | **Maestro tool** | 1 | `maestro` (explore / delegate / moa) |
 | **Goal tool** | 1 | `goal` (`get` / `create` / `update` / `complete`; user-owned lifecycle commands) |
-| **Todo tool** | 1 | `todo` (create / update / list / get / delete / clear / next) |
+| **Todo tool** | 1 | `todo` (create / update / list / get / delete / clear / next / advance) |
 | **Run control** | 1 | `run-control` (`session status`; `run brief/check/next/complete`; `session chain insert/update`) |
 | **Shell tool** | 1 | `bash_bg` (adaptive foreground/background execution) |
 | **Intelligence tools** | 5 | `lsp`, `browser`, `search_tool_bm25`, `smart_search`, `source_check` |
@@ -89,6 +90,28 @@ After installation:
 - Companion extensions `pi-maestro-teammate` and `pi-cockpit` are pulled as dependencies and auto-registered into `settings.packages` on postinstall. Flow records the companion sources it manages so upgrades can replace those paths safely; an unowned same-name local registration is retained and logged rather than overwritten.
 - Maestro workflow docs installed at `~/.maestro/workflows/`
 
+### Gateway cutover
+
+The built-in Gateway is managed through `/gateway` and the `pi-maestro-gateway` CLI. Its supported package API is `pi-maestro-flow/gateway/v1`; the unrelated `pi-maestro-flow/src/*` wildcard export remains available.
+
+Gateway configuration can also be edited without starting Pi:
+
+```bash
+pi-maestro-gateway config
+pi-maestro-gateway config --config /secure/gateway.yaml
+```
+
+The standalone TUI edits the listener, transport switches, command policy, localhost/proxy guards, and log level. It deliberately does not display or modify credentials or tunnel-profile lifecycle. Use `/gateway tunnel` for the dedicated profile editor, state-only doctor, safe connection descriptor, and manual lifecycle controls; the CLI equivalent is `pi-maestro-gateway tunnel profile ...`. Persistent profiles are managed with `enable|disable|status|restart`; only one persistent profile may be enabled, and its HTTPS `publicUrl` must match the OAuth server origin. See the [Gateway Tunnel configuration guide](../../docs/gateway-tunnel-configuration.md) and the [OpenAI Secure MCP Tunnel setup](optional/OPENAI-TUNNEL-SETUP.md) for provider-specific examples and requirements.
+
+The MCPX compatibility facade, `/mcpx` command, legacy deep-import files, and `PI_MCPX_BRIDGE`, `MCPX_BIN`, and `MCPX_TUNNEL_*` environment variables have been removed. Existing legacy state is read only by the explicit offline migration command:
+
+```bash
+pi-maestro-gateway migrate-legacy --dry-run
+pi-maestro-gateway migrate-legacy --apply
+```
+
+Normal Gateway startup does not read legacy state. Calls that can safely replay are limited to reads and mutations backed by a canonical `operationId`; an unreceipted mutation that may have reached the server fails with `gateway_outcome_unknown` instead of switching transports and replaying.
+
 ## Commands
 
 > **macOS:** the `Alt+…` shortcuts below are the **option** key and render as `Option+…`. Your terminal must be set to send option as Meta; see [pi-cockpit's README](../pi-cockpit/README.md#commands) for the iTerm2 and Terminal.app settings.
@@ -96,6 +119,8 @@ After installation:
 | Command | Description |
 |---------|-------------|
 | `/permissions` | Inspect and manage permission rules; `/permissions yolo` enables bypass mode |
+| `/gateway` | Open the native Gateway management overlay; `/gateway wizard` opens guided setup |
+| `/gateway tunnel` / `/gateway-tunnel` | Open the dedicated Gateway Tunnel operator page |
 | `/plan`, `Alt+Shift+P` | Enter durable Plan mode |
 | `/plan-model` | Select or disable a dedicated Plan model |
 | `/goal` | Goal lifecycle: `/goal stop`, `/goal resume`, `/goal clear` |
@@ -110,9 +135,8 @@ After installation:
 > **macOS:** Alt shortcuts match on the `alt` token everywhere; the UI shows them as `Option+X`. Terminal.app, iTerm2, and the VS Code integrated terminal need Option configured as Meta/Esc+ (or `terminal.integrated.macOptionIsMeta`) before they deliver `alt+X`; Kitty/WezTerm/Ghostty work out of the box. Slash commands are always available as fallbacks, and pi prints a one-time setup hint on affected terminals.
 | `/mcp` | MCP server management |
 | `/mcp auth` | MCP OAuth authentication flow |
-| `/api-manager` | API provider configuration (models, retry settings) |
+| `/api-manager` | API provider configuration (models, retry settings, model thinking defaults) |
 | `/vision` | Vision delegation settings (model, fallbacks, cache, retries, timeout) |
-| `/effort` | Thinking effort level |
 | `/model-failover` | Model failover routing configuration; `/model-failover status` shows circuit breaker health |
 | `/smart-search` | Smart Search provider configuration |
 | `/websearch`, `/curator` | Native web search and content curator |
@@ -445,6 +469,16 @@ write a competing session-local Todo state. Each task records both `createdBy` a
 `assignee`. Root can manage every task, while a teammate can update tasks it created or
 was assigned, hand work back to root, and keep one assigned task `in_progress` at a
 time. Different assignees may work concurrently, and dependencies can cross members.
+
+Todo is live execution state. Call `todo({ action: "advance" })` to activate the
+caller's first runnable task. When that task finishes, call
+`todo({ action: "advance", id, summary })` immediately to complete it and activate the
+caller's next runnable task. Use `update` with `status: "completed"` when completion
+must not start another task; `next` remains the activation-only compatibility action.
+`advance` never completes or activates another assignee's task. For one logical outcome
+that needs several roles, create one parent task plus one singly owned child task per
+role instead of sharing terminal ownership of one item. Canonical Workflow Session/Run
+mirror Todos remain lifecycle projections and continue to advance through Run control.
 
 Press `Alt+T` or run `/maestro-todo` to open the shared Todo Center. Use Left/Right to
 switch between All, root, and individual teammate scopes; Up/Down selects a task;

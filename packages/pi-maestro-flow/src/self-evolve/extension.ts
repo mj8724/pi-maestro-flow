@@ -25,7 +25,7 @@
  */
 
 import { copyFile, access, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type {
   AgentEndEvent,
   ExtensionAPI,
@@ -34,6 +34,7 @@ import type {
   SessionCompactEvent,
 } from "@earendil-works/pi-coding-agent";
 import { serializeTranscriptTail } from "../advisor/runtime.ts";
+import { supportsCustomOverlay } from "pi-maestro-settings-core/ui";
 import { SelfEvolveOverlay, type SelfEvolveOverlayView } from "../tui/self-evolve-overlay.ts";
 import {
   buildEvidenceFromFileOps,
@@ -42,8 +43,8 @@ import {
   buildSignal,
   buildStageCommandArgs,
   buildSuggestion,
+  buildKnowledgeTitle,
   buildToolCallEvidence,
-  classifyCandidateType,
   compactDigest,
   dailySuggestionFileName,
   DEDUP_CAPACITY,
@@ -59,6 +60,7 @@ import {
   formatSignalLine,
   formatStageCommandLine,
   formatStatusText,
+  isKnowledgeMoment,
   isNoiseTitle,
   isPathInside,
   isValidSignalId,
@@ -102,6 +104,8 @@ import {
   type SelfEvolveSource,
   type StageExecutionResult,
 } from "./runtime.ts";
+import { classifySync } from "pi-maestro-teammate/v1/classify";
+import { signalTypeDomain } from "../classifier/domains.ts";
 import {
   buildEnrichmentInput,
   buildEnrichmentPrompt,
@@ -124,7 +128,7 @@ import {
   type EnrichmentResult,
   type ResolvedSignal,
 } from "./enrichment.ts";
-import { buildTrajectoryEpisodes, collectToolCallTimeline } from "./trajectory.ts";
+import { buildTrajectoryEpisodes, collectToolCallTimeline, type TrajectoryEpisode } from "./trajectory.ts";
 import {
   buildSessionSummary,
   formatSessionSummaryLedgerLine as formatSummaryLedgerLine,
@@ -136,7 +140,7 @@ import {
   reviewNudgeMessage,
 } from "./session-summary.ts";
 import crossSpawn from "cross-spawn";
-import type { ChildProcess } from "node:child_process";
+import { reclaimOwnedProcessTree } from "../process/owned-process-tree.ts";
 
 // ---------------------------------------------------------------------------
 // State
@@ -299,7 +303,6 @@ async function loadReviewTeammate(): Promise<ReviewTeammateRuntime | undefined> 
 
 const STAGE_TIMEOUT_MS = 60_000;
 const STAGE_MAX_OUTPUT_BYTES = 1_000_000;
-const STAGE_TERMINATION_GRACE_MS = 1_000;
 
 /** Executes `maestro knowledge stage <args>` and returns the raw result. */
 type DepositExecutor = (
@@ -329,12 +332,22 @@ function defaultStageExecutor(
   args: readonly string[],
   opts: { cwd: string },
 ): Promise<StageExecutionResult> {
+  return executeStageProcess(args, opts);
+}
+
+function executeStageProcess(
+  args: readonly string[],
+  opts: { cwd: string; executable?: string; timeoutMs?: number },
+): Promise<StageExecutionResult> {
+  const timeoutMs = opts.timeoutMs ?? STAGE_TIMEOUT_MS;
   return new Promise((resolve) => {
     const child = crossSpawn(
-      process.platform === "win32" ? "maestro.cmd" : "maestro",
+      opts.executable ?? (process.platform === "win32" ? "maestro.cmd" : "maestro"),
       [...args],
       {
         cwd: opts.cwd,
+        // POSIX group isolation only: stage remains owned and the group is
+        // reclaimed before success or failure is reported.
         detached: process.platform !== "win32",
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
@@ -345,6 +358,10 @@ function defaultStageExecutor(
     let outputBytes = 0;
     let settled = false;
     let failure: string | undefined;
+    let reclamationStarted = false;
+    let closeSeen = false;
+    let normalExitCode: number | null = null;
+    let normalReclamationComplete = false;
 
     const cleanup = (): void => {
       clearTimeout(timer);
@@ -353,6 +370,7 @@ function defaultStageExecutor(
       child.stderr?.removeListener("data", onStderr);
       child.stderr?.removeListener("error", onStreamError);
       child.removeListener("error", onError);
+      child.removeListener("exit", onExit);
       child.removeListener("close", onClose);
     };
     const finish = (exitCode: number, message?: string): void => {
@@ -367,12 +385,15 @@ function defaultStageExecutor(
       });
     };
     const stopWith = (message: string): void => {
-      if (failure !== undefined || settled) return;
+      if (failure !== undefined || settled || reclamationStarted) return;
       failure = message;
+      reclamationStarted = true;
       clearTimeout(timer);
-      void terminateStageTree(child).then(
+      child.stdout?.removeListener("data", onStdout);
+      child.stderr?.removeListener("data", onStderr);
+      void reclaimOwnedProcessTree(child, { label: "self-evolve stage CLI" }).then(
         () => finish(1, message),
-        () => finish(1, message),
+        (error) => finish(1, `${message}; stage process-tree cleanup failed: ${error instanceof Error ? error.message : String(error)}`),
       );
     };
     const collect = (target: Buffer[], chunk: Buffer | string): void => {
@@ -385,6 +406,23 @@ function defaultStageExecutor(
       outputBytes += buffer.byteLength;
       target.push(buffer);
     };
+    const finishNormalClose = (): void => {
+      if (!closeSeen || !normalReclamationComplete || failure !== undefined || settled) return;
+      finish(normalExitCode ?? 1);
+    };
+    const startNormalReclamation = (code: number | null): void => {
+      if (failure !== undefined || settled || reclamationStarted) return;
+      reclamationStarted = true;
+      normalExitCode = code;
+      clearTimeout(timer);
+      void reclaimOwnedProcessTree(child, { label: "self-evolve stage CLI" }).then(
+        () => {
+          normalReclamationComplete = true;
+          finishNormalClose();
+        },
+        (error) => finish(1, `stage command exited but process-tree cleanup was unconfirmed: ${error instanceof Error ? error.message : String(error)}`),
+      );
+    };
     const onStdout = (chunk: Buffer | string): void => collect(stdout, chunk);
     const onStderr = (chunk: Buffer | string): void => collect(stderr, chunk);
     const onStreamError = (error: Error): void => stopWith(`stage stream failed: ${error.message}`);
@@ -392,12 +430,15 @@ function defaultStageExecutor(
       if (child.pid) stopWith(error.message);
       else finish(1, error.message);
     };
+    const onExit = (code: number | null): void => startNormalReclamation(code);
     const onClose = (code: number | null): void => {
-      if (failure === undefined) finish(code ?? 1);
+      closeSeen = true;
+      startNormalReclamation(code);
+      finishNormalClose();
     };
     const timer = setTimeout(
-      () => stopWith(`stage command timed out after ${STAGE_TIMEOUT_MS}ms`),
-      STAGE_TIMEOUT_MS,
+      () => stopWith(`stage command timed out after ${timeoutMs}ms`),
+      timeoutMs,
     );
     timer.unref?.();
 
@@ -406,55 +447,18 @@ function defaultStageExecutor(
     child.stderr?.on("data", onStderr);
     child.stderr?.on("error", onStreamError);
     child.once("error", onError);
+    child.once("exit", onExit);
     child.once("close", onClose);
   });
 }
 
-/** Terminate the stage CLI and its whole process tree (taskkill /T on win32). */
-async function terminateStageTree(child: ChildProcess): Promise<void> {
-  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
-  if (process.platform === "win32") {
-    const killer = crossSpawn(
-      "taskkill",
-      ["/pid", String(child.pid), "/T", "/F"],
-      { windowsHide: true, stdio: "ignore" },
-    );
-    await waitForStageExit(killer);
-    if (child.exitCode === null) {
-      try { child.kill("SIGKILL"); } catch { /* best-effort */ }
-    }
-    return;
-  }
-  try {
-    process.kill(-child.pid, "SIGTERM");
-  } catch {
-    try { child.kill("SIGTERM"); } catch { /* best-effort */ }
-  }
-  if (await waitForStageExit(child)) return;
-  try {
-    process.kill(-child.pid, "SIGKILL");
-  } catch {
-    try { child.kill("SIGKILL"); } catch { /* best-effort */ }
-  }
-}
-
-function waitForStageExit(child: ChildProcess, graceMs = STAGE_TERMINATION_GRACE_MS): Promise<boolean> {
-  return new Promise((resolve) => {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      resolve(true);
-      return;
-    }
-    const timer = setTimeout(() => {
-      child.removeListener("exit", onExit);
-      resolve(false);
-    }, graceMs);
-    timer.unref?.();
-    const onExit = (): void => {
-      clearTimeout(timer);
-      resolve(true);
-    };
-    child.once("exit", onExit);
-  });
+/** @internal Focused process-lifecycle seam; production deposits use the same executor. */
+export function executeSelfEvolveStageProcessForTest(
+  executable: string,
+  args: readonly string[],
+  options: { cwd: string; timeoutMs?: number },
+): Promise<StageExecutionResult> {
+  return executeStageProcess(args, { ...options, executable });
 }
 
 function resolveDepositExecutor(): DepositExecutor {
@@ -898,7 +902,7 @@ export default function registerSelfEvolve(pi: ExtensionAPI): void {
     /** Redacted digest used for enrichment input (Phase 2). */
     digest?: string;
     /** Trajectory episodes for enrichment input (Phase 2). */
-    episodes?: Array<{ kind: string; tool: string; operation: string; outcomes: string[] }>;
+    episodes?: TrajectoryEpisode[];
   }): Promise<void> {
     if (sessionSignals >= config.maxSignalsPerSession) {
       state.suppressed++;
@@ -916,6 +920,7 @@ export default function registerSelfEvolve(pi: ExtensionAPI): void {
       skill: process.env[SELF_EVOLVE_SKILL_FLAG]?.trim() || "general",
       model: resolveSelfEvolveModel(params.ctx),
       ...(params.toolCalls && params.toolCalls.length > 0 ? { toolCalls: params.toolCalls } : {}),
+      ...(params.episodes && params.episodes.length > 0 ? { episodes: params.episodes } : {}),
       trigger: params.trigger,
     });
     // Persist the evidence file first so the stage template below is
@@ -1430,11 +1435,24 @@ export default function registerSelfEvolve(pi: ExtensionAPI): void {
         updateStatusBar(ctx);
         return;
       }
-      const evidence = buildEvidenceFromMessages(agentEnd.messages, config.maxEvidence);
+      const evidence = buildEvidenceFromMessages(agentEnd.messages, config.maxEvidence, (ref) => {
+        // Conservative cross-project filter: drop only absolute paths outside cwd.
+        // Relative paths are kept (cannot reliably distinguish a deep in-project
+        // path like `packages/x/test/y.ts` from a foreign `routing.py` by shape
+        // alone — existence checks over-aggress and lose 29% of in-project refs
+        // in a monorepo). Review/stage remains the authoritative scope gate.
+        const path = ref.replace(/:\d+$/, "");
+        if (!isAbsolute(path)) return true;
+        return !relative(ctx.cwd, resolve(path)).startsWith("..");
+      });
       const toolCalls = buildToolCallEvidence(agentEnd.messages, config.maxEvidence);
       const assistantText = lastAssistantLine(digest);
+      // Phase 1+2: tool trajectory (generic timeline + episodes) is computed up
+      // front so the knowledge-focused title and the classifier both see it.
+      const timeline = collectToolCallTimeline(agentEnd.messages, config.maxEvidence);
+      const episodes = buildTrajectoryEpisodes(timeline);
       const summary = summarizeText(assistantText || digest);
-      const title = makeTitle(summary);
+      const title = buildKnowledgeTitle(toolCalls, episodes, assistantText, summary);
       // Collection-side quality filter: trace fragments / progress reports are
       // never candidates — drop at the source and count as suppressed.
       if (isNoiseTitle(title)) {
@@ -1444,10 +1462,6 @@ export default function registerSelfEvolve(pi: ExtensionAPI): void {
       }
       // Phase 2C: tool trajectory feeds the classifier so a browser/computer_use
       // failure mode biases toward knowhow (pitfall) and carries a tools hint.
-      // Phase 1+2: generic ordered timeline + episodes (broader tool coverage)
-      // also feed the classifier hint and the semantic enrichment input.
-      const timeline = collectToolCallTimeline(agentEnd.messages, config.maxEvidence);
-      const episodes = buildTrajectoryEpisodes(timeline);
       const toolCallHint = toolCalls
         .filter((call) => call.outcome !== "ok")
         .map((call) => `${call.tool} ${call.outcome} ${call.action ?? ""} ${call.topic ?? ""}`)
@@ -1457,7 +1471,17 @@ export default function registerSelfEvolve(pi: ExtensionAPI): void {
         .map((ep) => `${ep.tool} ${ep.kind} ${ep.operation}`)
         .join(" ");
       const toolHint = [toolCallHint, episodeHint].filter(Boolean).join(" ");
-      const candidateType = classifyCandidateType(`${summary}\n${title}${toolHint ? `\n${toolHint}` : ""}`);
+      const candidateType = classifySync(signalTypeDomain, {
+        text: `${summary}\n${title}${toolHint ? `\n${toolHint}` : ""}`,
+      }).label;
+      // Knowledge-moment gate: drop turns with no knowledge signal (no failure,
+      // no reflective lexicon, no classifier hit) at the source. Replaces the
+      // prior unknown+failure gate with the lexicon-aware isKnowledgeMoment.
+      if (!isKnowledgeMoment(toolCalls, episodes, assistantText, candidateType)) {
+        state.suppressed++;
+        updateStatusBar(ctx);
+        return;
+      }
       void writeSignal({
         source: "agent_end",
         ctx,
@@ -1524,7 +1548,7 @@ export default function registerSelfEvolve(pi: ExtensionAPI): void {
         updateStatusBar(ctx);
         return;
       }
-      const candidateType = classifyCandidateType(summary);
+      const candidateType = classifySync(signalTypeDomain, { text: summary }).label;
       void writeSignal({
         source: "session_compact",
         ctx,
@@ -2003,6 +2027,13 @@ export default function registerSelfEvolve(pi: ExtensionAPI): void {
       }
 
       if (cmd === "panel" || cmd === "") {
+        if (!supportsCustomOverlay(ctx)) {
+          ctx.ui.notify(
+            "Self-evolve panel requires an interactive TUI. Use /self-evolve status|config|review|deposits for headless operations.",
+            "warning",
+          );
+          return;
+        }
         const panelView = await buildPanelView(ctx);
         await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
           const overlay = new SelfEvolveOverlay({

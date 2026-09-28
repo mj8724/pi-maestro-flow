@@ -1,16 +1,30 @@
-import type { MonitorSessionRow } from "./monitor-overlay.ts";
+import { type OverlayTheme } from "pi-maestro-settings-core/ui";
 import { type SupportedSettingsLocale } from "./locale.ts";
+export interface SessionSelectionRow {
+    correlationId: string;
+    displayName: string;
+    agentRole: string;
+    status: string;
+    idleSeconds: number;
+    source?: string;
+    kind?: "agent" | "window" | "remote";
+    bindable?: boolean;
+    ownerId?: string;
+    depth?: number;
+    parentCorrelationId?: string;
+}
 export interface SessionSendOverlayResult {
     target: string;
     message: string;
 }
 interface SessionSendOverlayCallbacks {
-    getSessions: () => MonitorSessionRow[];
+    getSessions: () => SessionSelectionRow[];
     close: (result: SessionSendOverlayResult | null) => void;
 }
 /** Small session picker used by /teammate-send. */
 export declare class SessionSendOverlay {
     private readonly cb;
+    private readonly theme?;
     private sessions;
     private cursor;
     private selected?;
@@ -20,10 +34,11 @@ export declare class SessionSendOverlay {
     private requestRender;
     private readonly t;
     private readonly localeDisposer;
-    constructor(cb: SessionSendOverlayCallbacks, locale?: SupportedSettingsLocale);
+    constructor(cb: SessionSendOverlayCallbacks, locale?: SupportedSettingsLocale, theme?: OverlayTheme | undefined);
     setRequestRender(fn: () => void): void;
+    private paint;
+    private paintBold;
     render(width: number): string[];
-    private frameLine;
     handleInput(data: string): void;
     private toggleSelection;
     private confirm;
@@ -31,7 +46,7 @@ export declare class SessionSendOverlay {
     dispose(): void;
 }
 export interface SessionSendOverlayDeps {
-    getSessions: () => MonitorSessionRow[];
+    getSessions: () => SessionSelectionRow[];
     locale?: SupportedSettingsLocale;
 }
 export declare function showSessionSendOverlay(ctx: {

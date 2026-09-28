@@ -8,6 +8,122 @@ import { dispatchChildIpcMessage } from "pi-maestro-teammate/v1/execution";
 import { registerTeammatePermissionBroker } from "pi-maestro-teammate/v1/child-extensions";
 import type { ActiveAgent, TeammateState } from "pi-maestro-teammate/v1/types";
 import { requestTeammateInteraction } from "../src/permissions/teammate-relay.ts";
+import {
+  publishTeammateCompactionCapability,
+  publishTeammateCompactionState,
+  publishTeammateCompactionWakeReceipt,
+} from "../src/compaction/teammate-compaction-relay.ts";
+
+
+test("compaction capability handshake identifies receipt-aware child runtimes", () => {
+  const previousChild = process.env.PI_TEAMMATE_CHILD;
+  const sendDescriptor = Object.getOwnPropertyDescriptor(process, "send");
+  const sent: Array<Record<string, unknown>> = [];
+  process.env.PI_TEAMMATE_CHILD = "1";
+  Object.defineProperty(process, "send", {
+    configurable: true,
+    value(message: Record<string, unknown>) { sent.push(message); return true; },
+  });
+  try {
+    assert.equal(publishTeammateCompactionCapability(4), true);
+    assert.deepEqual(sent, [{
+      type: "teammate_compaction_capability", version: 1, wakeProtocolVersion: 1,
+      runtimeGeneration: 4, correlationId: process.env.PI_TEAMMATE_CORRELATION_ID,
+    }]);
+  } finally {
+    if (sendDescriptor) Object.defineProperty(process, "send", sendDescriptor);
+    else delete (process as typeof process & { send?: unknown }).send;
+    if (previousChild === undefined) delete process.env.PI_TEAMMATE_CHILD;
+    else process.env.PI_TEAMMATE_CHILD = previousChild;
+  }
+});
+
+test("compaction telemetry isolates asynchronous closed-channel send failures", async () => {
+  const previousChild = process.env.PI_TEAMMATE_CHILD;
+  const sendDescriptor = Object.getOwnPropertyDescriptor(process, "send");
+  process.env.PI_TEAMMATE_CHILD = "1";
+  Object.defineProperty(process, "send", {
+    configurable: true,
+    value(_message: Record<string, unknown>, callback: (error: Error) => void) {
+      queueMicrotask(() => callback(Object.assign(new Error("closed"), { code: "EPIPE" })));
+      return false;
+    },
+  });
+  try {
+    assert.equal(publishTeammateCompactionCapability(4), false);
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+  } finally {
+    if (sendDescriptor) Object.defineProperty(process, "send", sendDescriptor);
+    else delete (process as typeof process & { send?: unknown }).send;
+    if (previousChild === undefined) delete process.env.PI_TEAMMATE_CHILD;
+    else process.env.PI_TEAMMATE_CHILD = previousChild;
+  }
+});
+
+test("compaction state advertises the correlated wake identity on the ordered IPC channel", () => {
+  const previousChild = process.env.PI_TEAMMATE_CHILD;
+  const previousCorrelation = process.env.PI_TEAMMATE_CORRELATION_ID;
+  const sendDescriptor = Object.getOwnPropertyDescriptor(process, "send");
+  const sent: Array<Record<string, unknown>> = [];
+  process.env.PI_TEAMMATE_CHILD = "1";
+  process.env.PI_TEAMMATE_CORRELATION_ID = "state-child";
+  Object.defineProperty(process, "send", {
+    configurable: true,
+    value(message: Record<string, unknown>) { sent.push(message); return true; },
+  });
+  try {
+    assert.equal(publishTeammateCompactionState({
+      recoveryId: "recovery", producer: "auto", generation: 7, phase: "continuation",
+      wakeProtocolVersion: 1, wakeId: "wake", wakeDeadlineAt: 1234,
+    }), true);
+    assert.deepEqual(sent, [{
+      type: "teammate_compaction_state", recoveryId: "recovery", producer: "auto",
+      generation: 7, phase: "continuation", wakeProtocolVersion: 1, wakeId: "wake", wakeDeadlineAt: 1234,
+      correlationId: "state-child",
+    }]);
+  } finally {
+    if (sendDescriptor) Object.defineProperty(process, "send", sendDescriptor);
+    else delete (process as typeof process & { send?: unknown }).send;
+    if (previousChild === undefined) delete process.env.PI_TEAMMATE_CHILD;
+    else process.env.PI_TEAMMATE_CHILD = previousChild;
+    if (previousCorrelation === undefined) delete process.env.PI_TEAMMATE_CORRELATION_ID;
+    else process.env.PI_TEAMMATE_CORRELATION_ID = previousCorrelation;
+  }
+});
+
+test("compaction wake receipt matches the teammate consumer envelope exactly", () => {
+  const previousChild = process.env.PI_TEAMMATE_CHILD;
+  const previousCorrelation = process.env.PI_TEAMMATE_CORRELATION_ID;
+  const sendDescriptor = Object.getOwnPropertyDescriptor(process, "send");
+  const sent: Array<Record<string, unknown>> = [];
+  process.env.PI_TEAMMATE_CHILD = "1";
+  process.env.PI_TEAMMATE_CORRELATION_ID = "wake-child";
+  Object.defineProperty(process, "send", {
+    configurable: true,
+    value(message: Record<string, unknown>) { sent.push(message); return true; },
+  });
+  try {
+    assert.equal(publishTeammateCompactionWakeReceipt({
+      recoveryId: "recovery", producer: "auto", generation: 7, wakeId: "wake",
+      state: "consumed", sequence: 3, deadlineAt: 1234, runtimeGeneration: 2,
+      sessionId: "session", branchCheckpointId: "checkpoint", messageId: "message",
+    }), true);
+    assert.deepEqual(sent, [{
+      type: "teammate_compaction_wake_receipt", version: 1,
+      recoveryId: "recovery", producer: "auto", generation: 7, wakeId: "wake",
+      state: "consumed", sequence: 3, deadlineAt: 1234, runtimeGeneration: 2,
+      sessionId: "session", branchCheckpointId: "checkpoint", messageId: "message",
+      correlationId: "wake-child",
+    }]);
+  } finally {
+    if (sendDescriptor) Object.defineProperty(process, "send", sendDescriptor);
+    else delete (process as typeof process & { send?: unknown }).send;
+    if (previousChild === undefined) delete process.env.PI_TEAMMATE_CHILD;
+    else process.env.PI_TEAMMATE_CHILD = previousChild;
+    if (previousCorrelation === undefined) delete process.env.PI_TEAMMATE_CORRELATION_ID;
+    else process.env.PI_TEAMMATE_CORRELATION_ID = previousCorrelation;
+  }
+});
 
 test("teammate relay reports synchronous IPC send failures explicitly", async () => {
   const previousChild = process.env.PI_TEAMMATE_CHILD;
@@ -27,6 +143,33 @@ test("teammate relay reports synchronous IPC send failures explicitly", async ()
   } finally {
     if (sendDescriptor) Object.defineProperty(process, "send", sendDescriptor);
     else delete (process as typeof process & { send?: unknown }).send;
+    if (previousChild === undefined) delete process.env.PI_TEAMMATE_CHILD;
+    else process.env.PI_TEAMMATE_CHILD = previousChild;
+  }
+});
+
+test("teammate relay treats a disconnected parent IPC as unavailable", async () => {
+  const previousChild = process.env.PI_TEAMMATE_CHILD;
+  const sendDescriptor = Object.getOwnPropertyDescriptor(process, "send");
+  const connectedDescriptor = Object.getOwnPropertyDescriptor(process, "connected");
+  let sends = 0;
+  process.env.PI_TEAMMATE_CHILD = "1";
+  Object.defineProperty(process, "send", {
+    configurable: true,
+    value() { sends += 1; return true; },
+  });
+  Object.defineProperty(process, "connected", { configurable: true, value: false });
+  try {
+    assert.deepEqual(
+      await requestTeammateInteraction("permission", {}, 50),
+      { ok: false, reason: "unavailable" },
+    );
+    assert.equal(sends, 0);
+  } finally {
+    if (sendDescriptor) Object.defineProperty(process, "send", sendDescriptor);
+    else delete (process as typeof process & { send?: unknown }).send;
+    if (connectedDescriptor) Object.defineProperty(process, "connected", connectedDescriptor);
+    else delete (process as typeof process & { connected?: unknown }).connected;
     if (previousChild === undefined) delete process.env.PI_TEAMMATE_CHILD;
     else process.env.PI_TEAMMATE_CHILD = previousChild;
   }
@@ -58,6 +201,30 @@ test("teammate relay reports asynchronous IPC callback failures explicitly", asy
   }
 });
 
+test("teammate relay treats a closed IPC pipe as unavailable without exposing EPIPE", async () => {
+  const previousChild = process.env.PI_TEAMMATE_CHILD;
+  const sendDescriptor = Object.getOwnPropertyDescriptor(process, "send");
+  process.env.PI_TEAMMATE_CHILD = "1";
+  Object.defineProperty(process, "send", {
+    configurable: true,
+    value(_message: unknown, callback: (error: NodeJS.ErrnoException | null) => void) {
+      queueMicrotask(() => callback(Object.assign(new Error("write EPIPE"), { code: "EPIPE" })));
+      return true;
+    },
+  });
+  try {
+    assert.deepEqual(
+      await requestTeammateInteraction("permission", {}, 50),
+      { ok: false, reason: "unavailable" },
+    );
+  } finally {
+    if (sendDescriptor) Object.defineProperty(process, "send", sendDescriptor);
+    else delete (process as typeof process & { send?: unknown }).send;
+    if (previousChild === undefined) delete process.env.PI_TEAMMATE_CHILD;
+    else process.env.PI_TEAMMATE_CHILD = previousChild;
+  }
+});
+
 test("teammate relay reports response timeout separately from send failure", async () => {
   const previousChild = process.env.PI_TEAMMATE_CHILD;
   const sendDescriptor = Object.getOwnPropertyDescriptor(process, "send");
@@ -72,6 +239,33 @@ test("teammate relay reports response timeout separately from send failure", asy
     assert.deepEqual(result, { ok: false, reason: "timeout" });
   } finally {
     clearTimeout(keepAlive);
+    if (sendDescriptor) Object.defineProperty(process, "send", sendDescriptor);
+    else delete (process as typeof process & { send?: unknown }).send;
+    if (previousChild === undefined) delete process.env.PI_TEAMMATE_CHILD;
+    else process.env.PI_TEAMMATE_CHILD = previousChild;
+  }
+});
+
+test("teammate relay announces requestId cancellation before settling an abort", async () => {
+  const previousChild = process.env.PI_TEAMMATE_CHILD;
+  const sendDescriptor = Object.getOwnPropertyDescriptor(process, "send");
+  const sent: Array<Record<string, unknown>> = [];
+  process.env.PI_TEAMMATE_CHILD = "1";
+  Object.defineProperty(process, "send", {
+    configurable: true,
+    value(message: Record<string, unknown>) { sent.push(message); return true; },
+  });
+  const controller = new AbortController();
+  try {
+    const pending = requestTeammateInteraction("question", {}, 60_000, controller.signal);
+    controller.abort();
+    const cancellation = sent.at(-1);
+    assert.equal(cancellation?.type, "teammate_proxy_cancel");
+    assert.equal(cancellation?.requestId, sent[0]?.requestId);
+    assert.equal(cancellation?.reason, "aborted");
+    assert.deepEqual(await pending, { ok: false, reason: "aborted" });
+    assert.equal(sent.filter((message) => message.type === "teammate_proxy_cancel").length, 1);
+  } finally {
     if (sendDescriptor) Object.defineProperty(process, "send", sendDescriptor);
     else delete (process as typeof process & { send?: unknown }).send;
     if (previousChild === undefined) delete process.env.PI_TEAMMATE_CHILD;

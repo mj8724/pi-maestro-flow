@@ -1,5 +1,6 @@
 import type { MailboxHostRegistry } from "pi-maestro-teammate/v1/mailbox";
 import type { SessionMessageRequest, SessionMessageResult } from "pi-maestro-teammate/v1/sessions";
+import { isSshAttachmentControlInput } from "./target-routing.ts";
 import { tuiT } from "./tui-i18n.ts";
 
 export interface AgentInputTarget {
@@ -34,6 +35,18 @@ export interface AgentInputRegistries {
 
 export type AgentInputRegistryProvider = MailboxHostRegistry | AgentInputRegistries;
 
+export function isLegacyTodoOverlayInput(data: string): boolean {
+	return data === "\x1bT";
+}
+
+/** Inputs owned by the local Pi host rather than the selected Agent/Window route. */
+export function isLocalInputText(text: string): boolean {
+	return text.startsWith("/")
+		|| text.startsWith("!")
+		|| text.trim().toLocaleLowerCase("en") === "#ssh"
+		|| isSshAttachmentControlInput(text);
+}
+
 function inputRegistries(provider: AgentInputRegistryProvider | undefined): AgentInputRegistries {
 	if (provider && "deliverAgentMessage" in provider) return { mailbox: provider };
 	return provider ?? {};
@@ -52,8 +65,7 @@ export async function routeAgentInput(
 ): Promise<"continue" | "handled"> {
 	const hasImages = (event.images?.length ?? 0) > 0;
 	const interactive = event.source === "interactive" && (event.text.trim().length > 0 || hasImages);
-	const synthetic = event.text.startsWith("/") || event.text.startsWith("!");
-	if (!interactive || synthetic || !target) return "continue";
+	if (!interactive || isLocalInputText(event.text) || !target) return "continue";
 
 	if (hasImages) {
 		ui.notify(tuiT("notice.agentImage", { label: target.label }), "warning");

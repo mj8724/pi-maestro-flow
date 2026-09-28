@@ -10,11 +10,13 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import crossSpawn from "cross-spawn";
 import { type AgentConfig } from "../agents/agents.ts";
-import type { SingleResult, Usage, AgentProgress, AgentTerminalStatus } from "../shared/types.ts";
+import type { SingleResult, Usage, AgentProgress, AgentTerminalStatus, AgentTurnEvent, AgentTurnTriggerContextV1, MessageProvenanceV1, TeammateResultPublicationResult } from "../shared/types.ts";
+import type { RuntimeActorHostClient } from "../runtime-broker/actor-host.ts";
 import { type LeaseToken } from "./session-handoff.ts";
 import { type ResolvedModelRegistrationRouting, type TeammateTaskType } from "../models/model-routing.ts";
 import type { DispatchAuthorityProjection } from "../models/model-registry.ts";
 import type { ModelHealthCoordinator } from "../models/model-circuit-breaker.ts";
+import type { TeammatePlacementV1 } from "pi-maestro-fabric-core/v1/placement";
 import type { BackendRegistry, ResolvedBackend } from "pi-maestro-backend-core/v1/registry";
 import type { TeammateModelCapability } from "../models/model-catalog.ts";
 import { type ModelCircuitBreaker } from "../models/model-circuit-breaker.ts";
@@ -71,6 +73,8 @@ export interface TeammateTaskSpec {
      * to load each one; see runs/briefing.ts.
      */
     briefing?: string[];
+    /** Admitted Fabric route constraining this task to one Agent Endpoint. */
+    placement?: TeammatePlacementV1;
 }
 export type TeammateMode = "default" | "expert";
 export interface RunTeammateParams {
@@ -91,6 +95,8 @@ export interface RunTeammateParams {
     fallbackModels?: string[];
     thinking?: TeammateThinkingInput;
     cwd?: string;
+    /** Default Fabric route placement for tasks that name none. */
+    placement?: TeammatePlacementV1;
     timeoutMs?: number;
     outputSchema?: Record<string, unknown>;
     concurrency?: number;
@@ -107,6 +113,13 @@ export interface RunTeammateParams {
      * defaults to the global ceiling (MAX_DEFAULT_DEPTH).
      */
     maxNestingDepth?: number;
+    /**
+     * Overrides the child Pi subprocess steer-queue drain mode for this
+     * dispatch. "all" co-injects all queued steers in one assistant turn;
+     * "one-at-a-time" consumes one steer per turn. Omit to inherit the child's
+     * Pi settings (default "one-at-a-time").
+     */
+    steeringMode?: "all" | "one-at-a-time";
 }
 /** Parameters for the internal single-agent execution primitive. */
 export interface RunSingleTeammateParams {
@@ -130,6 +143,8 @@ export interface RunSingleTeammateParams {
     todos?: string[];
     /** Lazy background references appended to the task prompt (see runs/briefing.ts). */
     briefing?: string[];
+    /** Admitted Fabric route constraining this task to one Agent Endpoint. */
+    placement?: TeammatePlacementV1;
 }
 export interface ModelRegistryDispatchContext {
     readonly authority: DispatchAuthorityProjection;
@@ -138,6 +153,16 @@ export interface ModelRegistryDispatchContext {
     readonly modelHealthCoordinator: ModelHealthCoordinator;
     readonly plansByCorrelationId: ReadonlyMap<string, ResolvedModelRegistrationRouting>;
     readonly resolutionsByCorrelationId: ReadonlyMap<string, ReadonlyMap<string, ResolvedBackend>>;
+}
+/**
+ * A canonical publication listener explicitly reported that its immutable
+ * agent:// resource was not durably acknowledged. This is distinct from an
+ * unrelated observer error, which remains advisory.
+ */
+export declare class TeammatePublicationCaptureError extends Error {
+    readonly code: "TEAMMATE_PUBLICATION_CAPTURE";
+    readonly captureError: unknown;
+    constructor(correlationId: string, captureError?: unknown);
 }
 export interface RunTeammateOptions {
     baseCwd: string;
@@ -173,6 +198,14 @@ export interface RunTeammateOptions {
      * than run it on this machine.
      */
     remoteManagerOf?: () => import("pi-maestro-backends/remote").RemoteWorkerManagerLike;
+    /**
+     * The host's Fabric route resolver.
+     *
+     * Omitted by a dispatch that owns no Fabric wiring, which makes the Fabric
+     * backend fail to load and the dispatch refuse a placed task by name rather
+     * than run it on this machine.
+     */
+    fabricRouteResolverOf?: import("../backends/registry-host.ts").FabricRouteResolverDispatchWiring;
     modelCapabilities?: readonly TeammateModelCapability[];
     modelCircuitBreaker?: ModelCircuitBreaker;
     /**
@@ -206,6 +239,8 @@ export interface RunTeammateOptions {
      */
     maxDispatchDepth?: number;
     signal?: AbortSignal;
+    /** Optional shared Runtime Broker actor host; omitted creates a run-scoped host from PI_RUNTIME_BROKER. */
+    runtimeActorHost?: RuntimeActorHostClient;
     onProgress?: (data: AgentProgress) => void;
     onRetry?: (retry: {
         correlationId: string;
@@ -222,6 +257,18 @@ export interface RunTeammateOptions {
     sessionDir?: string;
     /** Additional child-only environment values (never applied to the host). */
     childEnvironment?: Record<string, string | undefined>;
+    /** Attribution for the original task prompt; malformed input is downgraded to strict unknown. */
+    initialMessageProvenance?: MessageProvenanceV1;
+    /** Per-task attribution for graph runs; takes precedence over the shared initial value. */
+    initialMessageProvenanceOf?: (correlationId: string) => MessageProvenanceV1 | undefined;
+    /** Stable logical identity reused by every physical model candidate in this run. */
+    initialTurnContext?: AgentTurnTriggerContextV1;
+    /** Low-level loop offset owned by this physical model-candidate process. */
+    turnLoopSeqOffset?: number;
+    /** Whether this attempt owns publication of the initial trigger-enqueued edge. */
+    emitInitialTurnTrigger?: boolean;
+    /** Transport-sidecar sink for canonical logical-turn lifecycle events. */
+    recordTurnEvent?: (event: AgentTurnEvent) => void;
     initialLeaseToken?: LeaseToken | ((correlationId: string) => LeaseToken | undefined);
     onChildSpawned?: (stdin: import("node:stream").Writable, sendControl: (message: Record<string, unknown>) => boolean, sessionDir?: string, correlationId?: string, 
     /** Runtime generation of the spawning run, mirroring onChildClosed. */
@@ -260,9 +307,10 @@ export interface RunTeammateOptions {
     }) => void;
     /**
      * Runs once when the final consumable result is published, before the caller
-     * or a DAG dependent can observe it. Observer failures are non-fatal.
+     * or a DAG dependent can observe it. Observer failures are non-fatal; a
+     * returned publication result can explicitly reject canonical capture.
      */
-    onResultPublished?: (result: SingleResult, originCwd: string) => void | Promise<void>;
+    onResultPublished?: (result: SingleResult, originCwd: string) => TeammateResultPublicationResult | void | Promise<TeammateResultPublicationResult | void>;
     onTurnComplete?: (result: SingleResult, terminalStatus?: AgentTerminalStatus) => void;
     /** Physical child-process reclamation, independent of logical turn settlement. */
     onReclamationOutcome?: (correlationId: string, outcome: ChildReclamationOutcome) => void;
@@ -282,6 +330,16 @@ export interface RunTeammateOptions {
     toolExecutionHeartbeatMs?: number;
     /** @internal Test seam for the interrupting-steer acknowledgement deadline. */
     interruptingSteerTimeoutMs?: number;
+    /** @internal Test seam for model selection, set_model and resume acknowledgement deadlines. */
+    modelSwitchAckTimeoutMs?: number;
+    /**
+     * Pi subprocess steer-queue drain mode. "all" injects every queued steer
+     * message in a single assistant turn (co-injection); "one-at-a-time" (the
+     * Pi default, left implicit) consumes one steer per turn. Only "all" is
+     * sent to the child via `set_steering_mode`; omitting this field keeps the
+     * child's inherited Pi settings.
+     */
+    steeringMode?: "all" | "one-at-a-time";
     /** @internal Foreground wait window before the extension detaches a still-running task. */
     foregroundMaxRunMs?: number;
 }
@@ -308,6 +366,14 @@ export interface NormalizedTask {
     todos?: string[];
     /** Lazy background references (see TeammateTaskSpec.briefing). */
     briefing?: string[];
+    /**
+     * Admitted Fabric route constraining this task to one Agent Endpoint.
+     *
+     * Present only for a placed dispatch: the origin host still owns model
+     * fallback, recovery, reclamation, and completion publication, and the route
+     * may never fall back to another Endpoint.
+     */
+    placement?: TeammatePlacementV1;
 }
 /**
  * Project one normalized task into the params `runSingleTeammate` takes.
@@ -373,11 +439,29 @@ export declare const MODEL_FALLBACK_RESUME_PROMPT: string;
 export declare function correlationSessionDirectoryName(correlationId: string): string;
 export declare function extractTextContent(event: JsonLineEvent): string | undefined;
 /**
+ * Optional context for distinguishing a final assistant turn from an interim
+ * text-only turn emitted while tool calls are still in flight. Without this,
+ * an LLM that narrates progress mid-task ("starting the read-only scan...") can
+ * trip result-ready and publish a consumable result before its tool work is
+ * done, leaving the lifecycle waiting for an `agent_settled` that never comes.
+ */
+export interface ResultReadyTurnContext {
+    /** Tools that have started but not yet produced a result (in-flight). */
+    inFlightToolCount?: number;
+    /** Tools that have completed in this run so far. */
+    completedToolCount?: number;
+}
+/**
  * Pi's `agent_end` remains the authoritative terminal event. This stricter
  * `turn_end` shape means the model has supplied a usable final answer while
  * the child may still be waiting to publish its lifecycle confirmation.
+ *
+ * When `context` is supplied, a text-only turn is treated as interim (not
+ * result-ready) if tools are still in flight: the narration likely precedes
+ * the tool results rather than being the final answer. Without `context` the
+ * original strict shape check is preserved (backward compatible).
  */
-export declare function isPiResultReadyTurn(event: Record<string, unknown>): boolean;
+export declare function isPiResultReadyTurn(event: Record<string, unknown>, context?: ResultReadyTurnContext): boolean;
 export interface StructuredOutputCandidate {
     value: unknown;
     toolCallId?: string;
@@ -407,6 +491,7 @@ export declare const EXECUTION_BUFFER_LIMITS: Readonly<{
     transcriptBytes: number;
 }>;
 export declare function truncateUtf8Tail(value: string, maxBytes: number): string;
+export declare function truncateUtf8Head(value: string, maxBytes: number): string;
 export declare function appendUtf8Tail(current: string, addition: string, maxBytes: number): string;
 export type TranscriptEntry = {
     role: string;
@@ -509,22 +594,51 @@ export declare function buildExpertLeaderPrompt(objective: string): string;
 export declare function prepareTeammateMode(params: RunTeammateParams): RunTeammateParams;
 /** Normalize the tasks-only public contract into executable graph tasks. */
 export declare function normalizeTeammateParams(params: RunTeammateParams): NormalizeTeammateResult;
-export declare let resolvedPiEntryPoint: string | null | undefined;
-export declare function resolvePiEntryPoint(): string | null;
+export type PiLaunchSource = "override" | "path-native" | "windows-shim" | "host-entry" | "path-fallback";
+export interface PiLaunchSpec {
+    command: string;
+    argsPrefix: string[];
+    source: PiLaunchSource;
+}
 export interface PiSpawnCommandOptions {
     envBinary?: string | null;
     entryPoint?: string | null;
     platform?: NodeJS.Platform;
+    pathValue?: string | null;
+    argv?: readonly string[];
+    execPath?: string;
+    appData?: string | null;
+    /** @internal deterministic filesystem seam for focused launcher tests. */
+    isFile?: (candidate: string) => boolean;
+    /** @internal deterministic package-manifest seam for focused launcher tests. */
+    readTextFile?: (candidate: string) => string;
 }
-export declare function getPiSpawnCommand(args: string[], options?: PiSpawnCommandOptions): {
-    command: string;
+export declare let resolvedPiEntryPoint: string | null | undefined;
+/**
+ * Resolve process.argv[1] only when its owning package manifest proves it is
+ * Pi's declared CLI. A generic .js/.mjs suffix is never evidence of identity.
+ */
+export declare function resolvePiEntryPoint(): string | null;
+export declare function resolvePiLaunchSpec(options?: PiSpawnCommandOptions): PiLaunchSpec;
+export declare function getPiSpawnCommand(args: string[], options?: PiSpawnCommandOptions): PiLaunchSpec & {
     args: string[];
     shell: false;
 };
+export interface PiLaunchDiagnostic {
+    type: "teammate_pi_launch_diagnostic";
+    source: PiLaunchSource;
+    phase: "spawn" | "child-error" | "close";
+    exitCode: number | null;
+    signal: NodeJS.Signals | null;
+    stderrTail: string;
+}
+export declare function piLaunchDiagnostic(launch: Pick<PiLaunchSpec, "source">, phase: PiLaunchDiagnostic["phase"], exitCode: number | null, signal: NodeJS.Signals | null, stderr: string): PiLaunchDiagnostic;
+export declare function formatPiLaunchDiagnostic(diagnostic: PiLaunchDiagnostic): string;
 export interface InteractiveTerminalLaunchOptions {
     platform?: NodeJS.Platform;
     terminalCommand?: string;
     title?: string;
+    env?: NodeJS.ProcessEnv;
 }
 export interface InteractiveTerminalLaunchSpec {
     command: string;
@@ -541,12 +655,13 @@ export interface ProcessTreeByPidOptions {
     spawnProcess?: typeof crossSpawn;
     killProcess?: typeof process.kill;
     isProcessAlive?: (pid: number) => boolean;
+    taskkillTimeoutMs?: number;
     graceMs?: number;
     pollMs?: number;
     sleep?: (ms: number) => Promise<void>;
 }
 /** Terminate an explicitly owned process tree; callers must revalidate PID ownership first. */
-export declare function terminateProcessTreeByPid(pid: number, options?: ProcessTreeByPidOptions): Promise<void>;
+export declare function terminateProcessTreeByPid(pid: number, options?: ProcessTreeByPidOptions): Promise<"stopped" | "already-exited">;
 /** Maximum number of teammate-agent levels below the main agent. */
 export declare const MAX_DEFAULT_DEPTH = 2;
 export declare const DEFAULT_MAX_AGENTS = 15;
@@ -648,6 +763,14 @@ export declare function validateModelSpecifier(model: string): string;
  */
 export declare function validateBackendModelSpecifier(model: string): string;
 export declare function resolveModelSpecifier(model: string, modelCapabilities?: readonly TeammateModelCapability[]): string;
+export declare function buildInheritedExtensionArgs(primaryExtensionPath: string): string[];
+export declare function managedWindowSpawnEnv(environment?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
+export interface ManagedWindowArgsOptions {
+    sessionName: string;
+    presentation: "headless" | "interactive";
+    forkSessionFile?: string;
+}
+export declare function buildManagedWindowPiArgs(options: ManagedWindowArgsOptions): string[];
 export declare function buildPiArgs(agentConfig: AgentConfig, params: RunSingleTeammateParams, systemPromptFile: string, modelOverride?: string, sessionDir?: string, forkSessionFile?: string, schemaFile?: string, modelCapabilities?: readonly TeammateModelCapability[], resumeSessionFile?: string): string[];
 export declare const PRIVATE_DIRECTORY_MODE = 448;
 export declare const PRIVATE_FILE_MODE = 384;
@@ -675,6 +798,9 @@ export declare function cleanupFile(filePath: string): void;
 export declare function createProgress(agent: string, startTime: number): AgentProgress;
 export declare const CHILD_TERMINATION_GRACE_MS = 5000;
 export declare const RESULT_READY_GRACE_MS = 60000;
+export declare const RESULT_READY_GRACE_EXTENDED_MS = 120000;
+/** Select one consistent lifecycle grace for text and structured-output lanes. */
+export declare function resultReadyGraceMsFor(completedToolCount: number, overrideMs?: number): number;
 export declare const STRUCTURED_OUTPUT_RECOVERY_TIMEOUT_MS = 60000;
 export declare const OUTPUT_LIMIT_RECOVERY_TIMEOUT_MS: number;
 export declare const FIRST_ACTIVITY_TIMEOUT_MS = 120000;
@@ -729,6 +855,8 @@ export declare function findStructuredOutputSchemaHazard(schema: Record<string, 
 export type ChildReclamationOutcome = {
     status: "reclaimed";
     forced: boolean;
+    /** False when the direct child exited but Windows taskkill never confirmed its tree sweep. */
+    treeCleanupConfirmed?: false;
 } | {
     status: "unreaped";
     forced: boolean;

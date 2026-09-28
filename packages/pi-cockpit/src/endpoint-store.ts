@@ -1,16 +1,29 @@
 import type {
+	ExternalAgentProjectionV1,
+} from "pi-maestro-teammate/v1/external-agent-projections";
+import type {
 	SessionEndpoint,
 	SessionHostSnapshot,
 	SessionMessageRequest,
 	SessionMessageResult,
-	SessionMonitorOptions,
 	SessionViewMode,
 	WindowThreadEntry,
 } from "pi-maestro-teammate/v1/sessions";
 import { sanitizeExtensionStatusText } from "./extension-status.ts";
-import type { AgentRow } from "./types.ts";
+import type {
+	AgentRow,
+	FabricEndpointStatus,
+	FabricHealth,
+	FabricMonitorConnector,
+	FabricMonitorCursor,
+	FabricMonitorDevice,
+	FabricMonitorEndpoint,
+	FabricMonitorSnapshot,
+	FabricStoreKind,
+} from "./types.ts";
 
 export const SESSION_HOST_REGISTRY_EVENT = "teammate:sessions";
+export const FABRIC_MONITOR_SNAPSHOT_EVENT = "fabric:monitor-snapshot";
 export const SESSION_HOST_REGISTRY_KEY = Symbol.for("pi-maestro-teammate.session-host-registry.v1");
 export const LEGACY_MAIN_ENDPOINT_ID = "cockpit-session/v1/main";
 export const MONITOR_CONTROL_ENDPOINT_PREFIX = "cockpit-session/v1/window-control/";
@@ -28,7 +41,6 @@ export interface SessionHostRegistryLike {
 	): () => void;
 	send?(request: SessionMessageRequest): Promise<SessionMessageResult>;
 	requestWindowMode?(action: "enter" | "exit"): Promise<void>;
-	setMonitored?(endpointId: string, enabled: boolean, options?: SessionMonitorOptions): Promise<void>;
 	router?: SessionMessageRouterLike;
 }
 
@@ -49,11 +61,14 @@ export interface CockpitEndpoint {
 	contentRevision: string;
 	/** Changes only when user-visible output changes, not for heartbeat/status churn. */
 	outputRevision?: string;
-	/** Exact selector passed to SessionHostRegistry.send/MessageRouter. */
+	/** Exact selector passed to SessionHostRegistry.send/MessageRouter. Empty for read-only external projections. */
 	routeSelector: string;
-	source: "registry" | "legacy";
+	source: "registry" | "legacy" | "external";
+	/** External agents are display-only and never participate in teammate routing. */
+	readOnly?: boolean;
 	registryEndpoint?: SessionEndpoint;
 	agentRow?: AgentRow;
+	externalAgent?: ExternalAgentProjectionV1;
 	contextPressure?: number;
 	agentCount?: number;
 	remoteAgents?: readonly SessionEndpoint[];
@@ -63,10 +78,10 @@ export interface EndpointStoreSnapshot {
 	contentRevision: string;
 	mainEndpointId: string;
 	viewMode: SessionViewMode;
-	monitoredEndpointIds: readonly string[];
 	endpoints: readonly CockpitEndpoint[];
 	windows: readonly CockpitEndpoint[];
 	thread: readonly WindowThreadEntry[];
+	fabric?: FabricMonitorSnapshot;
 }
 
 export interface EndpointStoreOptions {
@@ -80,10 +95,22 @@ export function isMonitorControlEndpoint(endpoint: CockpitEndpoint | undefined):
 export interface EndpointStoreConnectOptions {
 	registry?: SessionHostRegistryLike;
 	events?: SessionEventSource;
+	/** Current Cockpit Pi session; stale registry generations are rejected. */
+	sessionId?: string;
 }
 
 function legacyAgentEndpointId(correlationId: string): string {
 	return `cockpit-session/v1/agent/${encodeURIComponent(correlationId)}`;
+}
+
+function externalAgentEndpointId(projection: ExternalAgentProjectionV1): string {
+	return `cockpit-session/v1/external/${encodeURIComponent(projection.source)}/${encodeURIComponent(projection.id)}`;
+}
+
+function externalEndpointStatus(status: ExternalAgentProjectionV1["status"]): SessionEndpoint["status"] {
+	if (status === "sleeping") return "sleeping";
+	if (status === "done" || status === "failed" || status === "terminated") return "settled";
+	return "running";
 }
 
 function endpointLogicalKey(endpoint: Pick<SessionEndpoint, "kind" | "correlationId">): string {
@@ -93,6 +120,169 @@ function endpointLogicalKey(endpoint: Pick<SessionEndpoint, "kind" | "correlatio
 function cleanLabel(value: string | undefined, fallback: string): string {
 	const clean = sanitizeExtensionStatusText(value ?? "").trim();
 	return clean || fallback;
+}
+
+const FABRIC_MONITOR_MAX_ITEMS = 100;
+const FABRIC_MONITOR_MAX_BYTES = 64 * 1024;
+const FABRIC_STORE_KINDS: readonly FabricStoreKind[] = ["registry", "lease", "presence", "invocation", "event"];
+const FABRIC_HEALTH_VALUES: readonly FabricHealth[] = ["online", "degraded", "offline", "disabled", "unknown"];
+const FABRIC_ENDPOINT_STATUS_VALUES: readonly FabricEndpointStatus[] = ["unknown", "online", "offline", "disabled"];
+
+function record(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" && !Array.isArray(value)
+		? value as Record<string, unknown>
+		: undefined;
+}
+
+function safeFabricIdentifier(value: unknown): string | undefined {
+	return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(value)
+		? value
+		: undefined;
+}
+
+function safeFabricInteger(value: unknown, minimum = 0): number | undefined {
+	return Number.isSafeInteger(value) && (value as number) >= minimum ? value as number : undefined;
+}
+
+function fabricJsonByteLength(value: unknown): number | undefined {
+	try {
+		const serialized = JSON.stringify(value);
+		return serialized === undefined ? undefined : new TextEncoder().encode(serialized).byteLength;
+	} catch {
+		return undefined;
+	}
+}
+
+function parseFabricMonitorSnapshot(value: unknown): FabricMonitorSnapshot | undefined {
+	try {
+		const bytes = fabricJsonByteLength(value);
+		if (bytes === undefined || bytes > FABRIC_MONITOR_MAX_BYTES) return undefined;
+		const input = record(value);
+		if (!input || input.version !== 1) return undefined;
+		const sourceId = safeFabricIdentifier(input.sourceId);
+		const revision = safeFabricInteger(input.revision, 1);
+		const capturedAt = safeFabricInteger(input.capturedAt);
+		if (!sourceId || revision === undefined || capturedAt === undefined || typeof input.truncated !== "boolean") return undefined;
+		if (!Array.isArray(input.cursors) || !Array.isArray(input.connectors)
+			|| !Array.isArray(input.devices) || !Array.isArray(input.endpoints)) return undefined;
+		const totalItems = input.connectors.length + input.devices.length + input.endpoints.length;
+		if (totalItems > FABRIC_MONITOR_MAX_ITEMS || input.itemCount !== totalItems) return undefined;
+
+		const cursors: FabricMonitorCursor[] = [];
+		const cursorKinds = new Set<FabricStoreKind>();
+		if (input.cursors.length > FABRIC_STORE_KINDS.length) return undefined;
+		for (const value of input.cursors) {
+			const item = record(value);
+			const storeKind = item?.storeKind;
+			const cursor = safeFabricInteger(item?.cursor);
+			if (!item || !FABRIC_STORE_KINDS.includes(storeKind as FabricStoreKind)
+				|| cursor === undefined || item.handle !== `fabric:${storeKind}`
+				|| cursorKinds.has(storeKind as FabricStoreKind)) return undefined;
+			cursorKinds.add(storeKind as FabricStoreKind);
+			cursors.push(Object.freeze({
+				handle: item.handle as string,
+				storeKind: storeKind as FabricStoreKind,
+				cursor,
+			}));
+		}
+
+		const connectors: FabricMonitorConnector[] = [];
+		for (const value of input.connectors) {
+			const item = record(value);
+			const connectorId = safeFabricIdentifier(item?.connectorId);
+			const health = item?.health;
+			const revision = safeFabricInteger(item?.revision);
+			const connectionId = item?.connectionId === undefined ? undefined : safeFabricIdentifier(item.connectionId);
+			const connectionGeneration = item?.connectionGeneration === undefined
+				? undefined
+				: safeFabricInteger(item.connectionGeneration, 1);
+			if (!item || item.kind !== "connector" || !connectorId
+				|| !FABRIC_HEALTH_VALUES.includes(health as FabricHealth)
+				|| typeof item.label !== "string" || typeof item.transport !== "string"
+				|| typeof item.enabled !== "boolean" || revision === undefined
+				|| (item.connectionId !== undefined && connectionId === undefined)
+				|| (item.connectionGeneration !== undefined && connectionGeneration === undefined)) return undefined;
+			connectors.push(Object.freeze({
+				kind: "connector",
+				connectorId,
+				label: sanitizeExtensionStatusText(item.label),
+				transport: sanitizeExtensionStatusText(item.transport),
+				health: health as FabricHealth,
+				enabled: item.enabled,
+				revision,
+				...(connectionId === undefined ? {} : { connectionId }),
+				...(connectionGeneration === undefined ? {} : { connectionGeneration }),
+			}));
+		}
+
+		const devices: FabricMonitorDevice[] = [];
+		for (const value of input.devices) {
+			const item = record(value);
+			const deviceId = safeFabricIdentifier(item?.deviceId);
+			const connectorId = safeFabricIdentifier(item?.connectorId);
+			const health = item?.health;
+			const revision = safeFabricInteger(item?.revision);
+			if (!item || item.kind !== "device" || !deviceId || !connectorId
+				|| !FABRIC_HEALTH_VALUES.includes(health as FabricHealth)
+				|| typeof item.label !== "string" || typeof item.enabled !== "boolean"
+				|| revision === undefined) return undefined;
+			devices.push(Object.freeze({
+				kind: "device",
+				deviceId,
+				connectorId,
+				label: sanitizeExtensionStatusText(item.label),
+				health: health as FabricHealth,
+				enabled: item.enabled,
+				revision,
+			}));
+		}
+
+		const endpoints: FabricMonitorEndpoint[] = [];
+		for (const value of input.endpoints) {
+			const item = record(value);
+			const endpointId = safeFabricIdentifier(item?.endpointId);
+			const deviceId = safeFabricIdentifier(item?.deviceId);
+			const connectorId = safeFabricIdentifier(item?.connectorId);
+			const health = item?.health;
+			const status = item?.status;
+			const generation = safeFabricInteger(item?.generation, 1);
+			const revision = safeFabricInteger(item?.revision);
+			if (!item || item.kind !== "endpoint" || !endpointId || !deviceId || !connectorId
+				|| (item.endpointKind !== "agent" && item.endpointKind !== "mcp")
+				|| !FABRIC_HEALTH_VALUES.includes(health as FabricHealth)
+				|| !FABRIC_ENDPOINT_STATUS_VALUES.includes(status as FabricEndpointStatus)
+				|| typeof item.label !== "string" || generation === undefined || revision === undefined) return undefined;
+			endpoints.push(Object.freeze({
+				kind: "endpoint",
+				endpointId,
+				deviceId,
+				connectorId,
+				endpointKind: item.endpointKind,
+				label: sanitizeExtensionStatusText(item.label),
+				health: health as FabricHealth,
+				status: status as FabricEndpointStatus,
+				generation,
+				revision,
+			}));
+		}
+
+		const snapshot: FabricMonitorSnapshot = Object.freeze({
+			version: 1,
+			sourceId,
+			revision,
+			capturedAt,
+			truncated: input.truncated,
+			itemCount: totalItems,
+			cursors: Object.freeze(cursors),
+			connectors: Object.freeze(connectors),
+			devices: Object.freeze(devices),
+			endpoints: Object.freeze(endpoints),
+		});
+		const storedBytes = fabricJsonByteLength(snapshot);
+		return storedBytes !== undefined && storedBytes <= FABRIC_MONITOR_MAX_BYTES ? snapshot : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 /** Stable 32-bit FNV-1a. This is change detection, not a security boundary. */
@@ -131,6 +321,54 @@ function sessionSnapshot(value: unknown): SessionHostSnapshot | undefined {
 	return snapshot as SessionHostSnapshot;
 }
 
+interface LocalSessionProjection {
+	workspaceId: string;
+	sessionId: string;
+	sourceId: string;
+	generation: number;
+}
+
+function localSessionProjection(endpoint: SessionEndpoint | undefined): LocalSessionProjection | undefined {
+	if (!endpoint
+		|| endpoint.scope !== "local"
+		|| endpoint.kind !== "root"
+		|| endpoint.workspaceId.length === 0
+		|| typeof endpoint.sessionId !== "string"
+		|| endpoint.sessionId.length === 0
+		|| typeof endpoint.sourceId !== "string"
+		|| endpoint.sourceId.length === 0
+		|| !Number.isSafeInteger(endpoint.generation)
+		|| (endpoint.generation ?? 0) < 1) return undefined;
+	return {
+		workspaceId: endpoint.workspaceId,
+		sessionId: endpoint.sessionId,
+		sourceId: endpoint.sourceId,
+		generation: endpoint.generation!,
+	};
+}
+
+function sameLocalSessionProjection(
+	left: LocalSessionProjection,
+	right: LocalSessionProjection,
+): boolean {
+	return left.workspaceId === right.workspaceId
+		&& left.sessionId === right.sessionId
+		&& left.sourceId === right.sourceId
+		&& left.generation === right.generation;
+}
+
+function localEndpointsMatchProjection(
+	endpoints: readonly SessionEndpoint[],
+	projection: LocalSessionProjection,
+): boolean {
+	return endpoints.every((endpoint) => endpoint.scope !== "local" || (
+		endpoint.workspaceId === projection.workspaceId
+		&& endpoint.sessionId === projection.sessionId
+		&& endpoint.sourceId === projection.sourceId
+		&& endpoint.generation === projection.generation
+	));
+}
+
 export function isSessionHostRegistryLike(value: unknown): value is SessionHostRegistryLike {
 	if (!value || typeof value !== "object") return false;
 	const registry = value as Partial<SessionHostRegistryLike>;
@@ -143,11 +381,16 @@ function sameOwner(left: SessionEndpoint, right: SessionEndpoint): boolean {
 		&& left.ownerNonce === right.ownerNonce;
 }
 
-const INTERNAL_MONITOR_SESSION_NAME = "monitor-session";
+function rowOwnedByRoot(row: AgentRow, root: SessionEndpoint): boolean {
+	return row.workspaceId === root.workspaceId
+		&& row.sessionId === root.sessionId
+		&& row.sourceId === root.sourceId
+		&& row.sessionGeneration === root.generation;
+}
 
 function visibleLegacyRows(rows: readonly AgentRow[]): AgentRow[] {
 	return rows
-		.filter((row) => !row.agent.startsWith("graph(") && row.name !== INTERNAL_MONITOR_SESSION_NAME)
+		.filter((row) => !row.agent.startsWith("graph("))
 		.sort((left, right) => left.startedAt - right.startedAt || left.correlationId.localeCompare(right.correlationId, "en"));
 }
 
@@ -180,14 +423,21 @@ export class EndpointStore {
 	readonly #getLegacyAgents: EndpointStoreOptions["getLegacyAgents"];
 	#registry: SessionHostRegistryLike | undefined;
 	#registrySnapshot: SessionHostSnapshot | undefined;
+	#expectedSessionId: string | undefined;
+	#acceptedLocalProjection: LocalSessionProjection | undefined;
 	#registryDisposer: (() => void) | undefined;
-	#eventDisposer: (() => void) | undefined;
+	#eventDisposers: Array<() => void> = [];
+	#externalAgents: readonly ExternalAgentProjectionV1[] = Object.freeze([]);
+	#fabricSnapshot: FabricMonitorSnapshot | undefined;
+	#fabricCapturedAtFence = -1;
+	#lastFabricSourceId: string | undefined;
+	#fabricRevisionFences = new Map<string, number>();
+	#retiredFabricSources = new Set<string>();
 	#mainOutputRevision: string | undefined;
 	#snapshot: EndpointStoreSnapshot = Object.freeze({
 		contentRevision: revisionOf([]),
 		mainEndpointId: LEGACY_MAIN_ENDPOINT_ID,
 		viewMode: "agents",
-		monitoredEndpointIds: Object.freeze([]),
 		endpoints: Object.freeze([]),
 		windows: Object.freeze([]),
 		thread: Object.freeze([]),
@@ -201,13 +451,14 @@ export class EndpointStore {
 
 	connect(options: EndpointStoreConnectOptions = {}): void {
 		this.disconnect();
-		this.#registrySnapshot = undefined;
+		this.#expectedSessionId = options.sessionId;
 		this.#registry = options.registry;
 		if (options.registry) {
 			try {
 				this.applyRegistrySnapshot(options.registry.snapshot());
 			} catch {
 				this.#registrySnapshot = undefined;
+				this.#acceptedLocalProjection = undefined;
 			}
 			try {
 				this.#registryDisposer = options.registry.subscribe(
@@ -219,29 +470,117 @@ export class EndpointStore {
 			}
 		}
 		if (options.events) {
-			this.#eventDisposer = options.events.on(
-				SESSION_HOST_REGISTRY_EVENT,
-				(payload) => this.applyRegistrySnapshot(payload),
-			);
+			try {
+				this.#eventDisposers.push(options.events.on(
+					SESSION_HOST_REGISTRY_EVENT,
+					(payload) => this.applyRegistrySnapshot(payload),
+				));
+			} catch { /* optional peer */ }
+			try {
+				this.#eventDisposers.push(options.events.on(
+					FABRIC_MONITOR_SNAPSHOT_EVENT,
+					(payload) => this.applyFabricSnapshot(payload),
+				));
+			} catch { /* optional peer */ }
 		}
 		this.refreshLegacy();
 	}
 
 	disconnect(): void {
 		try { this.#registryDisposer?.(); } catch { /* best effort */ }
-		try { this.#eventDisposer?.(); } catch { /* best effort */ }
+		for (const dispose of this.#eventDisposers) {
+			try { dispose(); } catch { /* best effort */ }
+		}
 		this.#registryDisposer = undefined;
-		this.#eventDisposer = undefined;
+		this.#eventDisposers = [];
 		this.#registry = undefined;
+		this.#registrySnapshot = undefined;
+		this.#expectedSessionId = undefined;
+		this.#acceptedLocalProjection = undefined;
+		this.#externalAgents = Object.freeze([]);
+		this.#fabricSnapshot = undefined;
+		this.#fabricCapturedAtFence = -1;
+		this.#lastFabricSourceId = undefined;
+		this.#fabricRevisionFences.clear();
+		this.#retiredFabricSources.clear();
+		this.#rebuild();
 	}
 
 	get registry(): SessionHostRegistryLike | undefined {
 		return this.#registry;
 	}
 
+	applyFabricSnapshot(value: unknown): boolean {
+		if (value === undefined) {
+			if (!this.#fabricSnapshot) return false;
+			this.#lastFabricSourceId = this.#fabricSnapshot.sourceId;
+			this.#fabricSnapshot = undefined;
+			return this.#rebuild();
+		}
+
+		const next = parseFabricMonitorSnapshot(value);
+		if (!next || this.#retiredFabricSources.has(next.sourceId)) return false;
+		const revisionFence = this.#fabricRevisionFences.get(next.sourceId) ?? 0;
+		if (next.revision <= revisionFence) return false;
+		const current = this.#fabricSnapshot;
+		if (current?.sourceId !== next.sourceId) {
+			const resumingClearedSource = current === undefined && next.sourceId === this.#lastFabricSourceId;
+			if (resumingClearedSource ? next.capturedAt < this.#fabricCapturedAtFence : next.capturedAt <= this.#fabricCapturedAtFence) return false;
+			if (current) this.#retireFabricSource(current.sourceId);
+		}
+		this.#fabricSnapshot = next;
+		this.#lastFabricSourceId = next.sourceId;
+		this.#recordFabricRevision(next.sourceId, next.revision);
+		this.#fabricCapturedAtFence = Math.max(this.#fabricCapturedAtFence, next.capturedAt);
+		return this.#rebuild();
+	}
+
+	#recordFabricRevision(sourceId: string, revision: number): void {
+		this.#fabricRevisionFences.delete(sourceId);
+		this.#fabricRevisionFences.set(sourceId, revision);
+		while (this.#fabricRevisionFences.size > 17) {
+			this.#fabricRevisionFences.delete(this.#fabricRevisionFences.keys().next().value!);
+		}
+	}
+
+	#retireFabricSource(sourceId: string): void {
+		this.#retiredFabricSources.add(sourceId);
+		while (this.#retiredFabricSources.size > 16) {
+			this.#retiredFabricSources.delete(this.#retiredFabricSources.values().next().value!);
+		}
+	}
+
 	applyRegistrySnapshot(value: unknown): boolean {
 		const next = sessionSnapshot(value);
 		if (!next) return false;
+		const localRoot = next.endpoints.find((endpoint) => endpoint.scope === "local" && endpoint.kind === "root");
+		const nextProjection = localSessionProjection(localRoot);
+		const sessionBound = this.#expectedSessionId !== undefined;
+
+		// A session-bound Cockpit has no ownerless canonical compatibility mode:
+		// the local root and every local endpoint must carry the full tuple.
+		if (sessionBound && (!nextProjection
+			|| nextProjection.sessionId !== this.#expectedSessionId
+			|| !localEndpointsMatchProjection(next.endpoints, nextProjection))) return false;
+
+		const accepted = this.#acceptedLocalProjection;
+		if (accepted) {
+			// Once a canonical local tuple is accepted, an incomplete snapshot cannot
+			// erase it. Rebinding to a different workspace/session/source is explicit
+			// through connect/disconnect, never inferred from an arriving snapshot.
+			if (!nextProjection
+				|| nextProjection.workspaceId !== accepted.workspaceId
+				|| nextProjection.sessionId !== accepted.sessionId
+				|| nextProjection.sourceId !== accepted.sourceId
+				|| nextProjection.generation < accepted.generation
+				|| !localEndpointsMatchProjection(next.endpoints, nextProjection)) return false;
+		} else if (nextProjection && !localEndpointsMatchProjection(next.endpoints, nextProjection)) {
+			return false;
+		}
+
+		if (nextProjection && (!accepted || !sameLocalSessionProjection(accepted, nextProjection))) {
+			this.#acceptedLocalProjection = nextProjection;
+		}
 		this.#registrySnapshot = next;
 		return this.#rebuild();
 	}
@@ -253,6 +592,12 @@ export class EndpointStore {
 	setMainOutputRevision(revision: string | undefined): boolean {
 		if (revision === this.#mainOutputRevision) return false;
 		this.#mainOutputRevision = revision;
+		return this.#rebuild();
+	}
+
+	/** Replace the current session's already-sanitized, read-only external agents. */
+	setExternalAgents(projections: readonly ExternalAgentProjectionV1[]): boolean {
+		this.#externalAgents = Object.freeze([...projections]);
 		return this.#rebuild();
 	}
 
@@ -315,8 +660,9 @@ export class EndpointStore {
 
 		const usedRows = new Set<string>();
 		for (const endpoint of registryAgents) {
-			if (!endpoint.correlationId || endpoint.name === INTERNAL_MONITOR_SESSION_NAME) continue;
-			const row = rowsById.get(endpoint.correlationId);
+			if (!endpoint.correlationId) continue;
+			const candidateRow = rowsById.get(endpoint.correlationId);
+			const row = candidateRow && root && rowOwnedByRoot(candidateRow, root) ? candidateRow : undefined;
 			if ((row?.agent ?? endpoint.agent ?? "").startsWith("graph(")) continue;
 			if (row) usedRows.add(row.correlationId);
 			const output = row?.tail?.trim() || endpoint.summary?.trim();
@@ -339,7 +685,7 @@ export class EndpointStore {
 
 		let ordinal = endpoints.reduce((highest, endpoint) => Math.max(highest, endpoint.ordinal), 0) + 1;
 		for (const row of rows) {
-			if (usedRows.has(row.correlationId)) continue;
+			if (usedRows.has(row.correlationId) || root) continue;
 			const output = row.tail.trim();
 			endpoints.push({
 				id: legacyAgentEndpointId(row.correlationId),
@@ -359,6 +705,29 @@ export class EndpointStore {
 			});
 		}
 
+		for (const projection of this.#externalAgents) {
+			endpoints.push({
+				id: externalAgentEndpointId(projection),
+				logicalKey: `external:${projection.source}:${projection.id}`,
+				kind: "agent",
+				label: cleanLabel(projection.label, "external"),
+				ordinal: ordinal++,
+				status: externalEndpointStatus(projection.status),
+				contentRevision: revisionOf([
+					projection.revision,
+					projection.status,
+					projection.activeTool,
+					projection.activeToolArgs,
+					projection.metrics,
+					projection.updatedAt,
+				]),
+				routeSelector: "",
+				source: "external",
+				readOnly: true,
+				externalAgent: projection,
+			});
+		}
+
 		endpoints.sort((left, right) => left.ordinal - right.ordinal || left.id.localeCompare(right.id, "en"));
 		disambiguateAgentLabels(endpoints);
 
@@ -374,7 +743,9 @@ export class EndpointStore {
 			const key = label.toLocaleLowerCase("en");
 			windowLabelCounts.set(key, (windowLabelCounts.get(key) ?? 0) + 1);
 		}
-		const windows: CockpitEndpoint[] = remoteRoots.map((endpoint) => {
+		const monitorAggregationEnabled = viewMode === "windows"
+			&& root?.capabilities.includes("monitor-workspace-aggregation") === true;
+		const windows: CockpitEndpoint[] = (viewMode === "agents" || monitorAggregationEnabled ? remoteRoots : []).map((endpoint) => {
 			const remoteAgents = remote.filter((candidate) =>
 				candidate.kind === "agent" && sameOwner(endpoint, candidate)
 			);
@@ -406,9 +777,9 @@ export class EndpointStore {
 				remoteAgents: Object.freeze(remoteAgents),
 			};
 		});
-		if (viewMode === "windows" && root) {
+		if (monitorAggregationEnabled && root) {
 			const controlAgents = registryAgents.filter((endpoint) =>
-				endpoint.name !== INTERNAL_MONITOR_SESSION_NAME && !(endpoint.agent ?? "").startsWith("graph(")
+				!(endpoint.agent ?? "").startsWith("graph(")
 			);
 			const controlActivityRevision = revisionOf([
 				this.#mainOutputRevision,
@@ -418,7 +789,7 @@ export class EndpointStore {
 				id: `${MONITOR_CONTROL_ENDPOINT_PREFIX}${encodeURIComponent(root.id)}`,
 				logicalKey: `monitor-control:${root.ownerId}:${root.ownerNonce}`,
 				kind: "window",
-				label: "control",
+				label: `control·${root.ownerId.slice(0, 6)}`,
 				ordinal: Number.MIN_SAFE_INTEGER,
 				status: root.status,
 				contentRevision: revisionOf([root.contentRevision, controlActivityRevision]),
@@ -430,10 +801,8 @@ export class EndpointStore {
 				remoteAgents: Object.freeze(controlAgents),
 			});
 		}
-		const monitoredEndpointIds = Object.freeze([...(registrySnapshot?.monitoredEndpointIds ?? [])]);
 		const contentRevision = revisionOf([
 			viewMode,
-			monitoredEndpointIds,
 			endpoints.map((endpoint) => [
 				endpoint.id,
 				endpoint.logicalKey,
@@ -442,16 +811,17 @@ export class EndpointStore {
 				endpoint.outputRevision,
 			]),
 			windows.map((endpoint) => [endpoint.id, endpoint.contentRevision, endpoint.outputRevision]),
+			this.#fabricSnapshot ? [this.#fabricSnapshot.sourceId, this.#fabricSnapshot.revision] : undefined,
 		]);
 		if (contentRevision === this.#snapshot.contentRevision) return false;
 		this.#snapshot = Object.freeze({
 			contentRevision,
 			mainEndpointId,
 			viewMode,
-			monitoredEndpointIds,
 			endpoints: Object.freeze(endpoints),
 			windows: Object.freeze(windows),
 			thread: Object.freeze([...thread]),
+			...(this.#fabricSnapshot ? { fabric: this.#fabricSnapshot } : {}),
 		});
 		for (const subscriber of this.#subscribers) subscriber(this.#snapshot);
 		return true;

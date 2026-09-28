@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { TEAMMATE_EXPECTED_SILENCE_TIMEOUT_MS, TEAMMATE_STALL_TIMEOUT_MS } from "pi-maestro-teammate/v1/types";
-import { AgentsStore, AGENT_LINGER_MS, COMPLETED_TOMBSTONE_MS, FAILED_LINGER_MS, SESSION_CONTENT_MAX, SLEEPING_LINGER_MS, TERMINATED_LINGER_MS, effectiveAgentStatus, isExpertLeader, mapAgentStatus } from "../src/agents-store.ts";
+import { AgentReadStoreRouter, AgentsStore, AGENT_LINGER_MS, COMPLETED_TOMBSTONE_MS, FAILED_LINGER_MS, SESSION_CONTENT_MAX, SLEEPING_LINGER_MS, TERMINATED_LINGER_MS, effectiveAgentStatus, isCliAgent, isExpertLeader, mapAgentStatus } from "../src/agents-store.ts";
 import { EXPERT_LEADER_NAME } from "../src/types.ts";
 
 test("expert leader name literal matches the teammate extension constant", () => {
@@ -14,6 +13,13 @@ test("expert leader name literal matches the teammate extension constant", () =>
 	assert.equal(isExpertLeader(s.snapshot()[0]), true);
 	s.applyStarted({ correlationId: "plain", agent: "explorer", name: "scan" }, 2);
 	assert.equal(isExpertLeader(s.snapshot().find((entry) => entry.correlationId === "plain")!), false);
+});
+
+test("cli agent identity derives from the cli/<tool> model route", () => {
+	assert.equal(isCliAgent({ requestedModel: "cli/agy" }), true);
+	assert.equal(isCliAgent({ requestedModel: "kimi-coding/k3", resolvedModel: "cli/codex" }), true);
+	assert.equal(isCliAgent({ requestedModel: "kimi-coding/k3" }), false);
+	assert.equal(isCliAgent({}), false);
 });
 
 test("started adds a running row with derived role and label", () => {
@@ -29,25 +35,47 @@ test("started adds a running row with derived role and label", () => {
 	assert.equal(row.lastActivityAt, 1000);
 });
 
-test("expected-silence phases use the shared bounded stall deadline", () => {
+test("started prefers the original dispatch task over the display name", () => {
+	const s = new AgentsStore();
+	s.applyStarted({
+		correlationId: "c1",
+		agent: "explorer",
+		name: "scan",
+		task: "Inspect authentication middleware and report every caller.",
+	}, 1);
+	assert.equal(s.snapshot()[0].task, "Inspect authentication middleware and report every caller.");
+});
+
+test("canonical runtime drives stalled while legacy rows fail closed", () => {
 	const s = new AgentsStore();
 	const startedAt = 1_000;
-	s.applyStarted({ correlationId: "thinking", agent: "analyst", status: "running", phase: "prompting" }, startedAt);
-	const row = s.snapshot()[0];
+	s.applyStarted({ correlationId: "legacy", agent: "analyst", status: "running", phase: "prompting" }, startedAt);
+	const legacy = s.snapshot()[0];
+	assert.equal(effectiveAgentStatus(legacy, Number.MAX_SAFE_INTEGER), "running");
 
-	assert.equal(effectiveAgentStatus(row, startedAt + TEAMMATE_STALL_TIMEOUT_MS), "running");
-	assert.equal(effectiveAgentStatus(row, startedAt + TEAMMATE_EXPECTED_SILENCE_TIMEOUT_MS), "stalled");
-
-	s.applyStarted({ correlationId: "queued", agent: "worker", status: "pending", phase: "starting" }, startedAt);
-	s.applyMessage({
-		correlationId: "queued",
-		status: "pending",
-		phase: "starting",
-		lastActivityAt: startedAt,
+	s.applyStarted({
+		correlationId: "canonical",
+		agent: "worker",
+		status: "running",
+		phase: "settling",
+		runtime: {
+			lifecycle: "running",
+			health: "stalled",
+			phase: "settling",
+			activity: "running",
+			toolActivity: "active",
+			resultReady: false,
+		},
 	}, startedAt);
-	const queued = s.snapshot().find((entry) => entry.correlationId === "queued")!;
-	assert.equal(effectiveAgentStatus(queued, startedAt + TEAMMATE_STALL_TIMEOUT_MS), "pending");
-	assert.equal(effectiveAgentStatus(queued, startedAt + TEAMMATE_EXPECTED_SILENCE_TIMEOUT_MS), "stalled");
+	const canonical = s.snapshot().find((entry) => entry.correlationId === "canonical")!;
+	assert.equal(canonical.runtime?.toolActivity, "active");
+	assert.equal(effectiveAgentStatus(canonical, startedAt), "stalled");
+
+	s.applyMessage({
+		correlationId: "canonical",
+		runtime: { ...canonical.runtime!, health: "healthy", resultReady: true },
+	}, startedAt + 1);
+	assert.equal(effectiveAgentStatus(canonical, startedAt + 1), "result-ready");
 });
 
 test("started preserves parent, source status and source start time", () => {
@@ -108,6 +136,45 @@ test("progress message projects teammate tools, tokens, status and last message"
 	assert.equal(row.inputTokens, 1_000);
 	assert.equal(row.outputTokens, 200);
 	assert.equal(row.taskStatus, "running");
+});
+
+test("conversation retains user follow-ups and replaces cumulative assistant streaming", () => {
+	const s = new AgentsStore();
+	s.applyStarted({ correlationId: "c1", agent: "executor", task: "Implement the footer" }, 1);
+	s.applyMessage({
+		correlationId: "c1",
+		isSend: true,
+		message: "Keep the mobile layout dense.",
+		lastActivityAt: 2,
+	}, 2);
+	s.applyMessage({ correlationId: "c1", lastMessage: "Reading layout" }, 3);
+	s.applyMessage({ correlationId: "c1", lastMessage: "Reading layout\nand tests" }, 4);
+	s.applyMessage({ correlationId: "c1", lastMessage: "Reading layout" }, 4);
+	s.applyMessage({
+		correlationId: "c1",
+		recentTools: [
+			{ name: "read", status: "completed", argsPreview: "src/footer.ts" },
+			{ name: "edit", status: "running", argsPreview: "src/footer.ts" },
+		],
+	}, 5);
+
+	const row = s.snapshot()[0];
+	assert.equal(row.task, "Implement the footer");
+	assert.deepEqual(row.conversation, [
+		{ role: "user", text: "Keep the mobile layout dense." },
+		{ role: "assistant", text: "Reading layout\nand tests" },
+	]);
+	assert.deepEqual(row.recentTools, [
+		{ name: "read", status: "completed", argsPreview: "src/footer.ts" },
+		{ name: "edit", status: "running", argsPreview: "src/footer.ts" },
+	]);
+});
+
+test("failed send feedback is not recorded as user conversation", () => {
+	const s = new AgentsStore();
+	s.applyStarted({ correlationId: "c1", agent: "executor" }, 1);
+	s.applyMessage({ correlationId: "c1", isSend: true, sendError: true, message: "delivery failed" }, 2);
+	assert.equal(s.snapshot()[0].conversation, undefined);
 });
 
 test("graph progress updates the task row instead of flattening child state onto parent", () => {
@@ -931,4 +998,258 @@ test("argsPreview is bounded to the display budget", () => {
 	const preview = s.snapshot()[0].activeToolArgs;
 	assert.ok(preview);
 	assert.ok(preview.length <= 140, `bounded to 140 chars, got ${preview.length}`);
+});
+
+test("V2 snapshot keeps hierarchy separate from graph dependencies and surfaces missing parents", () => {
+	const s = new AgentsStore();
+	assert.equal(s.applyRuntimeSnapshot({
+		version: 2,
+		revision: 1,
+		kind: "agent-runs-snapshot",
+		cursor: 4,
+		source: { streamId: "workspace:w", revision: 4, generation: 1 },
+		agents: [{
+			correlationId: "child",
+			generation: 2,
+			agent: "general",
+			spawnedBy: "missing",
+			parentCorrelationId: "missing",
+			taskIndex: 1,
+			dependencies: [0],
+			status: "running",
+			startedAt: 10,
+			lastActivityAt: 20,
+		}],
+	}), true);
+	const row = s.snapshot()[0]!;
+	assert.equal(row.spawnedBy, "missing");
+	assert.equal(row.parentCorrelationId, undefined, "a missing display parent becomes a visible root");
+	assert.deepEqual(row.dependencies, [0], "graph dependency edges are retained independently");
+});
+
+test("V2 cycles become visible roots and old-generation tombstones cannot delete replacements", () => {
+	const s = new AgentsStore();
+	assert.equal(s.applyRuntimeSnapshot({
+		version: 2,
+		revision: 1,
+		kind: "agent-runs-snapshot",
+		cursor: 2,
+		source: { streamId: "workspace:w", revision: 2, generation: 1 },
+		agents: [
+			{ correlationId: "a", generation: 2, agent: "general", parentCorrelationId: "b", status: "running", startedAt: 1, lastActivityAt: 2 },
+			{ correlationId: "b", generation: 2, agent: "general", parentCorrelationId: "a", status: "running", startedAt: 1, lastActivityAt: 2 },
+		],
+	}), true);
+	assert.equal(s.snapshot().every((row) => row.parentCorrelationId === undefined), true);
+	assert.equal(s.applyRuntimeDelta({
+		version: 2,
+		revision: 1,
+		kind: "agent-runs-delta",
+		baseCursor: 2,
+		nextCursor: 3,
+		source: { streamId: "workspace:w", revision: 3, generation: 1 },
+		changes: [{ kind: "tombstone", correlationId: "a", generation: 1 }],
+	}), false);
+	assert.equal(s.snapshot().some((row) => row.correlationId === "a"), true);
+});
+
+test("V2 unavailable falls back to the continuously folded v1 shadow roster", () => {
+	const router = new AgentReadStoreRouter();
+	router.applyLegacyStarted({ correlationId: "legacy", agent: "explorer", name: "legacy" }, 1);
+	assert.equal(router.applyRuntimeSnapshot({
+		version: 2,
+		revision: 1,
+		kind: "agent-runs-snapshot",
+		cursor: 1,
+		source: { streamId: "workspace:w", revision: 1, generation: 1 },
+		agents: [{
+			correlationId: "canonical",
+			generation: 1,
+			agent: "general",
+			status: "running",
+			startedAt: 1,
+			lastActivityAt: 2,
+		}],
+	}), true);
+	assert.deepEqual(router.current.snapshot().map((row) => row.correlationId), ["canonical"]);
+
+	router.applyLegacyMessage({
+		correlationId: "legacy",
+		message: "progress retained while V2 renders",
+		status: "running",
+	}, 3);
+	router.fallback();
+	const legacy = router.current.snapshot().find((row) => row.correlationId === "legacy");
+	assert.equal(legacy?.tail, "progress retained while V2 renders");
+	assert.equal(router.current.snapshot().some((row) => row.correlationId === "canonical"), false);
+});
+
+test("V2 unavailable falls back to the v1 bridge and canonical strings remain sanitized", () => {
+	const s = new AgentsStore();
+	assert.equal(s.applyRuntimeSnapshot({
+		version: 2,
+		revision: 1,
+		kind: "agent-runs-snapshot",
+		cursor: 1,
+		source: { streamId: "workspace:w", revision: 1, generation: 1 },
+		agents: [{
+			correlationId: "canonical",
+			generation: 1,
+			agent: "gen\u001b[2Jeral",
+			lastMessage: "line one\nline two\u001b[31m",
+			status: "running",
+			startedAt: 1,
+			lastActivityAt: 2,
+		}],
+	}), true);
+	const canonical = s.snapshot()[0]!;
+	assert.doesNotMatch(canonical.agent + canonical.tail, /\u001b|\n/);
+	s.disableRuntimeProjection();
+	assert.equal(s.runtimeCursor(), undefined);
+	s.applyStarted({ correlationId: "legacy", agent: "explorer" }, 3);
+	assert.equal(s.snapshot().some((row) => row.correlationId === "legacy"), true);
+});
+
+function projection(
+	generation: number,
+	sessionId = "session-b",
+	sourceId = "source-b",
+) {
+	return {
+		workspaceId: "w".repeat(64),
+		sessionId,
+		sourceId,
+		generation,
+	};
+}
+
+function ownedRuntimeSnapshot(
+	owner: ReturnType<typeof projection>,
+	brokerGeneration: number,
+	cursor: number,
+	correlationId: string,
+) {
+	return {
+		version: 2 as const,
+		revision: 1 as const,
+		kind: "agent-runs-snapshot" as const,
+		cursor,
+		source: {
+			streamId: `runtime-read-model:${owner.sourceId}`,
+			revision: Math.max(1, cursor),
+			generation: brokerGeneration,
+			projection: owner,
+		},
+		agents: [{
+			correlationId,
+			projection: owner,
+			generation: owner.generation,
+			agent: "general",
+			status: "running" as const,
+			startedAt: cursor,
+			lastActivityAt: cursor,
+		}],
+	};
+}
+
+test("session-bound Cockpit rejects ownerless prior-session starts and tombstones", () => {
+	const router = new AgentReadStoreRouter();
+	router.bindSession("session-b");
+
+	assert.equal(router.applyLegacyStarted({
+		correlationId: "reused",
+		agent: "general",
+	}), false);
+	assert.equal(router.applyLegacyComplete({
+		correlationId: "reused",
+		exitCode: 0,
+	}), false);
+
+	const current = projection(1);
+	assert.equal(router.applyLegacyStarted({
+		correlationId: "reused",
+		agent: "general",
+		projection: current,
+	}), true);
+	assert.equal(router.applyLegacyComplete({
+		correlationId: "reused",
+		exitCode: 0,
+	}), false, "a prior-session ownerless completion cannot tombstone the current row");
+	assert.deepEqual(router.current.snapshot().map((row) => [row.correlationId, row.status]), [["reused", "running"]]);
+
+	const unbound = new AgentReadStoreRouter();
+	assert.equal(unbound.applyLegacyStarted({ correlationId: "legacy", agent: "general" }), true);
+	assert.equal(unbound.applyLegacyComplete({ correlationId: "legacy", exitCode: 0, wakeable: true }), true);
+	assert.equal(unbound.current.snapshot().find((row) => row.correlationId === "legacy")?.status, "sleeping");
+});
+
+test("owned start followed by a reclaim-style completion converges to sleeping", () => {
+	const router = new AgentReadStoreRouter();
+	router.bindSession("session-b");
+	const owner = projection(4);
+	assert.equal(router.applyLegacyStarted({
+		correlationId: "reclaimed",
+		agent: "general",
+		projection: owner,
+	}), true);
+	assert.equal(router.applyLegacyComplete({
+		correlationId: "reclaimed",
+		exitCode: 0,
+		wakeable: true,
+		projection: owner,
+	}), true);
+	assert.equal(router.current.snapshot().find((row) => row.correlationId === "reclaimed")?.status, "sleeping");
+});
+
+test("Cockpit rejects prior-session progress and direct source switches clear the local roster", () => {
+	const router = new AgentReadStoreRouter();
+	router.bindSession("session-b");
+	const current = projection(2);
+	assert.equal(router.applyLegacyStarted({
+		correlationId: "current",
+		agent: "general",
+		projection: current,
+	}), true);
+	assert.equal(router.applyLegacyMessage({
+		correlationId: "stale",
+		agent: "general",
+		status: "running",
+		projection: projection(1, "session-a", "source-a"),
+	}), false);
+	assert.deepEqual(router.current.snapshot().map((row) => row.correlationId), ["current"]);
+
+	const switched = projection(3, "session-b", "source-c");
+	assert.equal(router.applyLegacyStarted({
+		correlationId: "switched",
+		agent: "general",
+		projection: switched,
+	}), true);
+	assert.deepEqual(router.current.snapshot().map((row) => row.correlationId), ["switched"]);
+});
+
+test("same-stream new generation owns Cockpit and a late tombstone cannot erase it", () => {
+	const router = new AgentReadStoreRouter();
+	router.bindSession("session-b");
+	const first = projection(1);
+	assert.equal(router.applyRuntimeSnapshotResult(ownedRuntimeSnapshot(first, 1, 1, "old")), "applied");
+
+	const replacement = projection(2);
+	assert.equal(router.applyRuntimeSnapshotResult(ownedRuntimeSnapshot(replacement, 2, 2, "current")), "applied");
+	assert.deepEqual(router.current.snapshot().map((row) => row.correlationId), ["current"]);
+
+	assert.equal(router.applyRuntimeDeltaResult({
+		version: 2,
+		revision: 1,
+		kind: "agent-runs-delta",
+		baseCursor: 1,
+		nextCursor: 2,
+		source: {
+			streamId: "runtime-read-model:source-b",
+			revision: 2,
+			generation: 1,
+			projection: first,
+		},
+		changes: [{ kind: "tombstone", correlationId: "current", generation: 2 }],
+	}), "stale");
+	assert.deepEqual(router.current.snapshot().map((row) => row.correlationId), ["current"]);
 });

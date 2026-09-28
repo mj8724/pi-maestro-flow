@@ -1,6 +1,8 @@
-export type ObservationAction = "status" | "wait" | "watch";
+import type { AgentRuntimeDiagnosisV1, MessageProvenanceV1 } from "../../shared/types.ts";
+
+export type ObservationAction = "status" | "diagnose" | "wait" | "watch";
 export type ObservationDetail = "summary" | "tail" | "full";
-export type ObservationView = "live" | "turns";
+export type ObservationView = "live" | "turns" | "session" | "todos";
 export type ObservationWaitMode = "all" | "any" | "count";
 export type ObservationPhase = "pending" | "active" | "settled" | "unknown";
 export type ObservationOutcome = "success" | "failure" | "stalled" | "aborted";
@@ -17,6 +19,8 @@ export type ObservationWaitStatus =
 export interface ObservationTarget {
   kind: string;
   id: string;
+  /** Opaque provider cursor for incremental views such as workspace session activity. */
+  cursor?: string;
 }
 
 export interface ObservationCapabilities {
@@ -25,6 +29,17 @@ export interface ObservationCapabilities {
   cancel?: boolean;
   message?: boolean;
   supervise?: boolean;
+}
+
+export interface ObservationPage {
+  /** Provider-specific page kind. */
+  kind: string;
+  /** Cursor to continue after this page. */
+  nextCursor?: string;
+  /** True when events before this page were evicted from a bounded source. */
+  gap?: boolean;
+  /** Provider-specific structured items; text rendering remains in detail. */
+  items: unknown[];
 }
 
 export interface ObservationSnapshot {
@@ -45,13 +60,23 @@ export interface ObservationSnapshot {
   lastResult?: string;
   /** Schema-valid structured output of a settled schema task (detail=full). */
   structuredOutput?: unknown;
+  /** Provider content revision used by watch to detect changes without a status transition. */
+  revision?: string;
+  /** Optional structured page for cursor-based observation views. */
+  page?: ObservationPage;
+  /** Canonical orthogonal teammate diagnosis; present for supported diagnose snapshots. */
+  diagnosis?: AgentRuntimeDiagnosisV1;
 }
 
 export interface ObservationReadOptions {
   detail: ObservationDetail;
   lines: number;
-  /** "turns" lists the target session's turn history instead of the live snapshot (status only). */
+  /** Request a canonical runtime diagnosis in addition to the ordinary snapshot. */
+  diagnose?: boolean;
+  /** "turns" lists target history; "session" shows sanitized workspace root-session activity; "todos" shows worker root-session Todo projections. */
   view?: ObservationView;
+  /** Opaque provider cursor copied from the selected target. */
+  cursor?: string;
   /** 1-based turn index to expand when view="turns"; omitted lists all turns. */
   turn?: number;
 }
@@ -80,7 +105,7 @@ export interface ObserveParams {
   timeoutMs?: number;
   /** Block until "result-ready" (default) or "completed" (terminal lifecycle). */
   until?: "result-ready" | "completed";
-  /** "turns" lists session turn history instead of the live snapshot (status only). */
+  /** "turns" lists history; "session" shows sanitized root-session activity; "todos" shows workspace Todo projections. */
   view?: ObservationView;
   /** 1-based turn index to expand when view="turns"; omitted lists all turns. */
   turn?: number;
@@ -167,13 +192,20 @@ function validate(params: ObserveParams): void {
   if (params.targets.some((target) => !target.kind.trim() || !target.id.trim())) {
     throw new Error("Every observation target requires non-empty kind and id.");
   }
+  if (params.targets.some((target) => target.cursor !== undefined
+    && (typeof target.cursor !== "string" || target.cursor.length < 1 || target.cursor.length > 2_048))) {
+    throw new Error("Observe target cursor must be a string between 1 and 2048 characters.");
+  }
+  if (params.targets.some((target) => target.cursor !== undefined) && params.view !== "session") {
+    throw new Error('Observe target cursor requires view="session".');
+  }
   if (params.lines !== undefined && (!Number.isInteger(params.lines) || params.lines < 1 || params.lines > 500)) {
     throw new Error("Observe lines must be an integer between 1 and 500.");
   }
   if (params.timeoutMs !== undefined && (!Number.isInteger(params.timeoutMs) || params.timeoutMs < 1)) {
     throw new Error("Observe timeoutMs must be a positive integer.");
   }
-  if (params.action === "status" && params.timeoutMs !== undefined) {
+  if ((params.action === "status" || params.action === "diagnose") && params.timeoutMs !== undefined) {
     throw new Error("Observe timeoutMs is supported only for wait and watch actions.");
   }
   if (
@@ -190,11 +222,20 @@ function validate(params: ObserveParams): void {
       throw new Error("Observe waitCount must be between 1 and the number of targets.");
     }
   }
-  if (params.view !== undefined && params.view !== "live" && params.view !== "turns") {
-    throw new Error('Observe view must be "live" or "turns".');
+  if (params.view !== undefined && params.view !== "live" && params.view !== "turns" && params.view !== "session" && params.view !== "todos") {
+    throw new Error('Observe view must be "live", "turns", "session", or "todos".');
   }
   if (params.view === "turns" && params.action !== "status") {
     throw new Error('Observe view="turns" is supported only for the status action.');
+  }
+  if (params.view === "session" && params.action !== "status" && params.action !== "watch") {
+    throw new Error('Observe view="session" is supported only for status and watch actions.');
+  }
+  if (params.view === "todos" && params.action !== "status" && params.action !== "watch") {
+    throw new Error('Observe view="todos" is supported only for status and watch actions.');
+  }
+  if (params.view === "todos" && params.targets.some((target) => target.kind !== "workspace")) {
+    throw new Error('Observe view="todos" requires workspace targets.');
   }
   if (params.turn !== undefined) {
     if (!Number.isInteger(params.turn) || params.turn < 1) throw new Error("Observe turn must be a positive integer.");
@@ -207,7 +248,7 @@ export async function observeTargets(params: ObserveParams, signal?: AbortSignal
   const startedAt = Date.now();
   const options = normalizedParams(params);
 
-  if (params.action === "status") {
+  if (params.action === "status" || params.action === "diagnose") {
     const observations = await Promise.all(params.targets.map(async (target) => {
       const provider = getObservationProvider(target.kind);
       if (!provider) return unavailable(target, "not-found", `No observation provider for kind \"${target.kind}\".`);
@@ -215,14 +256,16 @@ export async function observeTargets(params: ObserveParams, signal?: AbortSignal
         return await provider.snapshot(target.id, {
           detail: options.detail,
           lines: options.lines,
+          ...(params.action === "diagnose" ? { diagnose: true } : {}),
           ...(params.view ? { view: params.view } : {}),
+          ...(target.cursor ? { cursor: target.cursor } : {}),
           ...(params.turn !== undefined ? { turn: params.turn } : {}),
         });
       } catch (error) {
         return failedObservation(target, error);
       }
     }));
-    return { action: "status", reason: "snapshot", observations, durationMs: Date.now() - startedAt };
+    return { action: params.action, reason: "snapshot", observations, durationMs: Date.now() - startedAt };
   }
 
   if (params.action === "watch") {
@@ -324,8 +367,13 @@ async function watchTargets(
         return;
       }
       try {
-        const observation = await provider.snapshot(target.id, { detail: options.detail, lines: options.lines });
-        const key = `${observation.nativeStatus}|${observation.phase}`;
+        const observation = await provider.snapshot(target.id, {
+          detail: options.detail,
+          lines: options.lines,
+          ...(params.view ? { view: params.view } : {}),
+          ...(target.cursor ? { cursor: target.cursor } : {}),
+        });
+        const key = `${observation.nativeStatus}|${observation.phase}|${observation.revision ?? ""}`;
         if (lastSeen.get(index) !== key) {
           transitions.push(observation);
           lastSeen.set(index, key);
@@ -354,14 +402,76 @@ async function watchTargets(
   };
 }
 
+export function diagnosisProvenanceLine(
+  label: "trigger" | "last-message",
+  provenance: MessageProvenanceV1,
+): string {
+  const sender = provenance.sender.kind === "teammate-agent"
+    ? `teammate-agent:${provenance.sender.correlationId}`
+    : provenance.confidence === "unknown"
+      ? `unknown${provenance.legacyLabel ? ` (legacy=${provenance.legacyLabel})` : ""}`
+      : `${provenance.sender.kind}:${provenance.sender.ownerId}`;
+  const identity = provenance.messageId ? ` message=${provenance.messageId}` : "";
+  const semantics = `${provenance.messageKind ? ` kind=${provenance.messageKind}` : ""}${provenance.deliveryMode ? ` mode=${provenance.deliveryMode}` : ""}`;
+  return `${label}: source=${provenance.source} confidence=${provenance.confidence} sender=${sender}${identity}${semantics}`;
+}
+
+export function diagnosisDetail(diagnosis: AgentRuntimeDiagnosisV1): string[] {
+  return [
+    `lifecycle=${diagnosis.lifecycle}${diagnosis.phase ? ` phase=${diagnosis.phase}` : ""} health=${diagnosis.health} activity=${diagnosis.activity} tool=${diagnosis.toolActivity} resultReady=${diagnosis.resultReady}`,
+    `reason=${diagnosis.reasonCode} fallback=${diagnosis.fallbackDisposition}`,
+    diagnosisProvenanceLine("trigger", diagnosis.trigger),
+    ...(diagnosis.lastMessage
+      ? [`last-message-role=${diagnosis.lastMessage.role} timestamp=${diagnosis.lastMessage.timestamp}`, diagnosisProvenanceLine("last-message", diagnosis.lastMessage.provenance)]
+      : ["last-message: unavailable"]),
+    ...(diagnosis.previousOutcome
+      ? [`previous-outcome=${diagnosis.previousOutcome.status} settledAt=${diagnosis.previousOutcome.settledAt}${diagnosis.previousOutcome.message ? ` message=${diagnosis.previousOutcome.message}` : ""}`]
+      : []),
+  ];
+}
+
+/**
+ * Longest `lastResult` excerpt rendered without `verbose`.
+ *
+ * The excerpt exists so an observer learns what a target finished saying
+ * without having to ask for detail — that is the reading a heartbeat needs to
+ * tell "done what I asked" apart from "not started". The full text is available
+ * under `verbose`, so this is a display bound and not a data bound.
+ */
+const LAST_RESULT_EXCERPT_CHARS = 240;
+
+/** One line of a result, whitespace flattened and cut to the excerpt bound. */
+function lastResultExcerpt(text: string): string {
+  const flattened = text.replaceAll(/\s+/gu, " ").trim();
+  return flattened.length <= LAST_RESULT_EXCERPT_CHARS
+    ? flattened
+    : `${flattened.slice(0, LAST_RESULT_EXCERPT_CHARS)}…`;
+}
+
 export function formatObserveResult(result: ObserveResult, verbose = false): string[] {
   const header = `${result.observations.length} targets: ${result.reason} (${result.durationMs}ms)`;
   const lines = [header];
   for (const observation of result.observations) {
     const label = `${observation.target.kind}:${observation.target.id}`;
     lines.push(`${label}\t${observation.nativeStatus}\t${observation.summary}`.trimEnd());
+    if (observation.diagnosis) {
+      lines.push("  --- diagnosis ---", ...diagnosisDetail(observation.diagnosis).map((line) => `  ${line}`));
+    }
     if (verbose && observation.detail) {
       for (const detail of observation.detail) lines.push(`  ${detail}`);
+    }
+    const detailHasLastResult = observation.detail?.includes("--- last result ---") === true;
+    // The target's own account of what it finished. `nativeStatus` and `summary`
+    // are inferred from agent counts and idle time, so on their own they cannot
+    // separate "finished the work" from "has not started it"; this is the run
+    // saying so. Rendered unconditionally because that distinction is the whole
+    // reading a polling observer takes.
+    if (observation.lastResult && !detailHasLastResult) {
+      if (verbose) {
+        lines.push("  --- last result ---", ...observation.lastResult.split("\n").map((line) => `  ${line}`));
+      } else {
+        lines.push(`  result: ${lastResultExcerpt(observation.lastResult)}`);
+      }
     }
     const detailHasStructuredOutput = observation.detail?.includes("--- structured output ---") === true;
     if (verbose && observation.structuredOutput !== undefined && !detailHasStructuredOutput) {

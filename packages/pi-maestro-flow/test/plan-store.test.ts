@@ -183,6 +183,40 @@ test("PlanStore persists execution choice and reconciles Workflow binding withou
   }
 });
 
+test("PlanStore persists a bound decision document through approval and reload", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-source-doc-"));
+  try {
+    const store = new PlanStore(join(root, "workspace"), { rootDir: join(root, "global") });
+    const approved = await store.approve("# Plan with decision doc", 0, {
+      execution: {
+        backend: "standalone",
+        context: "current",
+        sourceDocument: "docs/session-run-minimal-state-architecture-20260812.md",
+      },
+    });
+    assert.deepEqual(approved.manifest.sourceDocuments, [
+      "docs/session-run-minimal-state-architecture-20260812.md",
+    ]);
+    assert.equal(
+      approved.manifest.execution?.sourceDocument,
+      "docs/session-run-minimal-state-architecture-20260812.md",
+    );
+
+    const reloaded = await store.load();
+    assert.deepEqual(reloaded.manifest.sourceDocuments, [
+      "docs/session-run-minimal-state-architecture-20260812.md",
+    ]);
+
+    const withoutDoc = await store.approve("# Plan without decision doc", reloaded.manifest.revision, {
+      execution: { backend: "standalone", context: "current" },
+    });
+    assert.equal(withoutDoc.manifest.sourceDocuments, undefined);
+    assert.equal((await store.load()).manifest.sourceDocuments, undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("PlanStore rejects Workflow binding updates that do not match the approved handoff", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-plan-workflow-binding-fence-"));
   try {
@@ -810,3 +844,209 @@ async function waitForCondition(predicate: () => Promise<boolean>): Promise<void
   }
   throw new Error("Timed out waiting for deterministic PlanStore test condition");
 }
+
+test("PlanStore archives the previous draft on saveDraft when content changes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-draft-archive-"));
+  let now = new Date("2026-08-24T10:00:00.000Z");
+  try {
+    const store = new PlanStore(join(root, "workspace"), { rootDir: join(root, "global"), now: () => now });
+
+    const first = await store.saveDraft("# v1", 0);
+    assert.equal(first.manifest.revision, 1);
+    let drafts = await store.listDrafts();
+    assert.equal(drafts.length, 0, "first save has nothing to archive");
+
+    now = new Date("2026-08-24T10:00:01.000Z");
+    const second = await store.saveDraft("# v2", 1);
+    assert.equal(second.manifest.revision, 2);
+    drafts = await store.listDrafts();
+    assert.equal(drafts.length, 1);
+    assert.equal(drafts[0]!.revision, 1);
+    assert.equal(await store.readDraft(drafts[0]!.path), "# v1");
+    assert.equal(checksumText("# v1"), drafts[0]!.checksum);
+
+    // Saving identical content does not create another archive.
+    now = new Date("2026-08-24T10:00:02.000Z");
+    const same = await store.saveDraft("# v2", 2);
+    assert.equal(same.manifest.revision, 3);
+    drafts = await store.listDrafts();
+    assert.equal(drafts.length, 1, "identical content is not re-archived");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("PlanStore restores an archived draft as a new revision", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-draft-restore-"));
+  let now = new Date("2026-08-24T11:00:00.000Z");
+  try {
+    const store = new PlanStore(join(root, "workspace"), { rootDir: join(root, "global"), now: () => now });
+    await store.saveDraft("# r1", 0);
+    now = new Date("2026-08-24T11:00:01.000Z");
+    await store.saveDraft("# r2", 1);
+    now = new Date("2026-08-24T11:00:02.000Z");
+    const latest = await store.saveDraft("# r3", 2);
+    assert.equal(latest.manifest.revision, 3);
+    assert.equal(await readFile(store.currentPath, "utf8"), "# r3");
+
+    now = new Date("2026-08-24T11:00:03.000Z");
+    const restored = await store.restoreDraft(1, 3);
+    assert.equal(restored.manifest.revision, 4);
+    assert.equal(await readFile(store.currentPath, "utf8"), "# r1");
+    assert.equal(restored.manifest.status, "draft");
+
+    // Restoring also archives the superseded current draft (r3) so it remains reachable.
+    const drafts = await store.listDrafts();
+    const revisions = drafts.map((entry) => entry.revision).sort((a, b) => a - b);
+    assert.deepEqual(revisions, [1, 2, 3]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("PlanStore restoreDraft rejects an unknown revision", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-draft-unknown-"));
+  try {
+    const store = new PlanStore(join(root, "workspace"), { rootDir: join(root, "global") });
+    await store.saveDraft("# only", 0);
+    await assert.rejects(() => store.restoreDraft(99, 1), /revision 99 was not found/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("PlanStore readDraft rejects path traversal and malformed paths", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-draft-traversal-"));
+  try {
+    const store = new PlanStore(join(root, "workspace"), { rootDir: join(root, "global") });
+    await store.saveDraft("# safe", 0);
+    await assert.rejects(() => store.readDraft("../current.md"), /Invalid draft archive path/);
+    await assert.rejects(() => store.readDraft("drafts/not-an-archive.md"), /Invalid draft archive path/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("PlanStore prunes the draft history to the configured limit", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-draft-prune-"));
+  try {
+    const store = new PlanStore(join(root, "workspace"), { rootDir: join(root, "global"), draftHistoryLimit: 3 });
+    for (let i = 0; i < 6; i += 1) {
+      await store.saveDraft(`# v${i + 1}`, i);
+    }
+    const drafts = await store.listDrafts();
+    assert.equal(drafts.length, 3, "only the newest 3 archives are kept");
+    // Newest first → revisions 5, 4, 3 survive; 1 and 2 pruned.
+    assert.deepEqual(drafts.map((entry) => entry.revision), [5, 4, 3]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("PlanStore exposes session-bound Plan versions and persisted Review outputs as Artifacts", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-artifacts-"));
+  let now = new Date("2026-08-28T10:00:00.000Z");
+  try {
+    const store = new PlanStore(join(root, "workspace"), {
+      rootDir: join(root, "global"),
+      session: { id: "pi-session-a" },
+      now: () => now,
+    });
+    await store.saveDraft("# Plan r1", 0);
+    now = new Date("2026-08-28T10:01:00.000Z");
+    await store.saveDraft("# Plan r2", 1);
+    await store.saveReviewArtifact({
+      revision: 2,
+      role: "reviewer",
+      markdown: "# Review\n\nRevise acceptance checks.",
+      createdAt: "2026-08-28T10:02:00.000Z",
+    });
+    now = new Date("2026-08-28T10:03:00.000Z");
+    await store.approve("# Plan r2", 2);
+
+    const artifacts = await store.listArtifacts();
+    assert.deepEqual(
+      artifacts.map((artifact) => [artifact.kind, artifact.revision]),
+      [["draft", 1], ["approved", 3], ["review", 2]],
+    );
+    assert.equal(await store.hasArtifacts(), true);
+    const review = artifacts.find((artifact) => artifact.kind === "review")!;
+    assert.equal(review.role, "reviewer");
+    assert.equal(await store.readArtifact(review), "# Review\n\nRevise acceptance checks.");
+    const collisionA = await store.saveReviewArtifact({
+      revision: 2,
+      role: "optimizer",
+      markdown: "review-21641",
+      createdAt: "2026-08-28T10:04:00.000Z",
+    });
+    const collisionB = await store.saveReviewArtifact({
+      revision: 2,
+      role: "optimizer",
+      markdown: "review-24060",
+      createdAt: "2026-08-28T10:04:00.000Z",
+    });
+    assert.notEqual(collisionA.path, collisionB.path, "full checksums keep distinct review outputs immutable");
+    assert.equal(await store.readArtifact(collisionA), "review-21641");
+    assert.equal(await store.readArtifact(collisionB), "review-24060");
+    const approved = artifacts.find((artifact) => artifact.kind === "approved")!;
+    assert.equal(await store.readArtifact(approved), "# Plan r2");
+
+    const otherSession = new PlanStore(join(root, "workspace"), {
+      rootDir: join(root, "global"),
+      session: { id: "pi-session-b" },
+    });
+    assert.deepEqual(await otherSession.listArtifacts(), []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("PlanStore rejects forged Artifact paths and detects current-draft changes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-artifact-fence-"));
+  try {
+    const store = new PlanStore(join(root, "workspace"), { rootDir: join(root, "global") });
+    await store.saveDraft("# Safe", 0);
+    const current = (await store.listArtifacts()).find((artifact) => artifact.kind === "current")!;
+    await writeFile(store.currentPath, "# Changed", "utf8");
+    await assert.rejects(() => store.readArtifact(current), /changed after it was listed/);
+    await assert.rejects(
+      () => store.readArtifact({ ...current, kind: "review", path: "../current.md" }),
+      /Invalid Plan review artifact path/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("read-only approved snapshot validates the archive without repairing storage", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-approved-readonly-"));
+  try {
+    const missingStore = new PlanStore(join(root, "missing-workspace"), { rootDir: join(root, "global") });
+    const missingApproved = await missingStore.approve("# Missing archive", 0);
+    const missingManifestBefore = await readFile(missingStore.manifestPath, "utf8");
+    await rm(join(missingStore.plansDir, missingApproved.manifest.approvedPath!), { force: true });
+    const missingEntriesBefore = (await readdir(missingStore.plansDir, { recursive: true })).sort();
+
+    await assert.rejects(
+      () => missingStore.loadApprovedSnapshotReadOnly(),
+      /ENOENT|no such file|cannot find/i,
+    );
+    assert.equal(await readFile(missingStore.manifestPath, "utf8"), missingManifestBefore);
+    assert.deepEqual((await readdir(missingStore.plansDir, { recursive: true })).sort(), missingEntriesBefore);
+
+    const tamperedStore = new PlanStore(join(root, "tampered-workspace"), { rootDir: join(root, "global") });
+    const tamperedApproved = await tamperedStore.approve("# Original archive", 0);
+    const tamperedManifestBefore = await readFile(tamperedStore.manifestPath, "utf8");
+    await writeFile(join(tamperedStore.plansDir, tamperedApproved.manifest.approvedPath!), "# Tampered archive", "utf8");
+    const tamperedEntriesBefore = (await readdir(tamperedStore.plansDir, { recursive: true })).sort();
+
+    await assert.rejects(
+      () => tamperedStore.loadApprovedSnapshotReadOnly(),
+      /checksum does not match/,
+    );
+    assert.equal(await readFile(tamperedStore.manifestPath, "utf8"), tamperedManifestBefore);
+    assert.deepEqual((await readdir(tamperedStore.plansDir, { recursive: true })).sort(), tamperedEntriesBefore);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

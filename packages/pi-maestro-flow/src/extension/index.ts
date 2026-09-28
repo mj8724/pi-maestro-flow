@@ -6,6 +6,7 @@
  *   - goal: Autonomous Goal read/create surface with automatic loop-end verification
  *   - ask-user-question: Structured questionnaire for user input
  *   - todo: Task management with plain context, optional skills, and step tracking
+ *   - session_history: bounded current-session recovery and authorized historical discovery
  *   - lsp: Language-server diagnostics, navigation, refactors, and raw requests
  *   - browser: Named-tab Chromium control and screenshots
  *   - computer_use: Serialized physical desktop observation and control
@@ -34,8 +35,13 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { buildSessionContext, copyToClipboard, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { COCKPIT_TODO_TOGGLE_EVENT, type CockpitUiOwnershipV1 } from "pi-cockpit/v1/events";
-import type { FlowToolResult } from "../tools/tool-result.ts";
+import {
+  COCKPIT_TODO_TOGGLE_EVENT,
+  COCKPIT_UI_OWNERSHIP_QUERY_EVENT,
+  MAESTRO_TODO_STATE_CHANGED_EVENT,
+  type CockpitUiOwnershipV1,
+} from "pi-cockpit/v1/events";
+import { installReturnedToolErrorBridge, type FlowToolResult } from "../tools/tool-result.ts";
 import { Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
   MaestroParams,
@@ -44,8 +50,9 @@ import {
   TodoToolParams,
 } from "./schemas.ts";
 import { altKey } from "../key-labels.ts";
-import { setQuietMode } from "../quiet-state.ts";
-import { toolCallLine, toolResultLine, resultSummary } from "../quiet-render.ts";
+import { resolveGlyphs, setQuietMode, supportsCustomOverlay } from "pi-maestro-settings-core/ui";
+import { isTodoDurationChartEnabled, setTodoDurationChartEnabled } from "../todo-chart-state.ts";
+import { toolCallLine, toolResultCard, toolResultLine, resultSummary } from "pi-cockpit/src/quiet-tools.ts";
 import { registerKeybindingsCommand } from "../keybindings-command.ts";
 import { executeExplore, type ExploreParams } from "../tools/explore.ts";
 import { executeDelegate, type DelegateParams } from "../tools/delegate.ts";
@@ -54,8 +61,10 @@ import { registerSwarmDisplay } from "../tools/swarm.ts";
 import { MaestroUiPublisher, registerMaestroUiQuery } from "../ui-projection.ts";
 import { registerMaestroProviders } from "../providers/provider-registry.ts";
 import { registerApiProviderConfigs } from "../providers/api-provider-config.ts";
+import { registerDevinProvider } from "../providers/devin-provider.ts";
 import { registerNextSuggest } from "../next-suggest/index.ts";
 import { registerPromptEnhance } from "../prompt-enhance/index.ts";
+import { registerPromptOptimize } from "../prompt-optimize/index.ts";
 import { registerExploreConfigManager } from "../providers/explore-config-manager.ts";
 import { registerModelFailover } from "../providers/model-failover.ts";
 import { showModelFailoverOverlay } from "../tui/model-failover-settings.ts";
@@ -76,6 +85,7 @@ import {
   onAgentSettled as goalAgentSettled,
   onProviderPressureSettled as goalProviderPressureSettled,
   getActiveGoal,
+  getGoalCompactionSnapshot,
   getGoalPanelEntries,
   currentGoalPhase,
   switchCurrentGoal,
@@ -101,10 +111,12 @@ import {
   sealTodoTasksOnAgentComplete,
   formatTodoActorSelector,
   getVisibleTasks,
+  getTodoCompactionSnapshot,
   onAgentEndTodo,
   onBeforeAgentStartTodo,
   onContextTodo,
   registerTodoActor,
+  recordTodoActorCompletion,
   setTodoStateChangeListener,
   onSessionStart as todoSessionStart,
   onSessionShutdown as todoSessionShutdown,
@@ -112,6 +124,8 @@ import {
   type TodoActorRef,
   type TodoParams,
   type TodoResultDetails,
+  type TodoTask,
+  type TodoTaskSnapshot,
 } from "../tools/todo.ts";
 import { WorkflowBridge, buildTodoMirrorSpecs } from "../session/bridge.ts";
 import { guiEnabled, startGuiSubsystem, registerGuiTool, isGuiToolAllowed, getGuiTool, createGuiEventForwarder, GUI_EVENTS, bindGuiStartupIfCurrent, guiContextForGeneration, type GuiServerHandle, type GuiPermissionGateway } from "../gui/index.ts";
@@ -152,10 +166,17 @@ import {
   requirePublishedExecutionRun,
 } from "../tools/plan-workflow.ts";
 import { SessionOverlay, type SessionOverlayAction } from "../tui/session-overlay.ts";
-import { McpxOverlay } from "../tui/mcpx-overlay.ts";
-import { McpxWizardOverlay } from "../tui/mcpx-wizard.ts";
-import { startWorkspaceLease, stopWorkspaceLease, registerMcpxWorkspacePermanent, removeMcpxWorkspace, isMcpxConfigured } from "../mcpx-bridge.ts";
-import { TodoOverlay } from "../tui/todo-overlay.ts";
+import { GatewayOverlay } from "../tui/gateway-overlay.ts";
+import { GATEWAY_FABRIC_MONITOR_EVENT } from "../gateway/fabric/monitor-projection.ts";
+import { GatewayControlClient } from "../gateway/control-client.ts";
+import {
+  FabricOriginRouteResolverProvider,
+  type GenerationTrackedFabricRouteResolverProvider,
+} from "../gateway/fabric/origin-runtime.ts";
+import { registerFabricRouteResolverProvider } from "pi-maestro-teammate/v1/fabric-runtime";
+import { startWorkspaceLease, stopWorkspaceLease, registerGatewayWorkspacePermanent, removeGatewayWorkspaceByPath, isGatewayConfigured, isGatewayFabricEnabled } from "../gateway/workspace-client.ts";
+import { TodoOverlay as CockpitTodoOverlay } from "pi-cockpit/src/todo-overlay.ts";
+import type { TodoItem as CockpitTodoItem } from "pi-cockpit/src/types.ts";
 import { GoalOverlay, type GoalOverlayAction } from "../tui/goal-overlay.ts";
 import { KnowledgeOverlay, type KnowledgeOverlayAction } from "../tui/knowledge-overlay.ts";
 import { KnowledgeCliAdapter, resolveLatestSessionId } from "../knowledge/cli-adapter.ts";
@@ -170,7 +191,7 @@ import {
   registerPlanTools,
   isPlanMode,
   toggleMode as planToggleMode,
-  exitMode as planExitMode,
+  exitModeAndRestore as planExitMode,
   onSessionStartPlan,
   onSessionShutdownPlan,
   onCompactPlan,
@@ -178,12 +199,17 @@ import {
   onBeforeAgentStartPlan,
   onToolCallPlan,
   onAgentEndPlan,
+  hasPendingPlanCompactHandoff,
+  onAgentSettledPlan,
   consumePlanCleanContextCompaction,
   applyPlanContextToCompaction,
   isPlanCleanContextCompactionInstructions,
   getMode as getPlanMode,
   hasPlan,
   getPlanText,
+  getPlanArtifactSummary,
+  getPlanCompactionSnapshot,
+  getPlanNewContextPayload,
   getPlanHandoffStatus,
   setPlanModeChangeListener,
   type PlanContext,
@@ -192,7 +218,7 @@ import {
 import type { PlanWorkflowConfirmationOptions } from "../tools/plan-confirm.ts";
 import type { LoadedPlan, PlanExecutionChoice, PlanWorkflowBinding } from "../tools/plan-store.ts";
 import { registerPlanModelSelection } from "../tools/plan-model.ts";
-import { registerPlanReviewModelCommand } from "../tools/plan-review.ts";
+import { registerArtifactCommand } from "../tools/session-artifact-command.ts";
 import { installStatusline } from "../statusline/statusline.ts";
 import { registerCodexHookAdapter } from "../hooks/pi-adapter.ts";
 import { createPermissionController } from "../permissions/controller.ts";
@@ -206,8 +232,16 @@ import {
   createMaestroCompaction,
   persistMaestroCompactionKnowhow,
   runWithCompactionStatus,
+  type MaestroRecoveryState,
   type WorkflowRecoveryIdentity,
 } from "../compaction/maestro-compaction.ts";
+import {
+  buildNewContextRecoveryCapsule,
+  createNewContextController,
+  NEW_CONTEXT_RECOVERY_BROKER_NAME,
+  newContextFirstKeptEntryId,
+} from "../compaction/new-context.ts";
+import { createNewContextToolSurface } from "../compaction/new-context-tool-surface.ts";
 import {
   commitProjectedCompactionInput,
   createMidTurnAutoCompaction,
@@ -216,6 +250,7 @@ import {
 } from "../compaction/auto-compaction.ts";
 import {
   CompactionArbiter,
+  blocksNativeCompactionFallback,
   compactionRequestFromInstructions,
   isNativeFallbackCompactionInstructions,
   isProviderPressureCompactionTrigger,
@@ -226,19 +261,34 @@ import { flowTuiText, registerTuiLocaleEvents } from "../tui/locale.ts";
 import { registerMaestroPackageResources } from "../resources/maestro-package.ts";
 import { registerNotifyMode } from "../notify/notify-mode.ts";
 import { registerNotifyListeners } from "../notify/notify-listeners.ts";
+import type { UserAttentionHandler } from "../notify/user-attention.ts";
 import { registerSkillManager, runSkillManager } from "../skills/skill-manager.ts";
 import { SkillManagerStore } from "../skills/skill-manager-store.ts";
 import { registerIntelligenceTools, shutdownIntelligenceTools } from "../tools/intelligence.ts";
+import { registerGatewayBoardTool } from "../tools/gateway-board.ts";
+import { registerGatewayFabricTools } from "../tools/fabric.ts";
 import { createLspTool } from "../tools/lsp-tool.ts";
 import { lspManager } from "../tools/lsp/manager.ts";
 import { registerSmartSearchTool } from "../tools/smart-search.ts";
 import { createSourceCheckTool } from "../tools/web-access/source-check-tool.ts";
 import { registerFff } from "../tools/fff.ts";
+import { registerSearchScopeGuard } from "../tools/search-scope-guard.ts";
 import { registerBashBg } from "../tools/bash-bg.ts";
 import { registerLoop } from "../tools/loop.ts";
+import { registerFlowSchedule } from "../flow-schedule/register.ts";
 import { registerModelAvailability } from "../tools/model-availability.ts";
 import { registerTeammateSessionRouting } from "../tools/teammate-session-routing.ts";
 import { registerResourceTool } from "../tools/resource.ts";
+import { registerSessionHistoryTool } from "../tools/session-history.ts";
+import {
+  registerNewContextTool,
+  registerNewContextWithoutLlmCommand,
+} from "../tools/new-context.ts";
+import { isNewContextCompactionEnabled } from "../compaction/compaction-settings.ts";
+import {
+  appendTodoContextPressureAdvisory,
+  appendTodoContextTransitionFailure,
+} from "../compaction/context-pressure-advisory.ts";
 import { registerConflictTool } from "../tools/conflict.ts";
 import {
   capturePublishedAgentResult,
@@ -257,11 +307,13 @@ import {
 import { registerMarkdownReviewCommand } from "../tools/markdown-review-command.ts";
 import {
   proxyTeammateChildTool,
+  isManagedWorkerWindow,
   registerTeammateChildExtension,
   registerTeammateChildToolBroker,
   registerTeammatePermissionBroker,
   type TeammatePermissionBroker,
 } from "pi-maestro-teammate/v1/child-extensions";
+import { registerFlowTodoPromptContextProvider } from "../teammate/todo-prompt-context.ts";
 import {
   TEAMMATE_STARTED_EVENT,
   TEAMMATE_MESSAGE_EVENT,
@@ -311,6 +363,11 @@ import dshBackend, { DSH_SETTINGS_CATALOGS } from "pi-maestro-backends/dsh";
 import acpCliBackend, { ACP_CLI_SETTINGS_CATALOGS } from "pi-maestro-teammate/v1/acp-cli";
 import { PI_SUBPROCESS, PI_SUBPROCESS_CONFIG_FIELDS, PI_SUBPROCESS_SETTINGS_CATALOGS } from "pi-maestro-teammate/v1/backends";
 import { registerInstallCommand } from "../install/install-command.ts";
+import { registerSshManager } from "../ssh-manager/extension.ts";
+
+type BrokeredTodoResultDetails = TodoResultDetails & {
+  newContextRecoveryState?: MaestroRecoveryState;
+};
 
 export const MAESTRO_CHILD_TOOL_NAMES = [
   "ask-user-question",
@@ -319,11 +376,26 @@ export const MAESTRO_CHILD_TOOL_NAMES = [
   "smart_search",
   "source_check",
   "resource",
+  "session_history",
+  "new_context",
+  "board",
+  "device",
+  "workspace",
+  "endpoint",
+  "route",
   "lsp",
   "browser",
   "computer_use",
   "todo",
 ] as const;
+
+function newContextToolsEnabled(cwd: string): boolean {
+  try {
+    return isNewContextCompactionEnabled(cwd);
+  } catch {
+    return false;
+  }
+}
 
 interface MaestroState {
   baseCwd: string;
@@ -401,12 +473,11 @@ export function shouldRestoreWorkflowGoal(
   goal: { workflowSessionId?: string } | undefined,
   snapshot: WorkflowSnapshot | undefined,
 ): boolean {
-  const canonicalSessionId = snapshot?.canonicalClaim?.status === "valid"
-    ? snapshot.session?.sessionId
-    : undefined;
-  return reason !== "new"
-    && reason !== "fork"
-    && Boolean(goal?.workflowSessionId && goal.workflowSessionId === canonicalSessionId);
+  if (reason === "new" || reason === "fork" || !goal?.workflowSessionId) return false;
+  const sessionId = snapshot?.session?.sessionId;
+  return snapshot?.source === "canonical"
+    && snapshot.canonicalClaim?.status === "valid"
+    && Boolean(sessionId && snapshot.canonicalClaim.activeSessionId === sessionId);
 }
 
 export function isWorkflowSessionMatchable(
@@ -653,6 +724,15 @@ export function workflowSnapshotForAttachedSession(
   return sessionId && attachedSessionId === sessionId ? snapshot : undefined;
 }
 
+export function workflowArtifactKnowledgeSessionId(
+  snapshot: WorkflowSnapshotLike | undefined,
+  workflowSessionOptedIn: boolean,
+  attachedSessionId: string | undefined,
+): string | undefined {
+  if (!workflowSessionOptedIn) return undefined;
+  return workflowSnapshotForAttachedSession(snapshot, attachedSessionId)?.session?.sessionId;
+}
+
 export function isWorkflowOptInCommand(command: string): boolean {
   if (/\bmaestro\s+ralph\b/.test(command)) return true;
   const runAction = /\bmaestro\s+run\s+([\w-]+)/.exec(command)?.[1];
@@ -867,19 +947,342 @@ export function registerChineseResponseMode(
   };
 }
 
+export function settleFailedCompaction(
+  arbiter: Pick<CompactionArbiter, "complete">,
+  event: { aborted: boolean; fromExtension: boolean },
+): boolean {
+  if (!event.fromExtension) return false;
+  return arbiter.complete(event.aborted ? "cancel" : "error");
+}
+
+const TODO_RESULT_WINDOW_SIZE = 8;
+const TODO_RECENT_COMPLETED_LIMIT = 2;
+const TODO_DURATION_CHART_HEIGHT = 4;
+
+function sanitizeTodoRenderText(value: string, maximum = 240): string {
+  const cleaned = value
+    .replace(/[\r\n\t]/g, " ")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .trim();
+  return cleaned.length > maximum ? `${cleaned.slice(0, maximum - 1)}…` : cleaned;
+}
+
+function todoResultTextLines(text: string): string[] {
+  return text
+    .split("\n")
+    .map((line) => sanitizeTodoRenderText(line))
+    .filter(Boolean);
+}
+
+function recentCompletedTasks(tasks: readonly TodoTaskSnapshot[]): TodoTaskSnapshot[] {
+  return tasks
+    .filter((task) => task.status === "completed")
+    .sort((left, right) => {
+      const leftAt = typeof left.completedAt === "number" && Number.isFinite(left.completedAt) ? left.completedAt : 0;
+      const rightAt = typeof right.completedAt === "number" && Number.isFinite(right.completedAt) ? right.completedAt : 0;
+      return leftAt - rightAt;
+    })
+    .slice(-TODO_RECENT_COMPLETED_LIMIT);
+}
+
+function formatTodoDuration(milliseconds: number): string {
+  if (milliseconds < 1_000) return "<1s";
+  const seconds = Math.round(milliseconds / 1_000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m${seconds % 60 === 0 ? "" : `${seconds % 60}s`}`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h${minutes % 60 === 0 ? "" : `${minutes % 60}m`}`;
+}
+
+function todoCompletionDetail(
+  task: TodoTaskSnapshot,
+  theme: Parameters<typeof toolResultCard>[0],
+): string | undefined {
+  const parts = [
+    task.summary ? sanitizeTodoRenderText(task.summary, 180) : "",
+    typeof task.durationMs === "number" && Number.isFinite(task.durationMs) && task.durationMs >= 0
+      ? `active ${formatTodoDuration(task.durationMs)}`
+      : "",
+  ].filter(Boolean);
+  return parts.length > 0 ? theme.fg("dim", `  ↳ ${parts.join(" · ")}`) : undefined;
+}
+
+function todoDurationChart(
+  tasks: readonly TodoTaskSnapshot[],
+  theme: Parameters<typeof toolResultCard>[0],
+  width: number,
+): string[] {
+  const completed = tasks.filter((task) => task.status === "completed");
+  if (completed.length === 0) return [];
+  const entries = completed.map((task) => {
+    const id = sanitizeTodoRenderText(task.id, 6).replace(/^#/, "");
+    const duration = typeof task.durationMs === "number" && Number.isFinite(task.durationMs) && task.durationMs >= 0
+      ? task.durationMs
+      : undefined;
+    return { label: `#${id}`, duration };
+  });
+  const maximum = Math.max(1, ...entries.map((entry) => entry.duration ?? 0));
+  const cellWidth = Math.max(3, ...entries.map((entry) => visibleWidth(entry.label)));
+  const center = (value: string): string => {
+    const valueWidth = visibleWidth(value);
+    const left = Math.floor((cellWidth - valueWidth) / 2);
+    return `${" ".repeat(left)}${value}${" ".repeat(cellWidth - valueWidth - left)}`;
+  };
+  const ticks = Array.from({ length: TODO_DURATION_CHART_HEIGHT }, (_, index) =>
+    formatTodoDuration(maximum * ((TODO_DURATION_CHART_HEIGHT - index) / TODO_DURATION_CHART_HEIGHT))
+  );
+  const yWidth = Math.max(2, ...ticks.map((tick) => tick.length));
+  const plotWidth = Math.max(0, Math.floor(width) - yWidth - 3);
+  if (plotWidth < cellWidth) return [];
+
+  const spacedWidth = entries.length * cellWidth + Math.max(0, entries.length - 1);
+  const gap = spacedWidth <= plotWidth ? 1 : 0;
+  const capacity = Math.max(1, Math.floor((plotWidth + gap) / (cellWidth + gap)));
+  const separator = " ".repeat(gap);
+  const rows: string[] = [];
+  for (let start = 0; start < entries.length; start += capacity) {
+    const band = entries.slice(start, start + capacity);
+    const heights = band.map((entry) => entry.duration === undefined
+      ? 0
+      : Math.max(1, Math.round((entry.duration / maximum) * TODO_DURATION_CHART_HEIGHT)));
+    if (start > 0) rows.push("");
+    for (const [index, tick] of ticks.entries()) {
+      const level = TODO_DURATION_CHART_HEIGHT - index;
+      const columns = heights
+        .map((height) => center(height >= level ? theme.fg("accent", "█") : " "))
+        .join(separator);
+      rows.push(`${tick.padStart(yWidth)} ${theme.fg("dim", "┤")} ${columns}`);
+    }
+    const axisWidth = band.length * cellWidth + Math.max(0, band.length - 1) * gap;
+    rows.push(`${"0s".padStart(yWidth)} ${theme.fg("dim", "┼")} ${theme.fg("dim", "─".repeat(axisWidth))}`);
+    rows.push(`${" ".repeat(yWidth + 3)}${band.map((entry) => center(entry.label)).join(separator)}`);
+  }
+  return rows;
+}
+
+function todoResultWindow(tasks: readonly TodoTaskSnapshot[], action: string): {
+  tasks: TodoTaskSnapshot[];
+  before: number;
+  after: number;
+} {
+  if (action === "advance") {
+    const scoped = tasks.filter((task) => task.status !== "deleted");
+    let anchor = scoped.findIndex((task) => task.status === "in_progress");
+    if (anchor < 0) anchor = scoped.findIndex((task) => task.status === "pending" || task.status === "blocked");
+    if (anchor < 0) {
+      const recentCompleted = recentCompletedTasks(scoped);
+      return {
+        tasks: recentCompleted,
+        before: scoped.length - recentCompleted.length,
+        after: 0,
+      };
+    }
+
+    const recentCompleted = recentCompletedTasks(scoped.slice(0, anchor));
+    const remainingSlots = TODO_RESULT_WINDOW_SIZE - recentCompleted.length;
+    const currentAndFuture = scoped
+      .slice(anchor)
+      .filter((task) => task.status !== "completed")
+      .slice(0, remainingSlots);
+    return {
+      tasks: [...recentCompleted, ...currentAndFuture],
+      before: Math.max(0, anchor - recentCompleted.length),
+      after: Math.max(0, scoped.length - anchor - currentAndFuture.length),
+    };
+  }
+
+  const scoped = [...tasks];
+  if (action === "create" || scoped.length <= TODO_RESULT_WINDOW_SIZE) {
+    return { tasks: scoped, before: 0, after: 0 };
+  }
+
+  let anchor = scoped.findIndex((task) => task.status === "in_progress");
+  if (anchor < 0) anchor = scoped.findIndex((task) => task.status === "pending" || task.status === "blocked");
+  if (anchor < 0) anchor = scoped.length - 1;
+  const start = Math.max(
+    0,
+    Math.min(anchor - Math.floor(TODO_RESULT_WINDOW_SIZE / 2), scoped.length - TODO_RESULT_WINDOW_SIZE),
+  );
+  return {
+    tasks: scoped.slice(start, start + TODO_RESULT_WINDOW_SIZE),
+    before: start,
+    after: scoped.length - start - TODO_RESULT_WINDOW_SIZE,
+  };
+}
+
+function todoTaskCardRow(
+  task: TodoTaskSnapshot,
+  theme: Parameters<typeof toolResultCard>[0],
+  showAssignee = false,
+): string {
+  const id = sanitizeTodoRenderText(task.id, 64);
+  const subject = sanitizeTodoRenderText(task.subject);
+  const label = id.startsWith("#") ? id : `#${id}`;
+  const assignment = showAssignee && task.assignee
+    ? theme.fg("dim", `  @${sanitizeTodoRenderText(task.assignee.label, 64)}`)
+    : "";
+  if (task.status === "in_progress") {
+    return `${theme.fg("warning", "▶ in progress")}  ${theme.fg("accent", label)}  ${subject}${assignment}`;
+  }
+  if (task.status === "blocked") {
+    const blockers = (task.blockedBy ?? [])
+      .map((blocker) => sanitizeTodoRenderText(blocker, 64).replace(/^#/, ""))
+      .filter(Boolean)
+      .map((blocker) => `#${blocker}`)
+      .join(", ");
+    const relation = blockers ? theme.fg("dim", `  ← ${blockers}`) : "";
+    return `${theme.fg("error", "! blocked")}      ${theme.fg("accent", label)}  ${subject}${assignment}${relation}`;
+  }
+  if (task.status === "completed") {
+    return `${theme.fg("success", "✓ completed")}    ${theme.fg("accent", label)}  ${theme.fg("dim", subject)}${assignment}`;
+  }
+  if (task.status === "deleted") {
+    return `${theme.fg("dim", "⊘ deleted")}      ${theme.fg("accent", label)}  ${theme.fg("dim", subject)}${assignment}`;
+  }
+  return `${theme.fg("dim", "○ pending")}      ${theme.fg("accent", label)}  ${subject}${assignment}`;
+}
+
+function renderTodoToolResult(
+  result: FlowToolResult,
+  expanded: boolean,
+  theme: Parameters<typeof toolResultCard>[0],
+  args: Record<string, unknown>,
+  contextIsError = false,
+) {
+  const details = result.details as TodoResultDetails | undefined;
+  const rawText = result.content.find((item) => item.type === "text" && "text" in item)?.text ?? "";
+  const isError = contextIsError || result.isError === true || !!details?.error;
+  const action = sanitizeTodoRenderText(String(args.action ?? details?.action ?? "?"), 32);
+  const advancedTaskId = action === "advance" && typeof args.id === "string"
+    ? args.id.replace(/^#/, "")
+    : undefined;
+  let callDetail = "";
+  if (action === "create") {
+    const batch = Array.isArray(args.tasks) ? args.tasks : undefined;
+    if (batch?.length) callDetail = ` ${batch.length} tasks`;
+    else {
+      const subject = sanitizeTodoRenderText(String(args.subject ?? ""), 40);
+      if (subject) callDetail = ` ${subject}`;
+    }
+  } else if (action === "update" || action === "get" || action === "delete") {
+    const batchSize = action === "update" && Array.isArray(args.updates)
+      ? args.updates.length
+      : action === "delete" && Array.isArray(args.ids)
+        ? args.ids.length
+        : 0;
+    if (batchSize > 0) callDetail = ` ${batchSize} tasks`;
+    else {
+      const id = sanitizeTodoRenderText(String(args.id ?? ""), 64);
+      if (id) callDetail = ` #${id.replace(/^#/, "")}`;
+    }
+  }
+  const arg = `${action}${callDetail}`.trim();
+  const displayTasks = !details?.tasks
+    ? undefined
+    : details.displayTaskIds === undefined
+      ? details.tasks
+      : details.displayTaskIds
+        .map((id) => details.tasks.find((task) => task.id === id))
+        .filter((task): task is TodoTaskSnapshot => task !== undefined);
+
+  if (isError || !displayTasks || action === "get" || displayTasks.length === 0) {
+    const rows = todoResultTextLines(rawText);
+    return toolResultCard(theme, {
+      name: "todo",
+      ok: !isError,
+      arg,
+      summary: rows[0] ?? (isError ? "failed" : "done"),
+      groups: rows.length > 0 ? [expanded ? rows : rows.slice(0, 8)] : [],
+    });
+  }
+
+  const displayTaskIds = new Set(displayTasks.map((task) => task.id));
+  const recentCompleted = action === "create"
+    ? recentCompletedTasks((details?.tasks ?? []).filter((task) => !displayTaskIds.has(task.id)))
+    : [];
+  const allTasks = action === "create" ? [...recentCompleted, ...displayTasks] : displayTasks;
+  const summaryTasks = action === "create" ? displayTasks : allTasks;
+  const completed = summaryTasks.filter((task) => task.status === "completed").length;
+  const running = summaryTasks.filter((task) => task.status === "in_progress").length;
+  const pending = summaryTasks.filter((task) => task.status === "pending").length;
+  const total = action === "advance"
+    ? allTasks.filter((task) => task.status !== "completed" && task.status !== "deleted").length
+    : summaryTasks.length;
+  const showTerminalSummary = action === "advance" && total === 0;
+  const window = todoResultWindow(allTasks, action);
+  const rows: string[] = [];
+  if (showTerminalSummary) {
+    rows.push(theme.fg("success", "✓ all tasks complete"));
+  } else {
+    if (window.before > 0) rows.push(theme.fg("dim", `↑ ${window.before} earlier tasks`));
+    for (const task of window.tasks) {
+      rows.push(todoTaskCardRow(task, theme, action === "advance"));
+      const showCompletion = task.status === "completed" && task.id.replace(/^#/, "") === advancedTaskId;
+      if (!showCompletion) continue;
+      const detail = todoCompletionDetail(task, theme);
+      if (detail) rows.push(detail);
+    }
+    if (window.after > 0) rows.push(theme.fg("dim", `↓ ${window.after} later tasks`));
+  }
+  const counts = [
+    action === "create"
+      ? `${total} created`
+      : `${total} ${action === "advance" ? "remaining" : `task${total === 1 ? "" : "s"}`}`,
+    running > 0 ? `${running} in progress` : "",
+    pending > 0 ? `${pending} pending` : "",
+    completed > 0 ? `${completed} done` : "",
+    recentCompleted.length > 0 ? `${recentCompleted.length} recent done` : "",
+  ].filter(Boolean);
+  const card = (groups: string[][] | undefined) => toolResultCard(theme, {
+    name: "todo",
+    ok: true,
+    arg,
+    summary: counts.join(" · "),
+    groups,
+  });
+  if (!showTerminalSummary) return card(rows.length > 0 ? [rows] : undefined);
+  return {
+    render(width: number): string[] {
+      const terminalRows = [...rows];
+      if (isTodoDurationChartEnabled()) {
+        terminalRows.push(...todoDurationChart(allTasks, theme, Math.max(1, width - 5)));
+      }
+      return card([terminalRows]).render(width);
+    },
+    invalidate(): void {},
+  };
+}
+
 export default function registerMaestroExtension(pi: ExtensionAPI): void {
-  const disposeCompletionDurabilityProvider = getCompletionDurabilityRegistry().register(
-    new FlowCompletionDurabilityProvider(),
+  installReturnedToolErrorBridge(pi);
+  const completionDurabilityRegistry = getCompletionDurabilityRegistry();
+  const completionDurabilityProvider = new FlowCompletionDurabilityProvider();
+  const disposeCompletionDurabilityProvider = completionDurabilityRegistry.register(
+    completionDurabilityProvider,
   );
   if (process.env.PI_TEAMMATE_CHILD === "1") {
     pi.on("session_shutdown", () => disposeCompletionDurabilityProvider());
+    // Teammate children resolve --model against providers registered in their
+    // own process. Pi core composes only models.json providers by itself, so
+    // an extension-only provider like devin must be registered here too —
+    // otherwise dispatching devin/* to a teammate fails startup with
+    // "Model not found".
+    try {
+      registerDevinProvider(pi);
+    } catch (error) {
+      console.error(
+        `[maestro] Devin provider registration warning: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
     registerMaestroChildSurface(pi);
     return;
   }
 
+  registerSshManager(pi);
   const disposeTuiLocaleEvents = registerTuiLocaleEvents(pi.events);
   // Dispose EventBus subscriptions on shutdown (defensive; framework may auto-dispose).
-  const disposers: Array<() => void> = [disposeCompletionDurabilityProvider];
+  const disposers: Array<() => void> = [];
 
   // pi install's SettingsManager overwrites postinstall's settings.json writes
   // with its stale in-memory cache. Re-register companion packages at load time
@@ -896,9 +1299,9 @@ export default function registerMaestroExtension(pi: ExtensionAPI): void {
     console.warn(`[pi-maestro-flow] Companion package registration skipped: ${error instanceof Error ? error.message : String(error)}`);
   }
 
-  // MCPX workspace auto-registration is deliberately opt-in: the /mcpx panel's
-  // e key registers/unregisters the current window with the local MCPX runtime
-  // (default: not registered), so startup never writes to ~/.mcpx/config.yaml.
+  // Gateway workspace registration is deliberately opt-in: the /gateway panel's
+  // e key registers/unregisters the current window with the built-in runtime
+  // (default: not registered), so startup never mutates Gateway configuration.
 
   // UCL: capture only the locked extension-tool surface. pi.getAllTools() exposes
   // schemas but not execute(), so the registry is the invocation source for the
@@ -964,11 +1367,12 @@ export default function registerMaestroExtension(pi: ExtensionAPI): void {
   disposers.push(pi.events.on(TEAMMATE_COMPLETE_EVENT, (payload) => {
     guiEvents.emit(GUI_EVENTS.teammateComplete, payload as TeammateCompleteEvent);
   }));
-  // Persist each published node before runGraph releases its dependents. The
-  // completion/tool-result hooks below remain compatibility fallbacks.
-  disposers.push(pi.events.on(TEAMMATE_RESULT_PUBLISHED_EVENT, (event) => {
+  // Persist each published node before runGraph releases its dependents. Keep
+  // this listener alive after provider retirement until every dispatch pinned
+  // to this Flow generation has drained.
+  const disposePublishedResultCapture = pi.events.on(TEAMMATE_RESULT_PUBLISHED_EVENT, (event) => {
     capturePublishedAgentResult(event, rememberPublishedResult);
-  }));
+  });
   // agent:// data source for background/detached runs: the root tool_result of
   // a background dispatch carries empty results, so the authoritative completion
   // event is the persistence channel for its structured outputs.
@@ -986,7 +1390,7 @@ export default function registerMaestroExtension(pi: ExtensionAPI): void {
   }));
   // Auto-seal delegated Todo work and reclaim browser tabs owned by the agent.
   disposers.push(pi.events.on(TEAMMATE_COMPLETE_EVENT, (event) => {
-    const record = event as { correlationId?: unknown; agent?: unknown; exitCode?: unknown; cancelled?: unknown };
+    const record = event as { correlationId?: unknown; agent?: unknown; exitCode?: unknown; cancelled?: unknown; wakeable?: unknown };
     const cid = typeof record.correlationId === "string" ? record.correlationId.trim() : "";
     if (!cid || cid === "unknown") return;
     trackChildBrowserCleanup(childBrowserBroker.closeActor(cid));
@@ -1001,12 +1405,13 @@ export default function registerMaestroExtension(pi: ExtensionAPI): void {
       label: agent ?? cid.slice(0, 8),
       ...(agent ? { agentType: agent } : {}),
     };
+    recordTodoActorCompletion(actor, record.wakeable === true);
     void sealTodoTasksOnAgentComplete(actor, Number(record.exitCode ?? 1), record.cancelled === true, rootCtx)
       .then((result) => {
         if (result.sealed.length === 0 && result.failed.length === 0) return;
         updateTodoWidget();
         if (result.sealed.length > 0) {
-          rootCtx.ui?.notify?.(`Todo: sealed ${result.sealed.length} task(s) for @${actor.label} on completion`, "info");
+          rootCtx.ui?.notify?.(`Todo recovery: auto-sealed ${result.sealed.length} task(s) for @${actor.label}; the agent did not explicitly advance them when work finished`, "warning");
         }
         // A rejected seal (typically an unverified Goal quality gate) leaves the
         // task in_progress; without a warning it dangles silently.
@@ -1020,7 +1425,10 @@ export default function registerMaestroExtension(pi: ExtensionAPI): void {
     const goal = getActiveGoal();
     guiEvents.emitDeduped(GUI_EVENTS.goalChanged, JSON.stringify(goal ?? null), goal);
   };
-  setTodoStateChangeListener(updateTodoWidget);
+  setTodoStateChangeListener(() => {
+    updateTodoWidget();
+    pi.events.emit(MAESTRO_TODO_STATE_CHANGED_EVENT, { version: 1 });
+  });
   setGoalStateChangeListener(() => {
     emitGoalChanged();
     publishMaestroUi();
@@ -1028,6 +1436,7 @@ export default function registerMaestroExtension(pi: ExtensionAPI): void {
   let childTodoMutationQueue: Promise<void> = Promise.resolve();
   let teammateRegistrationGeneration = 0;
   let teammateRegistrationDisposers: Array<() => void> = [];
+  let disposeFabricOriginProvider: (() => void) | undefined;
   const childTodoBroker = (request: Parameters<Parameters<typeof registerTeammateChildToolBroker>[1]>[0]) => {
     const execute = async (): Promise<FlowToolResult> => {
       const ctx = todoRootContext;
@@ -1053,7 +1462,19 @@ export default function registerMaestroExtension(pi: ExtensionAPI): void {
       };
       const result = await executeTodo(request.input as unknown as TodoParams, ctx, actor);
       updateTodoWidget();
-      return result;
+      const details = result.details as TodoResultDetails | undefined;
+      if ((result as { isError?: boolean }).isError || details?.transition !== "new_context") return result;
+      const workflow = workflowRecoveryIdentity();
+      const recoveryState: MaestroRecoveryState = {
+        todo: getTodoCompactionSnapshot(),
+        goal: getGoalCompactionSnapshot(),
+        plan: getPlanCompactionSnapshot(),
+        ...(workflow ? { workflow } : {}),
+      };
+      return {
+        ...result,
+        details: { ...details, newContextRecoveryState: recoveryState } satisfies BrokeredTodoResultDetails,
+      };
     };
     const result = childTodoMutationQueue.then(execute, execute);
     childTodoMutationQueue = result.then(() => undefined, () => undefined);
@@ -1061,6 +1482,26 @@ export default function registerMaestroExtension(pi: ExtensionAPI): void {
   };
 
   const compactionArbiter = new CompactionArbiter();
+  const newContextController = createNewContextController(compactionArbiter, {
+    continueAfterReset(_ctx, request) {
+      const message = request.plan
+        ? [
+            "Continue from the recovery capsule.",
+            "A Plan recovery payload is present and is authoritative for the next action.",
+            request.plan.status === "approved"
+              ? "First reload and verify the approved Plan from its source path, then call plan-decompose or continue the active Todo."
+              : "First reload the draft Plan from its source path and continue in Plan mode; do not treat an unapproved draft as an execution authorization.",
+            "If a required current-session fact is absent, use session_history with scope=current_session.",
+          ].join("\n")
+        : "Continue from the recovery capsule and the active Todo's exact next action. If a required current-session fact is absent, use session_history with scope=current_session.";
+      pi.sendUserMessage(message, { deliverAs: "followUp" });
+    },
+    getPlanRecoveryPayload: getPlanNewContextPayload,
+  });
+  const newContextToolSurface = createNewContextToolSurface(pi, () => {
+    registerNewContextTool(pi, newContextController, "root");
+  });
+  registerNewContextWithoutLlmCommand(pi, newContextController, "root");
   const midTurnAutoCompaction = createMidTurnAutoCompaction(pi, { arbiter: compactionArbiter });
   const state: MaestroState = {
     baseCwd: "",
@@ -1082,6 +1523,8 @@ export default function registerMaestroExtension(pi: ExtensionAPI): void {
   // the knowledge center.
   const KNOWLEDGE_PENDING_STATUS_KEY = "maestro-knowledge-pending";
   let lastKnowledgePendingNotify = "";
+  let artifactKnowledgeSessionId: string | undefined;
+  let artifactKnowledgeCandidateCount = 0;
 
   function updateKnowledgePendingStatus(
     ctx: ExtensionContext,
@@ -1122,6 +1565,11 @@ export default function registerMaestroExtension(pi: ExtensionAPI): void {
           (candidate) => candidate.reconciliation?.promotion_eligibility === "review_required",
         ).length,
       });
+      if (workflowArtifactKnowledgeSessionId(workflowSnapshotForUi(), workflowSessionOptedIn, attachedWorkflowSessionId) === sessionId) {
+        artifactKnowledgeSessionId = sessionId;
+        artifactKnowledgeCandidateCount = summary.candidates.length;
+        publishMaestroUi();
+      }
     } catch {
       // Ignore — next seal/refresh will retry.
     }
@@ -1137,20 +1585,45 @@ export default function registerMaestroExtension(pi: ExtensionAPI): void {
   let teammateAttachTodoIsolated = false;
   let flowSettingsContext: ExtensionContext | undefined;
   const maestroUiPublisher = new MaestroUiPublisher({
-    read: () => ({
-      workflow: deriveWorkflowViewModel(workflowSnapshotForUi()),
-      goals: getGoalPanelEntries(),
-      currentGoalId: getActiveGoal()?.id,
-      swarm: currentSwarmProjection,
-      planMode: getPlanMode(),
-      approvalMode: effectivePermissionMode(approvalMode),
-    }),
+    read: () => {
+      const knowledgeSessionId = workflowArtifactKnowledgeSessionId(
+        workflowSnapshotForUi(),
+        workflowSessionOptedIn,
+        attachedWorkflowSessionId,
+      );
+      const knowledgeAvailable = artifactKnowledgeCandidateCount > 0
+        && artifactKnowledgeSessionId === knowledgeSessionId;
+      return {
+        workflow: deriveWorkflowViewModel(workflowSnapshotForUi()),
+        goals: getGoalPanelEntries(),
+        currentGoalId: getActiveGoal()?.id,
+        swarm: currentSwarmProjection,
+        artifact: {
+          ...getPlanArtifactSummary(),
+          knowledgeAvailable,
+          knowledgeSessionId: knowledgeAvailable ? knowledgeSessionId : undefined,
+        },
+        planMode: getPlanMode(),
+        approvalMode: effectivePermissionMode(approvalMode),
+      };
+    },
     emit: (event, snapshot) => pi.events.emit(event, snapshot),
   });
   registerMaestroUiQuery(pi.events, maestroUiPublisher, () => maestroUiSessionActive);
 
   function publishMaestroUi(): void {
     if (maestroUiSessionActive) maestroUiPublisher.publish();
+  }
+
+  // Cockpit's footer consumes extension statuses, so the Maestro tool-call count
+  // is published here when Cockpit owns the footer (Flow's own statusline reads
+  // the live state instead).
+  function updateMaestroToolCallStatus(ctx: ExtensionContext): void {
+    const count = state.activeToolCalls.size;
+    ctx.ui.setStatus(
+      "maestro-tool-calls",
+      count > 0 ? `⚙ ${count} call${count > 1 ? "s" : ""}` : undefined,
+    );
   }
 
   // Register dynamic providers from cli-tools.json
@@ -1163,6 +1636,16 @@ export default function registerMaestroExtension(pi: ExtensionAPI): void {
     // Provider registration failures should not block extension load
     console.error(
       `[maestro] Provider registration warning: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  // Devin account login: Pi owns the OAuth flow through /login and /logout;
+  // this only registers the provider so the account appears in the login list.
+  try {
+    registerDevinProvider(pi);
+  } catch (error) {
+    console.error(
+      `[maestro] Devin provider registration warning: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 
@@ -1193,8 +1676,21 @@ export default function registerMaestroExtension(pi: ExtensionAPI): void {
     );
   }
 
-  registerPlanModelSelection(pi);
-  registerPlanReviewModelCommand(pi);
+  // Prompt optimize: on-demand prompt optimization (/optimize or Alt+Shift+O)
+  // — classifier routes the draft (translate/format/polish) and the model
+  // emits an always-English optimized prompt; settings live in the API
+  // manager (api-manager.json optimize section).
+  try {
+    registerPromptOptimize(pi, {
+      defaultsPath: join(getAgentDir(), "api-manager.json"),
+    });
+  } catch (error) {
+    console.error(
+      `[maestro] Prompt-optimize registration warning: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  const planModelSelection = registerPlanModelSelection(pi);
   try {
     registerModelFailover(pi);
   } catch (error) {
@@ -1204,13 +1700,34 @@ export default function registerMaestroExtension(pi: ExtensionAPI): void {
   }
 
   let mcpAdapterHandle: ReturnType<typeof registerMcpAdapter> | undefined;
-  try {
-    mcpAdapterHandle = registerMcpAdapter(pi);
-  } catch (error) {
-    // MCP 注册失败不得阻断 Maestro 现有工具与 Provider。
+  // The vendored MCP adapter registers the tool "mcp" and the flag
+  // "--mcp-config" unconditionally. Both collide with the standalone
+  // `pi-mcp-adapter` package, and the host rejects the WHOLE extension on a
+  // name collision -- so `run-control` (registered further down) never
+  // registers, and the entire Session/Run lifecycle silently loses its
+  // transport while every /maestro-* skill still appears to work.
+  //
+  // The try/catch below cannot prevent this: the host rejects the extension
+  // before any throw reaches it. Detecting a peer-owned "mcp" tool is also
+  // not possible here -- `pi.getAllTools()` during extension loading fails
+  // with "Extension runtime not initialized. Action methods cannot be called
+  // during extension loading." So the escape hatch has to be declarative.
+  //
+  // Default behaviour is unchanged; set MAESTRO_DISABLE_VENDORED_MCP=1 on a
+  // host that gets its MCP surface from `pi-mcp-adapter` instead.
+  if (process.env.MAESTRO_DISABLE_VENDORED_MCP === "1") {
     console.error(
-      `[maestro] MCP adapter registration warning: ${error instanceof Error ? error.message : String(error)}`,
+      "[maestro] Vendored MCP adapter not registered (MAESTRO_DISABLE_VENDORED_MCP=1); Maestro's own tools are unaffected.",
     );
+  } else {
+    try {
+      mcpAdapterHandle = registerMcpAdapter(pi);
+    } catch (error) {
+      // MCP 注册失败不得阻断 Maestro 现有工具与 Provider。
+      console.error(
+        `[maestro] MCP adapter registration warning: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 
   registerMaestroPackageResources(pi);
@@ -1240,6 +1757,9 @@ export default function registerMaestroExtension(pi: ExtensionAPI): void {
         state.pendingIntent
           ? `pending intent: ${state.pendingIntent.tokens.toLocaleString("en-US")}/${state.pendingIntent.thresholdTokens.toLocaleString("en-US")} tokens${state.pendingIntent.contextExhausted ? " (context exhausted)" : ""}${state.pendingIntent.requestBlocked ? " (request blocked)" : ""}`
           : "pending intent: (none)",
+        state.pressureSnapshot
+          ? `pressure snapshot: ${state.pressureSnapshot.band} ${state.pressureSnapshot.estimatedTokens.toLocaleString("en-US")}/${state.pressureSnapshot.contextWindow.toLocaleString("en-US")} tokens; hard ${state.pressureSnapshot.hardThresholdTokens.toLocaleString("en-US")} (${state.pressureSnapshot.remainingToHard.toLocaleString("en-US")} remaining)`
+          : "pressure snapshot: (none)",
         `output-limit intent: ${state.outputLimitIntentPending ? "pending" : "(none)"}`,
         state.breaker.trippedAtTurn !== undefined && state.breaker.cooldownRemainingTurns !== undefined
           ? `breaker: TRIPPED after ${state.breaker.consecutiveFailures} consecutive failures; cooldown has ${state.breaker.cooldownRemainingTurns} completed turn(s) left`
@@ -1301,6 +1821,7 @@ The --to flag is MANDATORY. A bare \`maestro delegate codex\` treats "codex" as 
         startedAt: Date.now(),
         correlationId: id,
       });
+      updateMaestroToolCallStatus(ctx);
 
       try {
         switch (action) {
@@ -1342,6 +1863,7 @@ The --to flag is MANDATORY. A bare \`maestro delegate codex\` treats "codex" as 
         }
       } finally {
         state.activeToolCalls.delete(id);
+        updateMaestroToolCallStatus(ctx);
       }
     },
 
@@ -1393,7 +1915,7 @@ The --to flag is MANDATORY. A bare \`maestro delegate codex\` treats "codex" as 
 - update: Replace the active Goal objective and resume it automatically. { action: "update", objective: "..." }
 - complete: Request completion verification after all work is done. Declared acceptance commands are rerun and decide the result directly; without them, an independent agent verifier is used. { action: "complete", summary: "..." }
 - optional budget: Include tokenBudget only when the user explicitly requests one. { action: "create", objective: "...", tokenBudget: "100k" }
-- optional acceptance: Declare or replace up to 5 acceptance commands on create or update. { action: "create", objective: "...", acceptance: ["npm test -- foo.test.ts"] }
+- optional acceptance: Declare or replace up to 5 acceptance commands on create or update. Commands run from the workspace with the platform system shell, so keep them focused and cross-platform. { action: "create", objective: "...", acceptance: ["npm test -- foo.test.ts"] }
 
 When to use:
 - create a Goal for multi-turn autonomous work that needs sustained momentum, a token budget, or verified completion.
@@ -1409,7 +1931,8 @@ Only request completion after all work is done; the extension verifies it indepe
       "Use goal get to inspect state. Use goal create only when no Goal exists; use goal update to replace its objective and resume it.",
       "Omit tokenBudget by default. Set it only when the user explicitly requests a Token budget.",
       "Use goal complete only after all requirements are met and provide concise verification evidence; the extension owns the done transition.",
-      "Prefer declaring acceptance commands at goal create or update. Run focused checks before goal complete for fresh evidence; the extension reruns declared commands during verification.",
+      "Prefer focused, cross-platform acceptance commands; they run from the workspace with the platform system shell and are rerun during verification.",
+      "If a Workflow-bound Goal is gate-paused or reports a canonical authority mismatch, do not resume it with goal update. Continue through run-control and let Workflow reconciliation replace or retire the stale Goal.",
     ],
 
     parameters: GoalToolParams,
@@ -1460,7 +1983,7 @@ Only request completion after all work is done; the extension verifies it indepe
   pi.registerTool(goalTool);
 
   // === Ask User Question Tool ===
-  registerAskUserQuestionTool(pi);
+  registerAskUserQuestionTool(pi, notifyController.requestInput);
 
   // === Todo Tool ===
   initTodo(pi);
@@ -1495,24 +2018,34 @@ Only request completion after all work is done; the extension verifies it indepe
   const todoTool: ToolDefinition<typeof TodoToolParams> = {
     name: "todo",
     label: "Todo",
-    description: `Task management with plain-text context and optional Pi skill execution.
+    description: `Task management with progressive reads. Store full task state, return small indexes and execution briefs, and fetch details only when needed.
 
-Actions:
-- create (single): { action: "create", subject: "...", assignee: "self|root|id|unique-id-prefix|label|@label|label#id-prefix", context: "...", skills: [{ name, role: "primary|guard|support", args?: "..." }] }
-- create (batch): { action: "create", tasks: [{ subject, description?, context?, blockedBy?, skills?, goalId? }, ...] } — blockedBy integer N means the earlier array item tasks[N] (0-based), e.g. blockedBy: [0]
-- update: { action: "update", id, updateFields: [...], ... } — list changed fields; empty string/array clears clearable fields
-- list / get / delete / clear / next
+Actions and results:
+- create: use subject for one task or tasks[] for an atomic batch. Returns an index of up to 20 created tasks and remaining IDs; does not activate tasks or echo detail. Batch blockedBy uses earlier 0-based array indexes; single-task dependencies use task IDs. Status and summary are update-only.
+- list: returns IDs, short titles, status, ownership, and dependencies. No detail or summaries. offset/limit page filtered tasks in creation order (0-based; default 20, max 50).
+- get: id alone returns a bounded overview with resourceUris. Add field (all|subject|description|context|summary|resourceUris|handoff|skills) to page full content. offset/limit count Unicode code points (0-based; default 4096, max 16384). Without field, paging selects all. Text fields are raw text; structured fields/all are JSON.
+- advance: without an active task, omit completion fields to activate the next assigned runnable task. With an active task, pass its id and non-empty summary to complete it and activate the next one. Returns a completion receipt and the next task's bounded brief. Optional resourceUris/handoff retain completion evidence and resumption guidance.
+- update: use id or atomic updates[]. updateFields selects changed fields; omission uses supplied fields. Empty strings/arrays clear clearable values. resourceUris replaces the reference list; omitted handoff children preserve existing values.
+- delete: id or atomic ids[]. clear removes the shared list (root only). next is the activation-only compatibility action.
 
-Parallel delegation: bind todo ids via teammate \`tasks[].todo\`; delegated agents advance with \`todo update\`, root self-drives with \`todo next\`.
+Read Continue/truncation hints only when more information is needed; field=summary retrieves a task's full outcome. Activation includes at most five bounded summaries from the same plan, or from the same assignee only when the task has no plan binding.
 
-Contract: subject is the title; description is detail. status is update-only on create (never pass status to create). Each actor has at most one in_progress task. Skill binding requires exactly one primary.`,
+Each actor has at most one in_progress task and advances only its own work. Bind teammate tasks[].todo for delegation. Skills are optional and require exactly one primary when present. context records current progress/next action; summary records outcome and evidence. resourceUris retain references without loading content; prefer immutable agent publication IDs. handoff stores up to 3 next steps and file reading values (required|conditional|skip|unknown) for New Context.
 
-    promptSnippet: "Lay out a whole multi-step plan in one batch create (≥3 steps), then drive it step by step with resolved context and optional skill guidance.",
+Completion-form advance may request transition=keep_context|new_context. A single update of the caller's active in_progress task may request transition=new_context to persist intermediate state before scheduling the reset. new_context requires compaction.newContext.enabled=true or fails before mutation; transition receipts are not persisted. Omission keeps existing context behavior.`,
+
+    promptSnippet: "Lay out a whole multi-step plan in one batch create (≥3 steps), then keep it live by advancing each task immediately when its outcome is complete.",
     promptGuidelines: [
       "Use todo when work has ≥3 steps/phases, step dependencies, or cross-turn context — create the COMPLETE plan in one batch create BEFORE executing.",
       "A task is a verifiable outcome (feature, phase, component), not a single edit or command; put affected files and verification criteria in description/context.",
+      "Create short task outlines; keep large evidence in resourceUris. Use the activation brief first, then get only the fields needed; never automatically drain every Continue page.",
       "Batch blockedBy: tasks[i].blockedBy = [N] means tasks[i] depends on tasks[N], where 0 <= N < i.",
-      "Drive with todo next; it errors while a task is in_progress — close each step with todo update status=completed (+ summary) first.",
+      "Todo is a live execution state machine: immediately after a task meets its acceptance criteria, call todo advance with its id and summary before any tool call or work belonging to another Todo; never batch-complete finished tasks during finalization.",
+      "Only provide handoff.nextSteps when an authorized later phase exists; for final or blocked work, explicitly clear stale nextSteps with an empty array and report or settle instead of inventing work. At completion, annotate only files/resources relevant to resumption as required, conditional with an explicit trigger, skip with a reason that prevents wasteful reload, or unknown; clear stale files with an empty array when nothing remains worth carrying, and do not read extra files merely to classify them.",
+      "On completion, attach validated resourceUris for durable evidence and prefer exact immutable publication IDs over mutable aliases.",
+      "Transitions are request-only: active completion-form advance accepts keep_context or new_context; a single update of the caller's active in_progress task accepts only new_context so progress/handoff/resources commit before reset scheduling. new_context requires compaction.newContext.enabled=true, receipts are not persisted, and omission preserves current behavior.",
+      "When a completed todo advance result includes [context-pressure-advisory], inspect the task activated in that same result. Dynamic reminders exist only at this Todo completion checkpoint: late auto-prune recommends new_context, while critical makes it a priority before beginning the next Todo. Call the standalone new_context tool only if a next phase exists, persisted state is sufficient, the boundary is loosely coupled, and no messages are pending; otherwise continue or settle. During active Todo work, automatic compaction remains the capacity fallback. The advisory cannot change the completed advance retroactively and must not be carried to an unrelated Todo; never infer a pressure reminder without a Todo completion checkpoint.",
+      "Advance is actor-scoped and only completes or activates tasks assigned to the caller. Use update immediately instead when work becomes blocked, is paused, or must be completed without activating another task.",
     ],
 
     parameters: TodoToolParams,
@@ -1524,64 +2057,67 @@ Contract: subject is the title; description is detail. status is update-only on 
       _onUpdate: ((result: FlowToolResult) => void) | undefined,
       ctx: ExtensionContext,
     ): Promise<FlowToolResult> {
-      return executeTodo(params as unknown as TodoParams, ctx);
+      const todoParams = params as unknown as TodoParams;
+      const result = await executeTodo(todoParams, ctx);
+      const details = result.details as TodoResultDetails | undefined;
+      const advisoryEnabled = todoParams.action === "advance"
+        ? (() => {
+            try {
+              return isNewContextCompactionEnabled(ctx.cwd);
+            } catch {
+              // Advisory delivery must never turn a successful Todo mutation
+              // into a tool failure when settings are temporarily unreadable.
+              return false;
+            }
+          })()
+        : false;
+      const withPressureAdvisory = (candidate: FlowToolResult): FlowToolResult =>
+        appendTodoContextPressureAdvisory(
+          candidate,
+          todoParams,
+          midTurnAutoCompaction.describeState().pressureSnapshot,
+          advisoryEnabled,
+        );
+      if (!(result as { isError?: boolean }).isError && details?.transition === "new_context") {
+        try {
+          const receipt = newContextController.schedule({
+            source: "todo-transition",
+            actorId: "root",
+            resourceUris: todoParams.resourceUris,
+          }, ctx);
+          return withPressureAdvisory({
+            ...result,
+            details: {
+              ...details,
+              contextTransition: receipt.coalesced ? "coalesced" : "scheduled",
+              contextTransitionRequestId: receipt.requestId,
+            } satisfies TodoResultDetails,
+          });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          ctx.ui.notify(`Todo was committed, but its new-context transition could not be scheduled: ${message}`, "warning");
+          return appendTodoContextTransitionFailure({
+            ...result,
+            details: {
+              ...details,
+              contextTransition: "failed",
+              contextTransitionError: message,
+            } satisfies TodoResultDetails,
+          }, message);
+        }
+      }
+      return withPressureAdvisory(result);
     },
 
     renderShell: "self",
-    renderCall(args, theme, ctx) {
+    renderCall(_args, theme, ctx) {
       if (ctx?.isPartial === false) return new Text("", 0, 0);
-      const action = (args.action as string) ?? "?";
-      let detail = "";
-      if (action === "create") {
-        const batch = Array.isArray(args.tasks) ? (args.tasks as unknown[]) : undefined;
-        if (batch && batch.length > 0) {
-          detail = ` ${batch.length} tasks`;
-        } else {
-          const subj = (args.subject as string) ?? "";
-          detail = subj ? ` ${subj.slice(0, 40)}${subj.length > 40 ? "…" : ""}` : "";
-        }
-      } else if (action === "update" || action === "get" || action === "delete") {
-        const id = (args.id as string) ?? "";
-        detail = id ? ` #${id}` : "";
-      }
-      return toolCallLine(theme, "todo", `${action}${detail}`.trim());
+      return toolCallLine(theme, "todo");
     },
 
     renderResult(result, opts, theme, ctx) {
       if (opts.isPartial) return new Text("", 0, 0);
-      const details = result.details as TodoResultDetails | undefined;
-      const rawText = result.content[0] && "text" in result.content[0] ? result.content[0].text : "";
-      const isError = !!(details?.error);
-      const action = String(ctx.args.action ?? "?");
-      let callDetail = "";
-      if (action === "create") {
-        const batch = Array.isArray(ctx.args.tasks) ? ctx.args.tasks as unknown[] : undefined;
-        if (batch?.length) callDetail = ` ${batch.length} tasks`;
-        else {
-          const subject = String(ctx.args.subject ?? "");
-          if (subject) callDetail = ` ${subject.slice(0, 40)}${subject.length > 40 ? "…" : ""}`;
-        }
-      } else if (action === "update" || action === "get" || action === "delete") {
-        const id = String(ctx.args.id ?? "");
-        if (id) callDetail = ` #${id}`;
-      }
-      const arg = `${action}${callDetail}`.trim();
-
-      if (!details?.tasks) {
-        return toolResultLine(theme, { name: "todo", ok: !isError, arg, summary: rawText.split("\n")[0]?.slice(0, 80) ?? "", expanded: opts.expanded, detail: rawText });
-      }
-
-      const allTasks = details.tasks;
-      const done = allTasks.filter((t) => t.status === "completed").length;
-      const running = allTasks.filter((t) => t.status === "in_progress").length;
-      const open = allTasks.filter((t) => t.status === "pending" || t.status === "blocked").length;
-      const counts: string[] = [];
-      if (done > 0) counts.push(`${done} done`);
-      if (running > 0) counts.push(`${running} in progress`);
-      if (open > 0) counts.push(`${open} open`);
-      const progress = `${allTasks.length} tasks (${counts.join(", ")})`;
-
-      return toolResultLine(theme, { name: "todo", ok: !isError, arg, summary: progress, expanded: opts.expanded, detail: rawText });
+      return renderTodoToolResult(result, opts.expanded, theme, ctx.args, ctx.isError);
     },
   };
 
@@ -1629,7 +2165,7 @@ When NOT to use:
       const result = await executeRunControl(
         params as RunControlInput,
         workflowCoordinator,
-        hostSessionId ? { hostSessionId } : undefined,
+        hostSessionId ? { hostSessionId, requestId: id } : undefined,
       );
       if (result.ok) {
         await refreshWorkflow(ctx, actionOptsIn, actionOptsIn, actionOptsIn);
@@ -1665,11 +2201,34 @@ When NOT to use:
   // === Plan Mode ===
   initPlan(pi, {
     compactionArbiter,
+    restoreActModel: planModelSelection.restoreActModel,
+    describeModelTransition: planModelSelection.describeTransition,
+    scheduleNewContext: (ctx, input) => newContextController.schedule({
+      source: "plan-confirm",
+      actorId: "root",
+      carryForward: input.executionMessage,
+      plan: input.plan,
+      continueAfterReset: input.continueAfterReset,
+      onCancelled: input.onCancelled,
+    }, ctx),
     workflowConfirmation: planWorkflowConfirmation,
     publishWorkflowPlan: publishApprovedPlanToWorkflow,
   });
-  registerPlanTools(pi);
+  registerPlanTools(pi, { onUserAttention: notifyController.requestInput });
   registerPlanCommand(pi);
+  registerArtifactCommand(pi, {
+    getKnowledgeSessionId: () => workflowArtifactKnowledgeSessionId(
+      workflowSnapshotForUi(),
+      workflowSessionOptedIn,
+      attachedWorkflowSessionId,
+    ),
+    onKnowledgeLoaded: (sessionId, candidateCount) => {
+      if (workflowArtifactKnowledgeSessionId(workflowSnapshotForUi(), workflowSessionOptedIn, attachedWorkflowSessionId) !== sessionId) return;
+      artifactKnowledgeSessionId = sessionId;
+      artifactKnowledgeCandidateCount = candidateCount;
+      publishMaestroUi();
+    },
+  });
   registerSwarmDisplay(pi, {
     onProjectionChange(projection) {
       currentSwarmProjection = projection;
@@ -1680,11 +2239,18 @@ When NOT to use:
   // === Language intelligence, browser control, and tool discovery ===
   registerIntelligenceTools(pi);
   registerFff(pi);
+  registerGatewayBoardTool(pi);
+  registerGatewayFabricTools(pi);
   registerBashBg(pi);
   registerLoop(pi);
+  registerFlowSchedule(pi, {
+    managedWorker: isManagedWorkerWindow(),
+    todoMutationSupported: isManagedWorkerWindow(),
+  });
   registerModelAvailability(pi);
   registerTeammateSessionRouting(pi);
   registerResourceTool(pi);
+  registerSessionHistoryTool(pi, { isCompactRecoveryEnabled: (ctx) => newContextToolsEnabled(ctx.cwd) });
   registerConflictTool(pi);
   registerDataManagerCommand(pi);
   registerKeybindingsCommand(pi);
@@ -1704,9 +2270,10 @@ When NOT to use:
     publishMaestroUi();
   });
   const permissionController = createPermissionController({
+    onUserAttention: notifyController.requestInput,
     async setMode(mode, ctx) {
       if (mode === "plan" && !isPlanMode()) await planToggleMode(ctx);
-      if (mode !== "plan" && isPlanMode()) planExitMode(ctx);
+      if (mode !== "plan" && isPlanMode()) await planExitMode(ctx);
       approvalMode = mode;
       syncApprovalModeStatus(ctx, approvalMode);
       publishMaestroUi();
@@ -1728,7 +2295,7 @@ When NOT to use:
       if (action === "reload") {
         const configuredMode = await permissionController.reload(ctx);
         if (configuredMode === "plan" && !isPlanMode()) await planToggleMode(ctx);
-        if (configuredMode && configuredMode !== "plan" && isPlanMode()) planExitMode(ctx);
+        if (configuredMode && configuredMode !== "plan" && isPlanMode()) await planExitMode(ctx);
         if (configuredMode) approvalMode = configuredMode;
         syncApprovalModeStatus(ctx, approvalMode);
         publishMaestroUi();
@@ -2236,24 +2803,29 @@ When NOT to use:
     lastRunStates = nextStates;
   }
 
-  async function openMcpxOverlay(ctx: ExtensionContext): Promise<void> {
-    let reopenWizard = false;
+  const requireCustomOverlay = (ctx: ExtensionContext, surface: string): boolean => {
+    if (supportsCustomOverlay(ctx)) return true;
+    ctx.ui.notify(`${surface} requires an interactive TUI; this mode does not support overlays.`, "warning");
+    return false;
+  };
+
+  async function openGatewayOverlay(ctx: ExtensionContext, initialPage: "home" | "config" | "tunnel" = "home"): Promise<void> {
+    if (!requireCustomOverlay(ctx, "Gateway panel")) return;
     await ctx.ui.custom<void>((tui, _theme, _keybindings, done) => {
-      const overlay = new McpxOverlay({
+      const overlay = new GatewayOverlay({
         cwd: ctx.cwd,
+        initialPage,
         requestRender: () => tui.requestRender(),
         getTerminalRows: () => tui.terminal.rows,
+        input: (title, placeholder) => ctx.ui.input(title, placeholder ?? ""),
         close: () => done(undefined),
+        onFabricProjection: (snapshot) => pi.events.emit(GATEWAY_FABRIC_MONITOR_EVENT, snapshot),
         onRegisterWorkspace: async (path) => registerWindowWithMode(path, false),
         onRegisterWorkspacePermanent: async (path) => registerWindowWithMode(path, true),
         onUnregisterWorkspace: async (path) => {
           stopWorkspaceLease();
-          removeMcpxWorkspace(path);
-          return `unregistered: ${path}`;
-        },
-        onOpenWizard: () => {
-          reopenWizard = true;
-          done(undefined);
+          const result = await removeGatewayWorkspaceByPath(path);
+          return result.ok ? `unregistered: ${path}` : `remove failed: ${result.message}`;
         },
         onComposeWindowMessage: async (target, session, targetMode) => {
           const title = targetMode === "new"
@@ -2270,52 +2842,34 @@ When NOT to use:
           return { purpose: message.trim(), message: message.trim(), name };
         },
       });
-      // Shared by the e (lease) and E (permanent) register actions. The wizard is
-      // the one-time initial config: if it has not been completed yet, surface it
-      // instead of registering against an unconfigured runtime.
+      // Shared by e (lease) and E (permanent). First-run configuration stays in
+      // the same two-page surface instead of opening a second wizard overlay.
       const registerWindowWithMode = async (path: string, permanent: boolean): Promise<string> => {
-        if (!isMcpxConfigured()) {
-          // Mark the overlay closed first so the in-flight toggleWorkspaceRegistration
-          // (which runs refresh() after this callback returns) stops touching the
-          // renderer — the wizard is about to replace this overlay.
-          overlay.markClosed();
-          reopenWizard = true;
-          ctx.ui.notify("未完成初始配置，已打开配置向导；完成后再按 e 注册窗口", "info");
-          done(undefined);
-          return "未完成初始配置，已打开配置向导（完成后再按 e 注册窗口）";
+        if (!isGatewayConfigured()) {
+          overlay.showConfigPage();
+          ctx.ui.notify("未完成初始配置，已切换到 Gateway 配置页；保存后再按 e 注册窗口", "info");
+          return "未完成初始配置，已切换到配置页（保存后再按 e 注册窗口）";
         }
         if (permanent) {
-          const registered = await registerMcpxWorkspacePermanent(path);
+          const registered = await registerGatewayWorkspacePermanent(path);
           return registered
             ? `registered（永久，无租约，窗口关闭后保留）: ${path}`
-            : `register failed（mcpx workspace register 未成功）: ${path}`;
+            : `register failed（Built-in Gateway workspace registry 未写入）: ${path}`;
         }
         const registered = await startWorkspaceLease(path);
         return registered
           ? `registered（动态租约，窗口存活期间自动续租）: ${path}`
-          : `register failed（mcpx workspace register 未成功）: ${path}`;
+          : `register failed（Built-in Gateway workspace registry 未写入）: ${path}`;
       };
       return overlay;
     }, {
       overlay: true,
       overlayOptions: { anchor: "center", width: "92%", maxHeight: "90%" },
     });
-    if (reopenWizard) await openMcpxWizard(ctx);
-  }
-
-  async function openMcpxWizard(ctx: ExtensionContext): Promise<void> {
-    await ctx.ui.custom<void>((tui, _theme, _keybindings, done) =>
-      new McpxWizardOverlay({
-        cwd: ctx.cwd,
-        requestRender: () => tui.requestRender(),
-        close: () => done(undefined),
-      }), {
-      overlay: true,
-      overlayOptions: { anchor: "center", width: "92%", maxHeight: "90%" },
-    });
   }
 
   async function openSessionOverlay(ctx: ExtensionContext): Promise<void> {
+    if (!requireCustomOverlay(ctx, "Session panel")) return;
     const view = deriveWorkflowViewModel(workflowSnapshotForUi());
     if (!view || !workflowCoordinator) {
       ctx.ui.notify("No active canonical Workflow Session.", "info");
@@ -2362,6 +2916,7 @@ When NOT to use:
         view: enrichedView,
         requestRender: () => tui.requestRender(),
         close: () => done(undefined),
+        theme: _theme,
         onAction: async (action: SessionOverlayAction, runId?: string) => {
           if (action !== "decision") {
             const planBlock = onToolCallPlan({ toolName: "run-control", input: { action } }, approvalMode === "bypassPermissions");
@@ -2419,24 +2974,45 @@ When NOT to use:
   }
 
   async function openTodoOverlay(ctx: ExtensionContext): Promise<void> {
-    const tasks = getVisibleTasks().filter((task) => !task.origin);
+    if (!requireCustomOverlay(ctx, "Todo panel")) return;
+    const tasks = getVisibleTasks().filter((task) => !task.origin && task.status !== "deleted");
     if (tasks.length === 0) {
       ctx.ui.notify("No local or teammate Todo tasks to display.", "info");
       return;
     }
+    // The center overlay is Cockpit's shared TodoOverlay component; Flow only
+    // owns the data and the Alt+T inline toggle forwarding.
+    const glyphs = resolveGlyphs("auto");
     await ctx.ui.custom<void>((tui, theme, _keybindings, done) =>
-      new TodoOverlay({
-        getTasks: () => getVisibleTasks(),
+      new CockpitTodoOverlay({
+        getTodos: () => getVisibleTasks()
+          .filter((task) => !task.origin && task.status !== "deleted")
+          .map(toCockpitTodoItem),
         requestRender: () => tui.requestRender(),
         close: () => done(undefined),
         theme,
+        glyphs,
       }), {
       overlay: true,
       overlayOptions: { anchor: "center", width: "94%", maxHeight: "90%" },
     });
   }
 
+  function toCockpitTodoItem(task: TodoTask): CockpitTodoItem {
+    return {
+      id: task.id,
+      subject: task.subject,
+      status: task.status === "deleted" ? "pending" : task.status,
+      blockedBy: [...task.blockedBy],
+      createdBy: task.createdBy ? { id: task.createdBy.id, label: task.createdBy.label } : undefined,
+      assignee: task.assignee ? { id: task.assignee.id, label: task.assignee.label } : undefined,
+      skills: task.skills.map((skill) => ({ name: skill.name, role: skill.role })),
+      updatedAt: task.updatedAt,
+    };
+  }
+
   async function openGoalOverlay(ctx: ExtensionContext): Promise<void> {
+    if (!requireCustomOverlay(ctx, "Goal panel")) return;
     await ctx.ui.custom<void>((tui, theme, _keybindings, done) =>
       new GoalOverlay({
         getEntries: () => getGoalPanelEntries(),
@@ -2445,6 +3021,7 @@ When NOT to use:
         requestRender: () => tui.requestRender(),
         close: () => done(undefined),
         theme,
+        getTerminalRows: () => tui.terminal?.rows,
         onAction: async (action: GoalOverlayAction, goalId: string) => {
           // Lifecycle commands act on the current goal, so surface the selected one first.
           if (getActiveGoal()?.id !== goalId && !switchCurrentGoal(goalId, ctx)) {
@@ -2464,6 +3041,7 @@ When NOT to use:
   }
 
   async function openKnowledgeOverlay(ctx: ExtensionContext, sessionIdArg?: string): Promise<void> {
+    if (!requireCustomOverlay(ctx, "Knowledge panel")) return;
     const adapter = new KnowledgeCliAdapter(ctx.cwd);
     const sessionId = sessionIdArg?.trim()
       || workflowSnapshotForUi()?.session?.sessionId
@@ -2492,6 +3070,7 @@ When NOT to use:
       overlay = new KnowledgeOverlay({
         view,
         requestRender: () => tui.requestRender(),
+        theme: _theme,
         close: () => {
           void refreshKnowledgePendingStatus(ctx, sessionId);
           done(undefined);
@@ -2546,12 +3125,21 @@ When NOT to use:
     description: "Open the canonical Workflow Session control center",
     async handler(_args, ctx) { await openSessionOverlay(ctx); },
   });
-  pi.registerCommand("mcpx", {
-    description: "Open the MCPX connection monitor — binary/endpoint status, registered workspaces, discoverable Pi windows and cross-window message history (r refresh · e register current workspace · c config wizard). Usage: /mcpx [wizard]",
+  pi.registerCommand("gateway", {
+    description: "Open Pi Maestro Gateway — home/config control center. Usage: /gateway [config|wizard|tunnel]",
     async handler(args, ctx) {
-      if (args.trim().toLowerCase() === "wizard") await openMcpxWizard(ctx);
-      else await openMcpxOverlay(ctx);
+      const requested = args.trim().toLowerCase();
+      const page = requested === "tunnel" ? "tunnel" : ["config", "wizard"].includes(requested) ? "config" : "home";
+      await openGatewayOverlay(ctx, page);
     },
+  });
+  pi.registerCommand("gateway-tunnel", {
+    description: "Open the dedicated Pi Maestro Gateway tunnel operator page",
+    async handler(_args, ctx) { await openGatewayOverlay(ctx, "tunnel"); },
+  });
+  pi.registerCommand("gateway-config", {
+    description: "Open the dedicated Pi Maestro Gateway configuration TUI. Standalone: pi-maestro-gateway config [--config PATH]",
+    async handler(_args, ctx) { await openGatewayOverlay(ctx, "config"); },
   });
   pi.registerCommand("maestro-knowledge", {
     description: "Open the Knowledge center — review session candidates, reconciliation matches, and corpus health",
@@ -2894,11 +3482,16 @@ When NOT to use:
     setGoalPanelOwnership(ownership.goal === true, widgetCtx);
     setGoalStaticMode(ownership.static === true);
     setQuietMode(ownership.quiet === true, ownership.quietSymbols);
+    setTodoDurationChartEnabled(ownership.todoDurationChart !== false);
     if (typeof ownership.todoExpanded === "boolean") {
       panelMode = ownership.todoExpanded ? "expanded" : "collapsed";
     }
     updateTodoWidget();
   }));
+  // Handshake: this subscription may have been registered after Cockpit's
+  // session_start broadcast; ask once instead of waiting for the next
+  // config-driven re-broadcast. No answer means Cockpit is absent/disabled.
+  pi.events.emit(COCKPIT_UI_OWNERSHIP_QUERY_EVENT, undefined);
 
 
   pi.registerShortcut(TODO_TOGGLE_KEY, {
@@ -2922,12 +3515,19 @@ When NOT to use:
   // === Session lifecycle ===
   pi.on("session_start", async (event, ctx) => {
     const guiGeneration = ++guiLifecycleGeneration;
+    // Re-ask ownership on every session boundary: a reload re-runs extension
+    // factories and Cockpit's broadcast may have landed before we subscribed.
+    pi.events.emit(COCKPIT_UI_OWNERSHIP_QUERY_EVENT, undefined);
     const previousGuiServer = guiServer;
     guiServer = null;
     guiEvents.bind(null);
     previousGuiServer?.close("session-restart");
     maestroUiPublisher.beginSession();
     maestroUiSessionActive = true;
+    artifactKnowledgeSessionId = undefined;
+    artifactKnowledgeCandidateCount = 0;
+    disposeFabricOriginProvider?.();
+    disposeFabricOriginProvider = undefined;
     await disposeTeammateSessionRegistrations();
     state.baseCwd = ctx.cwd;
     // K9: inject the host session identity into the process environment so all
@@ -2942,6 +3542,8 @@ When NOT to use:
       // Identity injection is best-effort; resolution falls back to other tiers.
     }
     compactionArbiter.reset();
+    newContextToolSurface.sync(newContextToolsEnabled(ctx.cwd));
+    newContextController.onSessionStart(ctx);
     preserveCompletedTurnFromNativeThreshold = false;
     teammateAttachTodoIsolated = false;
     midTurnAutoCompaction.onSessionStart(ctx, event);
@@ -2987,6 +3589,12 @@ When NOT to use:
       await refreshWorkflow(ctx);
     }
     await onSessionStartPlan(ctx);
+    const knowledgeSessionId = workflowArtifactKnowledgeSessionId(
+      workflowSnapshotForUi(),
+      workflowSessionOptedIn,
+      attachedWorkflowSessionId,
+    );
+    if (knowledgeSessionId) await refreshKnowledgePendingStatus(ctx, knowledgeSessionId);
     const configuredMode = await permissionController.reload(ctx);
     if (configuredMode === "plan" && !isPlanMode()) await planToggleMode(ctx);
     if (configuredMode) approvalMode = configuredMode;
@@ -2994,6 +3602,20 @@ When NOT to use:
     updateTodoWidget();
     publishMaestroUi();
     await activateTeammateSessionRegistrations(ctx);
+    // Registration is process-local and lazy: no owner IPC or bearer grant is
+    // acquired until a dispatch carries an explicit Fabric placement.
+    if (isGatewayFabricEnabled()) {
+      const control = new GatewayControlClient({ cwd: ctx.cwd });
+      const registerGenerationTrackedProvider = registerFabricRouteResolverProvider as unknown as (
+        provider: GenerationTrackedFabricRouteResolverProvider,
+        options: { readonly ownerId: string },
+      ) => { dispose(): void };
+      const registration = registerGenerationTrackedProvider(
+        new FabricOriginRouteResolverProvider({ control }),
+        { ownerId: `flow-${process.pid}-${teammateRegistrationGeneration}` },
+      );
+      disposeFabricOriginProvider = registration.dispose;
+    }
     if (guiEnabled()) {
       const guiSessionId =
         (ctx.sessionManager as { getSessionId?: () => string }).getSessionId?.() ?? "unknown";
@@ -3051,9 +3673,37 @@ When NOT to use:
     }
   });
 
+  pi.on("before_agent_start", (_event, ctx) => {
+    newContextToolSurface.sync(newContextToolsEnabled(ctx.cwd));
+  });
+
   pi.on("session_shutdown", async (event, ctx) => {
+    // Fence compaction and retire this provider before the first await. Retiring
+    // hides it from new dispatches; dispatch pins keep admitted publications on
+    // this exact generation until teammate shutdown drains them.
+    midTurnAutoCompaction.onSessionShutdown(ctx);
+    // Fence provider discovery before any awaited shutdown work. Backend-held
+    // leases retain their exact grant object until their own cleanup releases it.
+    disposeFabricOriginProvider?.();
+    disposeFabricOriginProvider = undefined;
+    preserveCompletedTurnFromNativeThreshold = false;
+    lastCompactionCancel = undefined;
+    newContextController.onSessionShutdown();
+    newContextToolSurface.deactivate();
+    compactionArbiter.reset();
+    disposeCompletionDurabilityProvider();
+    const completionOwnershipDrained = completionDurabilityRegistry.waitForProviderIdle?.(
+      completionDurabilityProvider,
+    ) ?? Promise.resolve();
+    // ExtensionRunner awaits shutdown handlers serially. Do not await the pin
+    // barrier here: teammate shutdown may be the later handler that releases it.
+    // The listener disposer itself remains ordered after that release.
+    void completionOwnershipDrained.then(disposePublishedResultCapture).catch((error) => {
+      console.warn(`[pi-maestro-flow] completion capture shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
     if (event.reason === "quit" || event.reason === "reload") disposeTuiLocaleEvents();
-    // Dispose EventBus subscriptions on shutdown (defensive; framework may auto-dispose).
+    // Other observers do not own canonical result persistence and can leave
+    // immediately; disposePublishedResultCapture is released after the pin barrier.
     for (const d of disposers) {
       try { d(); } catch {}
     }
@@ -3064,18 +3714,15 @@ When NOT to use:
     guiEvents.bind(null);
     closingGuiServer?.close("session-shutdown");
     maestroUiSessionActive = false;
+    artifactKnowledgeSessionId = undefined;
+    artifactKnowledgeCandidateCount = 0;
     maestroUiPublisher.clear();
     await disposeTeammateSessionRegistrations();
-    // Fence callbacks and leases before the first await so teardown cannot
-    // enqueue continuation work into the departing session.
-    midTurnAutoCompaction.onSessionShutdown(ctx);
-    preserveCompletedTurnFromNativeThreshold = false;
-    lastCompactionCancel = undefined;
-    compactionArbiter.reset();
     // Non-destructive: preserve the prune manifest and spill resources so a
     // resumed session replays the identical transformed prefix. Destructive
     // teardown stays with reset()/onCompact().
     state.activeToolCalls.clear();
+    ctx.ui.setStatus("maestro-tool-calls", undefined);
     widgetCtx?.ui.setWidget("todo-panel", undefined);
     widgetCtx = undefined;
     todoRootContext = undefined;
@@ -3171,9 +3818,41 @@ When NOT to use:
       return { cancel: true };
     }
     const providerPressureRecovery = isProviderPressureCompactionTrigger(observed.trigger);
+    const failClosedRecovery = blocksNativeCompactionFallback(observed.trigger);
     try {
       const result = await runObservedCompaction(observed, async () => {
         goalBeforeCompact(ctx);
+        if (observed.trigger?.owner === "new-context") {
+          const newContextRequest = newContextController.consume(observed.trigger, ctx);
+          if (!newContextRequest) {
+            ctx.ui.notify("New-context reset was cancelled because its fenced payload was unavailable.", "warning");
+            lastCompactionCancel = {
+              reason: "new-context payload unavailable",
+              at: Date.now(),
+              operationId: observed.operationId,
+            };
+            return { cancel: true };
+          }
+          const newContext = {
+            requestId: newContextRequest.requestId,
+            source: newContextRequest.source,
+            actorId: newContextRequest.actorId,
+            ...(newContextRequest.carryForward ? { carryForward: newContextRequest.carryForward } : {}),
+            ...(newContextRequest.handoff ? { handoff: newContextRequest.handoff } : {}),
+            ...(newContextRequest.plan ? { plan: { ...newContextRequest.plan } } : {}),
+            resourceUris: [...newContextRequest.resourceUris],
+          };
+          const compaction = await runWithCompactionStatus(event, ctx, () =>
+            createMaestroCompaction(event, ctx, {
+              getWorkflowIdentity: () => workflowRecoveryIdentity(),
+              trigger: observed.trigger,
+              newContext,
+              summaryOverrideFactory: buildNewContextRecoveryCapsule,
+              firstKeptEntryIdOverride: newContextFirstKeptEntryId(newContextRequest),
+              failClosed: true,
+            }), observed);
+          return compaction?.compaction ? compaction : { cancel: true };
+        }
         const cleanContextRequest = observed.trigger?.owner === "plan-handoff"
           && observed.trigger.reason === "clean-context"
           && isPlanCleanContextCompactionInstructions(event.customInstructions)
@@ -3234,16 +3913,19 @@ When NOT to use:
       return result;
     } catch (error) {
       observed.finalize("error");
-      if (providerPressureRecovery) {
+      if (failClosedRecovery) {
         try { goalCompactionCancelled(ctx); } catch { /* cancellation remains authoritative */ }
+        const newContextRecovery = observed.trigger?.owner === "new-context";
         try {
           ctx.ui.notify(
-            `Provider-pressure compaction failed; native fallback was blocked: ${error instanceof Error ? error.message : String(error)}`,
+            `${newContextRecovery ? "New-context reset" : "Provider-pressure compaction"} failed; native fallback was blocked: ${error instanceof Error ? error.message : String(error)}`,
             "error",
           );
         } catch { /* cancellation remains authoritative */ }
         lastCompactionCancel = {
-          reason: "provider-pressure recovery failed (fail-closed; native fallback blocked)",
+          reason: newContextRecovery
+            ? "new-context reset failed (fail-closed; native fallback blocked)"
+            : "provider-pressure recovery failed (fail-closed; native fallback blocked)",
           at: Date.now(),
           operationId: observed.operationId,
         };
@@ -3281,11 +3963,21 @@ When NOT to use:
 
   pi.on("session_compact", async (event, ctx) => {
     const completedOwner = compactionArbiter.currentOwner();
+    if (!midTurnAutoCompaction.onCompact(completedOwner, ctx)) return;
     compactionArbiter.complete("success");
-    midTurnAutoCompaction.onCompact(completedOwner, ctx);
     // Clear the non-persistent Plan replacement before any async subsystem can
     // enqueue a continuation or fail. The persisted compaction is now canonical.
     onCompactPlan(ctx);
+    if (newContextController.hasPending()) {
+      queueMicrotask(() => {
+        void newContextController.onCompactionSettled(ctx).catch((error) => {
+          ctx.ui.notify(
+            `Deferred new-context settlement failed: ${error instanceof Error ? error.message : String(error)}`,
+            "warning",
+          );
+        });
+      });
+    }
     try {
       await persistMaestroCompactionKnowhow(event, ctx);
     } catch (error) {
@@ -3295,6 +3987,35 @@ When NOT to use:
       );
     }
     await goalCompact(event, ctx, { deferContinuation: true });
+  });
+
+  pi.on("session_compact_failed", (event, ctx) => {
+    preserveCompletedTurnFromNativeThreshold = false;
+    if (!settleFailedCompaction(compactionArbiter, event)) return;
+    if (newContextController.hasPending()) {
+      queueMicrotask(() => {
+        void newContextController.onCompactionSettled(ctx).catch((error) => {
+          ctx.ui.notify(
+            `Deferred new-context settlement after failure failed: ${error instanceof Error ? error.message : String(error)}`,
+            "warning",
+          );
+        });
+      });
+    }
+    lastCompactionCancel = {
+      reason: event.aborted
+        ? `${event.reason} compaction aborted`
+        : event.errorMessage ?? `${event.reason} compaction failed`,
+      at: Date.now(),
+    };
+    try {
+      goalCompactionCancelled(ctx);
+    } catch (error) {
+      ctx.ui.notify(
+        `Goal state rollback after compaction failure failed: ${error instanceof Error ? error.message : String(error)}`,
+        "warning",
+      );
+    }
   });
 
   pi.on("input", (event) => {
@@ -3310,8 +4031,12 @@ When NOT to use:
   // Keep the tool panel stable for prompt-cache reuse; this hook enforces the hard
   // read-only boundary until Plan approval, before the interactive permission chain.
   pi.on("tool_call", (event) => onToolCallPlan(event, approvalMode === "bypassPermissions"));
+  registerSearchScopeGuard(pi);
 
-  pi.on("before_agent_start", async (event) => {
+  pi.on("before_agent_start", async (event, ctx) => {
+    // This is Pi's strongest public session-input boundary. It is correlated by
+    // the durable wake marker before any later agent lifecycle is accepted.
+    midTurnAutoCompaction.onBeforeAgentStart(event.prompt, ctx);
     // Pick up compaction settings edited while idle; cached again within the turn.
     midTurnAutoCompaction.refreshSettings();
     // Reset per-turn notify error latch so each turn starts clean.
@@ -3321,6 +4046,10 @@ When NOT to use:
     goalBeforeAgentStart(event);
     onBeforeAgentStartTodo();
     return planResult;
+  });
+
+  pi.on("agent_start", (_event, ctx) => {
+    midTurnAutoCompaction.onAgentStart(ctx);
   });
 
   pi.on("context", async (event, ctx) => {
@@ -3347,6 +4076,14 @@ When NOT to use:
     }
     if (pressureMessages) return { messages: pressureMessages };
     return todoResult ?? planResult;
+  });
+
+  // Persist each recorded prune as a context_edit so the session projection —
+  // not just the request-time transform — carries it across turns, resume, and
+  // forked child sessions.
+  pi.on("turn_end", (event) => {
+    const drafts = midTurnAutoCompaction.contextEditDrafts(event.context.contextEntries);
+    return drafts.length > 0 ? { entries: [...event.entries, ...drafts] } : undefined;
   });
 
   pi.on("before_provider_request", (event, ctx) =>
@@ -3385,13 +4122,16 @@ When NOT to use:
   });
 
   // Model failover registered its agent_settled arbiter before this consolidated
-  // root handler. Goal therefore consumes the authoritative settlement first,
-  // then compaction can safely act on the resulting continuation state.
+  // root handler. Goal consumes the authoritative settlement first. An explicit
+  // new-context request wins a same-settlement Plan compact handoff so the Plan
+  // implementation follow-up is delivered only after the deterministic reset.
   pi.on("agent_settled", async (_event, ctx) => {
     const syntheticInterruption = midTurnAutoCompaction.isSyntheticCompactionInterruptionActive();
+    const planCompactPending = hasPendingPlanCompactHandoff(ctx);
+    const newContextPending = newContextController.hasPending();
     try {
       if (syntheticInterruption) goalProviderPressureSettled(ctx);
-      else await goalAgentSettled(ctx);
+      else await goalAgentSettled(ctx, { suppressContinuation: planCompactPending || newContextPending });
     } catch (error) {
       ctx.ui.notify(
         `Goal settlement failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -3405,6 +4145,34 @@ When NOT to use:
         `Goal change event failed after settlement: ${error instanceof Error ? error.message : String(error)}`,
         "warning",
       );
+    }
+    if (newContextPending) {
+      try {
+        await newContextController.onAgentSettled(ctx);
+      } catch (error) {
+        ctx.ui.notify(
+          `New-context settlement failed: ${error instanceof Error ? error.message : String(error)}`,
+          "warning",
+        );
+      }
+    }
+    try {
+      onAgentSettledPlan(ctx);
+    } catch (error) {
+      ctx.ui.notify(
+        `Plan settlement failed: ${error instanceof Error ? error.message : String(error)}`,
+        "warning",
+      );
+    }
+    if (!newContextPending) {
+      try {
+        await newContextController.onAgentSettled(ctx);
+      } catch (error) {
+        ctx.ui.notify(
+          `New-context settlement failed: ${error instanceof Error ? error.message : String(error)}`,
+          "warning",
+        );
+      }
     }
     try {
       await midTurnAutoCompaction.onAgentEnd(ctx);
@@ -3429,7 +4197,13 @@ When NOT to use:
     // the current Session's knowledge view stays live.
     if (event.toolName === "bash" && /\bmaestro\s+(?:knowledge\s+(?:record|stage|promote|review|reconcile)|load|search)\b/.test(command)) {
       guiEvents.emit(GUI_EVENTS.stateChanged, { subsystem: "knowledge", at: Date.now() });
-      publishMaestroUi();
+      const knowledgeSessionId = workflowArtifactKnowledgeSessionId(
+        workflowSnapshotForUi(),
+        workflowSessionOptedIn,
+        attachedWorkflowSessionId,
+      );
+      if (!event.isError && knowledgeSessionId) await refreshKnowledgePendingStatus(ctx, knowledgeSessionId);
+      else publishMaestroUi();
     }
     // Session/Run lifecycle writes (run/session/execution/artifact/ralph) refresh
     // the canonical Workflow snapshot. The v3 surface (run next/complete,
@@ -3544,7 +4318,10 @@ When NOT to use:
       "api.cache": () => openApiManager("cache", "Prompt cache policy"),
       "api.nextsuggest": () => openApiManager("nextsuggest", "Next-step suggestion settings"),
       "api.enhance": () => openApiManager("enhance", "Prompt enhance settings"),
+      "api.prompt-enhance": () => openApiManager("prompt-enhance", "Prompt enhance (optimize) settings"),
+      "api.optimize": () => openApiManager("optimize", "Prompt optimize settings"),
       "api.list": () => openApiManager("list", "API provider overview"),
+      "api.filter": () => openApiManager("filter", "Teammate model filter"),
     },
   });
   let apiManagerSettingsDisposer: (() => void) | undefined;
@@ -3732,8 +4509,11 @@ When NOT to use:
     const generation = ++teammateRegistrationGeneration;
     const nextDisposers: Array<() => void> = [];
     try {
-      // Teammates run in separate Pi processes. This registration is scoped to
-      // the live root session so a reload cannot retain a stale child surface.
+      // Teammates run in separate Pi processes. These registrations are scoped
+      // to the live root session so a reload cannot retain stale child or Todo
+      // projection authority. Projection reads only immutable prompt fields;
+      // teammate:started continues to own reassignment and activation.
+      nextDisposers.push(registerFlowTodoPromptContextProvider());
       nextDisposers.push(registerTeammateChildExtension(teammateExtensionPath, {
         tools: MAESTRO_CHILD_TOOL_NAMES,
       }));
@@ -3747,6 +4527,37 @@ When NOT to use:
         }
         return childTodoBroker(request);
       }, { owner: `${teammateAuthorityOwner}:todo` }));
+      nextDisposers.push(registerTeammateChildToolBroker(NEW_CONTEXT_RECOVERY_BROKER_NAME, async (request) => {
+        if (generation !== teammateRegistrationGeneration || todoRootContext !== ctx) {
+          return {
+            content: [{ type: "text", text: "Root recovery authority belongs to a newer session generation." }],
+            isError: true,
+            details: {},
+          };
+        }
+        if (!request.actor.correlationId || request.actor.correlationId === "unknown") {
+          return {
+            content: [{ type: "text", text: "Teammate recovery request has no trusted correlation id." }],
+            isError: true,
+            details: {},
+          };
+        }
+        // Child and root have different Pi session ids. The registration
+        // generation and trusted child correlation id fence this request;
+        // never compare the child's id with the root id here.
+        const rootSessionId = (ctx.sessionManager as { getSessionId?: () => string }).getSessionId?.() ?? "unknown-session";
+        const workflow = workflowRecoveryIdentity();
+        const recoveryState: MaestroRecoveryState = {
+          todo: getTodoCompactionSnapshot(),
+          goal: getGoalCompactionSnapshot(),
+          plan: getPlanCompactionSnapshot(),
+          ...(workflow ? { workflow } : {}),
+        };
+        return {
+          content: [{ type: "text", text: "Root recovery state refreshed." }],
+          details: { recoveryState, sessionId: rootSessionId },
+        };
+      }, { owner: `${teammateAuthorityOwner}:new-context-recovery` }));
       nextDisposers.push(registerTeammateChildToolBroker("browser", async (request) => {
         if (generation !== teammateRegistrationGeneration || todoRootContext !== ctx) {
           return {
@@ -3809,17 +4620,53 @@ When NOT to use:
  * parent Pi session may own the canonical continuation lease.
  */
 function registerMaestroChildSurface(pi: ExtensionAPI): void {
+  const childActorId = process.env.PI_TEAMMATE_CORRELATION_ID ?? "child";
   const compactionArbiter = new CompactionArbiter();
+  const newContextController = createNewContextController(compactionArbiter, {
+    continueAfterReset() {
+      pi.sendUserMessage(
+        "Continue from the recovery capsule and the active Todo's exact next action. If a required current-session fact is absent, use session_history with scope=current_session.",
+        { deliverAs: "followUp" },
+      );
+    },
+    async refreshRecoveryState(request, ctx) {
+      const sessionId = (ctx.sessionManager as { getSessionId?: () => string }).getSessionId?.() ?? "unknown-session";
+      const result = await proxyTeammateChildTool<{ recoveryState?: MaestroRecoveryState }>(
+        NEW_CONTEXT_RECOVERY_BROKER_NAME,
+        { requestId: request.requestId, sessionId },
+      );
+      if ((result as { isError?: boolean }).isError) {
+        const text = result.content.find((item) => item.type === "text");
+        throw new Error(text && "text" in text ? text.text : "Root recovery state broker rejected the request");
+      }
+      const recoveryState = result.details?.recoveryState;
+      if (!recoveryState) throw new Error("Root-authorized recovery state was unavailable");
+      return recoveryState;
+    },
+  });
+  const newContextToolSurface = createNewContextToolSurface(pi, () => {
+    registerNewContextTool(pi, newContextController, childActorId);
+  });
   const autoCompaction = createMidTurnAutoCompaction(pi, { arbiter: compactionArbiter });
   let preserveCompletedTurnFromNativeThreshold = false;
 
   pi.on("session_start", (event, ctx) => {
     preserveCompletedTurnFromNativeThreshold = false;
     compactionArbiter.reset();
+    newContextToolSurface.sync(newContextToolsEnabled(ctx.cwd));
+    newContextController.onSessionStart(ctx);
     autoCompaction.onSessionStart(ctx, event);
+  });
+  pi.on("before_agent_start", (event, ctx) => {
+    autoCompaction.onBeforeAgentStart(event.prompt, ctx);
+    newContextToolSurface.sync(newContextToolsEnabled(ctx.cwd));
+  });
+  pi.on("agent_start", (_event, ctx) => {
+    autoCompaction.onAgentStart(ctx);
   });
   // Child sessions share the same hard-threshold gate: block+terminate, never abort.
   pi.on("tool_call", (_event, ctx) => autoCompaction.onToolCall(ctx));
+  registerSearchScopeGuard(pi);
   pi.on("context", async (event, ctx) => {
     try {
       const messages = await autoCompaction.evaluate(event.messages, ctx);
@@ -3831,6 +4678,10 @@ function registerMaestroChildSurface(pi: ExtensionAPI): void {
       );
       return undefined;
     }
+  });
+  pi.on("turn_end", (event) => {
+    const drafts = autoCompaction.contextEditDrafts(event.context.contextEntries);
+    return drafts.length > 0 ? { entries: [...event.entries, ...drafts] } : undefined;
   });
   pi.on("before_provider_request", (event, ctx) =>
     autoCompaction.beforeProviderRequest(event.payload, ctx));
@@ -3849,6 +4700,14 @@ function registerMaestroChildSurface(pi: ExtensionAPI): void {
     );
   });
   pi.on("agent_settled", async (_event, ctx) => {
+    try {
+      await newContextController.onAgentSettled(ctx);
+    } catch (error) {
+      ctx.ui.notify(
+        `Child new-context settlement failed: ${error instanceof Error ? error.message : String(error)}`,
+        "warning",
+      );
+    }
     try {
       await autoCompaction.onAgentEnd(ctx);
     } catch (error) {
@@ -3913,7 +4772,36 @@ function registerMaestroChildSurface(pi: ExtensionAPI): void {
       return { cancel: true };
     }
     const providerPressureRecovery = isProviderPressureCompactionTrigger(observed.trigger);
+    const failClosedRecovery = blocksNativeCompactionFallback(observed.trigger);
     try {
+      if (observed.trigger?.owner === "new-context") {
+        const newContextRequest = newContextController.consume(observed.trigger, ctx);
+        if (!newContextRequest) {
+          ctx.ui.notify("Child new-context reset was cancelled because its fenced payload was unavailable.", "warning");
+          observed.finalize("cancel");
+          return { cancel: true };
+        }
+        const newContext = {
+          requestId: newContextRequest.requestId,
+          source: newContextRequest.source,
+          actorId: newContextRequest.actorId,
+          ...(newContextRequest.carryForward ? { carryForward: newContextRequest.carryForward } : {}),
+          ...(newContextRequest.handoff ? { handoff: newContextRequest.handoff } : {}),
+          ...(newContextRequest.plan ? { plan: { ...newContextRequest.plan } } : {}),
+          resourceUris: [...newContextRequest.resourceUris],
+        };
+        const result = await runObservedCompaction(observed, () =>
+          createMaestroCompaction(event, ctx, {
+            trigger: observed.trigger,
+            newContext,
+            recoveryState: newContextRequest.recoveryState,
+            summaryOverrideFactory: buildNewContextRecoveryCapsule,
+            firstKeptEntryIdOverride: newContextFirstKeptEntryId(newContextRequest),
+            failClosed: true,
+          }));
+        if (result?.cancel) observed.finalize("cancel");
+        return result;
+      }
       const projected = await autoCompaction.projectCompactionInput(event, ctx);
       commitProjectedCompactionInput(event, projected);
       const result = await runObservedCompaction(observed, () =>
@@ -3926,10 +4814,11 @@ function registerMaestroChildSurface(pi: ExtensionAPI): void {
       return result;
     } catch (error) {
       observed.finalize("error");
-      if (providerPressureRecovery) {
+      if (failClosedRecovery) {
+        const newContextRecovery = observed.trigger?.owner === "new-context";
         try {
           ctx.ui.notify(
-            `Child provider-pressure compaction failed; native fallback was blocked: ${error instanceof Error ? error.message : String(error)}`,
+            `Child ${newContextRecovery ? "new-context reset" : "provider-pressure compaction"} failed; native fallback was blocked: ${error instanceof Error ? error.message : String(error)}`,
             "error",
           );
         } catch { /* cancellation remains authoritative */ }
@@ -3944,12 +4833,38 @@ function registerMaestroChildSurface(pi: ExtensionAPI): void {
   });
   pi.on("session_compact", (_event, ctx) => {
     const completedOwner = compactionArbiter.currentOwner();
+    if (!autoCompaction.onCompact(completedOwner, ctx)) return;
     compactionArbiter.complete("success");
-    autoCompaction.onCompact(completedOwner, ctx);
+    if (newContextController.hasPending()) {
+      queueMicrotask(() => {
+        void newContextController.onCompactionSettled(ctx).catch((error) => {
+          ctx.ui.notify(
+            `Deferred child new-context settlement failed: ${error instanceof Error ? error.message : String(error)}`,
+            "warning",
+          );
+        });
+      });
+    }
+  });
+  pi.on("session_compact_failed", (event, ctx) => {
+    preserveCompletedTurnFromNativeThreshold = false;
+    if (!settleFailedCompaction(compactionArbiter, event)) return;
+    if (newContextController.hasPending()) {
+      queueMicrotask(() => {
+        void newContextController.onCompactionSettled(ctx).catch((error) => {
+          ctx.ui.notify(
+            `Deferred child new-context settlement after failure failed: ${error instanceof Error ? error.message : String(error)}`,
+            "warning",
+          );
+        });
+      });
+    }
   });
   pi.on("session_shutdown", async (_event, ctx) => {
     autoCompaction.onSessionShutdown(ctx);
     preserveCompletedTurnFromNativeThreshold = false;
+    newContextController.onSessionShutdown();
+    newContextToolSurface.deactivate();
     compactionArbiter.reset();
     await lspManager.shutdown();
   });
@@ -3960,6 +4875,9 @@ function registerMaestroChildSurface(pi: ExtensionAPI): void {
   registerSmartSearchTool(pi);
   pi.registerTool(createSourceCheckTool() as never);
   registerResourceTool(pi);
+  registerSessionHistoryTool(pi, { isCompactRecoveryEnabled: (ctx) => newContextToolsEnabled(ctx.cwd) });
+  registerGatewayBoardTool(pi);
+  registerGatewayFabricTools(pi);
   pi.registerTool(createLspTool() as never);
   pi.registerTool(createTeammateChildBrowserTool());
   pi.registerTool(createTeammateChildComputerUseTool());
@@ -3969,34 +4887,90 @@ function registerMaestroChildSurface(pi: ExtensionAPI): void {
     description: `Manage the shared root Todo list from this teammate.
 
 Tasks created here are attributed to this teammate and assigned to self by default.
+create returns a compact index (up to 20 entries, then remaining IDs). list discovers tasks without detail/summaries; offset/limit count filtered tasks (0-based, default 20, max 50). get returns a bounded overview with resourceUris; field/offset/limit page full details or summary (Unicode code points, default 4096, max 16384; field defaults to all when paging). advance returns a completion receipt and the next task's bounded execution brief. Related summaries come from the same plan, or the same assignee only when no plan is bound. Follow Continue/read hints only when more information is needed; never automatically drain every page.
 Use assignee="root" to hand work back to root. Teammates can update tasks they created or were assigned; only root can clear the shared list.
 
-If root delegated a task to you (spawned with todo: "<id>"), it is usually already active (in_progress) — check with \`todo list\`, work on the in_progress one, and finish it with \`todo update <id> status=completed summary=<one-line result>\`. Then activate your next assigned task with \`todo update <id> status=in_progress\` (\`todo update\` is the delegated-agent channel; \`todo next\` is root's self-drive channel). Leave a task pending only if you could not complete it.`,
-    promptSnippet: "Create and update teammate-owned tasks in the shared root Todo list.",
+If root delegated a task to you (spawned with todo: "<id>"), it is usually already active (in_progress) — check with \`todo list\`, work on it, and immediately finish it with \`todo advance\` using that id, a one-line summary, optional resourceUris/handoff, and optional transition (keep_context|new_context). Advance only completes or activates tasks assigned to you. Use \`todo advance\` without id/summary/resourceUris/handoff when you have no active task and need to activate your next assigned task. Use a single \`todo update\` with transition=new_context to persist intermediate progress on your active task before scheduling a reset; use ordinary update when blocked, paused, or completing without continuing.`,
+    promptSnippet: "Keep teammate-owned tasks live in the shared root Todo list and advance each one immediately when its work finishes.",
     promptGuidelines: [
       "Use todo for newly discovered follow-up work, explicit blockers, and resumable steps.",
-      "Complete or pause your active Todo before activating another task assigned to you.",
-      "If root delegated a task to you (spawned with todo: \"<id>\"), it is usually already active — work on the in_progress one and finish it with todo update <id> status=completed summary=... before your final answer; keep it pending only if you could not complete it.",
+      "Todo is live state tracking: immediately when your active task finishes, call todo advance with its id and summary before doing work for another Todo; never defer several completions until your final answer.",
+      "Keep context to current progress and the exact next action; summaries should record outcome, evidence, decisions, and downstream impact. Attach durable resourceUris using exact immutable publication IDs when available.",
+      "Use durable Todo.handoff for up to 3 ordered next steps and task-relative file values: required, conditional with an explicit trigger, skip, or unknown. Only provide nextSteps when an authorized later phase exists; for final or blocked work, explicitly clear stale nextSteps with an empty array and report or settle instead of inventing work.",
+      "Transitions are request-only: active completion-form advance accepts keep_context or new_context; a single update of your active in_progress task accepts only new_context so progress/handoff/resources commit before reset scheduling. new_context requires compaction.newContext.enabled=true and otherwise fails before Todo mutation; receipts are not persisted.",
+      "When a completed todo advance result includes [context-pressure-advisory], inspect the task activated in that same result. Dynamic reminders exist only at this Todo completion checkpoint: late auto-prune recommends new_context, while critical makes it a priority before beginning the next Todo. Call the standalone new_context tool only if a next phase exists, persisted state is sufficient, the boundary is loosely coupled, and no messages are pending; otherwise continue or settle. During active Todo work, automatic compaction remains the capacity fallback. The advisory cannot change the completed advance retroactively and must not be carried to an unrelated Todo; never infer a pressure reminder without a Todo completion checkpoint.",
+      "Advance is actor-scoped. Complete, block, or pause your active Todo before activating another task assigned to you; a final-answer Todo check is recovery only, not the normal update boundary.",
     ],
     parameters: TodoToolParams,
-    async execute(_id, params, signal) {
-      return proxyTeammateChildTool("todo", params as unknown as Record<string, unknown>, signal);
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const result = await proxyTeammateChildTool("todo", params as unknown as Record<string, unknown>, signal);
+      const todoParams = params as unknown as TodoParams;
+      const details = result.details as BrokeredTodoResultDetails | undefined;
+      const advisoryEnabled = todoParams.action === "advance"
+        ? (() => {
+            try {
+              return isNewContextCompactionEnabled(ctx.cwd);
+            } catch {
+              return false;
+            }
+          })()
+        : false;
+      const withPressureAdvisory = (candidate: FlowToolResult): FlowToolResult =>
+        appendTodoContextPressureAdvisory(
+          candidate,
+          todoParams,
+          autoCompaction.describeState().pressureSnapshot,
+          advisoryEnabled,
+        );
+      if (!(result as { isError?: boolean }).isError && details?.transition === "new_context") {
+        const { newContextRecoveryState, ...publicDetails } = details;
+        try {
+          if (!newContextRecoveryState) {
+            throw new Error("Root-authorized recovery state was unavailable");
+          }
+          const receipt = newContextController.schedule({
+            source: "todo-transition",
+            actorId: childActorId,
+            resourceUris: params.resourceUris,
+            recoveryState: newContextRecoveryState,
+          }, ctx);
+          return withPressureAdvisory({
+            ...result,
+            details: {
+              ...publicDetails,
+              contextTransition: receipt.coalesced ? "coalesced" : "scheduled",
+              contextTransitionRequestId: receipt.requestId,
+            } satisfies TodoResultDetails,
+          });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          ctx.ui.notify(`Todo was committed, but its new-context transition could not be scheduled: ${message}`, "warning");
+          return appendTodoContextTransitionFailure({
+            ...result,
+            details: {
+              ...publicDetails,
+              contextTransition: "failed",
+              contextTransitionError: message,
+            } satisfies TodoResultDetails,
+          }, message);
+        }
+      }
+      return withPressureAdvisory(result as FlowToolResult);
     },
     renderShell: "self",
-    renderCall(args, theme, ctx) {
+    renderCall(_args, theme, ctx) {
       if (ctx?.isPartial === false) return new Text("", 0, 0);
-      const action = String(args.action ?? "?");
-      const subject = action === "create" && args.subject ? ` ${String(args.subject).slice(0, 40)}` : "";
-      return toolCallLine(theme, "todo", `${action}${subject}`);
+      return toolCallLine(theme, "todo");
     },
     renderResult(result, options, theme, ctx) {
       if (options.isPartial) return new Text("", 0, 0);
-      const block = result.content.find((item) => item.type === "text");
-      const text = block && "text" in block ? block.text : "Todo request completed.";
-      const isError = (result as { isError?: boolean }).isError === true;
-      const action = String(ctx.args.action ?? "?");
-      const subject = action === "create" && ctx.args.subject ? ` ${String(ctx.args.subject).slice(0, 40)}` : "";
-      return toolResultLine(theme, { name: "todo", ok: !isError, arg: `${action}${subject}`, summary: resultSummary(result), expanded: options.expanded, detail: text });
+      return renderTodoToolResult(
+        result as FlowToolResult,
+        options.expanded,
+        theme,
+        ctx.args,
+        ctx.isError,
+      );
     },
   };
   pi.registerTool(todoProxyTool);
@@ -4009,7 +4983,10 @@ If root delegated a task to you (spawned with todo: "<id>"), it is usually alrea
   });
 }
 
-function registerAskUserQuestionTool(pi: ExtensionAPI): void {
+function registerAskUserQuestionTool(
+  pi: ExtensionAPI,
+  onUserAttention?: UserAttentionHandler,
+): void {
   const askTool: ToolDefinition<typeof AskUserQuestionParams> = {
     name: "ask-user-question",
     label: "Ask User",
@@ -4037,15 +5014,20 @@ When NOT to use:
     ],
 
     parameters: AskUserQuestionParams,
+    executionMode: "sequential",
 
     async execute(
       _id: string,
       params: Record<string, unknown>,
-      _signal: AbortSignal,
+      signal: AbortSignal | undefined,
       _onUpdate: ((result: FlowToolResult) => void) | undefined,
       ctx: ExtensionContext,
     ): Promise<FlowToolResult> {
-      return executeAsk(params as unknown as AskParams, ctx);
+      return executeAsk(params as unknown as AskParams, ctx, {
+        onUserAttention,
+        requestId: `question:${_id}`,
+        signal,
+      });
     },
 
     renderShell: "self",

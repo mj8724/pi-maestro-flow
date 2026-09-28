@@ -60,7 +60,7 @@
 
 ```bash
 # 安装或升级（pi-maestro-teammate 作为依赖自动安装）
-pi install npm:pi-maestro-flow@0.22.0
+pi install npm:pi-maestro-flow@0.30.0
 
 # 验证 Flow、Teammate 和 Cockpit 均已列出，然后重启 Pi 或 reload extensions
 pi list
@@ -143,15 +143,42 @@ CLI 兼容投影必须显式设置 `compatibility: { "version": 1, "teammateCliT
 
 已知缺口：registry dispatch 仍会丢弃 task 级 `timeoutMs`；`backend-registry` 与 `model-registry` 都没有 host watchdog。需要超时时应配置部署自己的字段，例如 ACP `runTimeoutMs`。完整 manifest 与拓扑契约见 [Teammate Backend Adapter Contract](teammate-backend-adapter-contract.md)。
 
+#### 复用 `/ssh` 主机
+
+Remote Worker、ACP direct-SSH/`cli/<tool>` 和 DSH SSH 都可以用 `sshHostRef` 引用加密 SSH manager 中的主机。先通过 `/ssh` 解锁 manager，再在 Connections 中选择兼容主机；`#ssh` 当前选择只绑定独立 `ssh` 工具，不会改变 teammate 路由。
+
+SSH manager store v3 把 Gateway binding 与主机资料分开加密保存。对已经 Test 并固定 host key 的主机，可由用户运行 `/ssh pair <targetId>`；扩展只执行固定 bootstrap、内部消费 endpoint/token，并只显示无秘密 receipt。之后 Gateway 优先直连 Streamable HTTPS；`/ssh unpair <targetId>` 会先撤销远端 pairing，再删除本地 binding 并恢复固定 stdio relay。只有连接拒绝/超时或 404/405 协议不可用会降级；TLS/hostname/certificate、401/403、过期/撤销、server identity 与 host digest 错误全部 fail closed。endpoint、token 和 pairing id 不会进入 tool schema、target 列表、system prompt、日志或错误。
+
+Remote Worker 的 v4 配置把引用放在 host alias 上，target/workspace 仍保留自己的远端 `cwd`、driver 和 command：
+
+```json
+{
+  "version": 4,
+  "hosts": { "production": { "sshHostRef": "server-id-from-ssh-manager" } },
+  "targets": {
+    "production/pi": {
+      "host": "production",
+      "cwd": "/srv/project",
+      "driver": "pi-rpc",
+      "command": ["pi", "--mode", "rpc"]
+    }
+  },
+  "workspaces": {}
+}
+```
+
+ACP/DSH deployment 则在 `mode: "ssh"` 下直接设置 `sshHostRef`。引用与内嵌的 `host`、`user`、`port`、`hostKeySha256`、`identityFile` 互斥；旧内嵌配置继续兼容。teammate 引用仅接受 `bash` 主机以及 ssh-agent 或**无 passphrase**的 identity file。manager 中的 password、带 passphrase identity 和 PowerShell 主机仍可供独立 `ssh` 工具使用，但会被 teammate 引用明确拒绝。manager 锁定、引用删除或 provider 不可用时，新连接 fail closed；已认证且正在执行的 channel 可以完成。
+
 #### DSH 直连 SSH 模式
 
-DSH 部署设置 `"mode": "ssh"` 后会通过 OpenSSH 在远端主机上启动运行时。六个字段控制该传输：
+DSH 部署设置 `"mode": "ssh"` 后会通过 OpenSSH 在远端主机上启动运行时。连接来源可以是一个 `sshHostRef`，也可以是原有的五个内嵌 SSH 字段：
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `mode` | enum | `"ssh"` 选择远端启动；默认 `"local"` 时忽略下列所有字段 |
-| `host` | text | 远端主机名；`ssh` 下**必填** |
-| `user` | text | 远端登录名；`ssh` 下**必填** |
+| `sshHostRef` | text | `/ssh` manager 中的主机 id；使用时不能再设置任何内嵌 SSH 字段 |
+| `host` | text | 内嵌模式的远端主机名；未使用 `sshHostRef` 时**必填** |
+| `user` | text | 内嵌模式的远端登录名；未使用 `sshHostRef` 时**必填** |
 | `port` | integer | TCP 端口，默认 `22` |
 | `hostKeySha256` | text | 可选的 `SHA256:...` 指纹，启动前通过 `ssh-keyscan` 预检固定 |
 | `identityFile` | path | 可选私钥；ssh 随后只提供这把密钥（`IdentitiesOnly`） |
@@ -162,7 +189,7 @@ DSH 部署设置 `"mode": "ssh"` 后会通过 OpenSSH 在远端主机上启动�
 
 `hostKeySha256` 是启动前预检固定，不等于握手时验证：`ssh-keyscan` 在启动前运行，指纹匹配在连接时对照固定的 known_hosts 文件强制执行。请通过可信渠道获取指纹；远端若在扫描与连接之间轮换主机密钥，启动会直接失败（符合预期）。
 
-`envPassthrough` 降级为尽力而为的 `SetEnv`：只有本机实际解析到的名字才会转发，而远端 sshd 会丢弃其 `AcceptEnv` 不允许的名字——运行时真正需要的内容请放在 `cordis.yml` 旁的自身配置里。
+`envPassthrough` 降级为尽力而为的 `SendEnv`：值只保留在已净化的 ssh 子进程环境中，不会进入 argv；只有本机实际解析到的名字才会转发，而远端 sshd 会丢弃其 `AcceptEnv` 不允许的名字——运行时真正需要的内容请放在 `cordis.yml` 旁的自身配置里。
 
 `mode: ssh` 下不支持 `todoBridge` 并会在加载时被拒绝：todo endpoint 监听本机 loopback，远端运行时无法到达。
 
@@ -277,7 +304,7 @@ Goal 存在时，输入编辑器上方渲染 `goal-panel`，显示：
 
 ### 2.4 todo — 任务管理
 
-7 个操作，支持纯文本上下文和可选的 Pi Skill 执行：
+8 个操作，支持纯文本上下文和可选的 Pi Skill 执行：
 
 ```javascript
 // 创建任务
@@ -290,13 +317,19 @@ todo({
   skills: [{ name: "quality-review", role: "primary", args: "--level deep" }]
 })
 
-// 更新状态
+// 首次激活调用者自己的下一个可运行任务
+todo({ action: "advance" })
+
+// 当前任务完成后立即完成并推进调用者自己的下一任务
+todo({ action: "advance", id: "abc123", summary: "已完成认证模块" })
+
+// 只完成当前任务，不激活下一项
 todo({ action: "update", id: "abc123", status: "completed", summary: "已完成认证模块" })
 
 // 列出任务
 todo({ action: "list", filter: { status: "pending" } })
 
-// 激活下一个待办任务
+// 兼容入口：仅激活下一个待办任务
 todo({ action: "next" })
 
 // 分配给 teammate
@@ -306,12 +339,15 @@ todo({ action: "create", subject: "探索代码库", assignee: "explorer-1" })
 | 操作 | 说明 |
 |------|------|
 | `create` | 创建任务（subject 必填） |
-| `update` | 更新状态/摘要/上下文/技能 |
+| `update` | 更新状态/摘要/上下文/技能；可只完成而不继续 |
+| `advance` | 无活动任务时激活下一项；有活动任务时完成当前项并推进下一项 |
 | `list` | 按状态/成员过滤列出 |
 | `get` | 获取单个任务详情 |
 | `delete` | 删除任务 |
 | `clear` | 清除所有任务 |
-| `next` | 激活下一个待办任务，返回解析后的上下文 |
+| `next` | 兼容操作：只激活下一个待办任务，返回解析后的上下文 |
+
+`advance` 按调用 actor 隔离：它只能完成或激活分配给调用者的任务，但任务完成仍会全局解除跨角色依赖。一个逻辑目标需要多个角色时，应创建一个父任务和多个分别分配的角色子任务，不让多个角色共同写同一 Todo 的终态。Canonical Workflow Session/Run 的镜像 Todo 仍由 Run lifecycle 驱动，不使用普通 `advance` 代替 Run 控制。
 
 ---
 
@@ -536,6 +572,24 @@ MCP 服务器在 Pi 配置文件中定义（用户级或项目级）：
   }
 }
 ```
+
+### Gateway Tunnel 公网 MCP
+
+Gateway Tunnel 用于把 Gateway 的 MCP endpoint 安全地放到公网；它与 `/mcp` 管理普通外部 MCP server 是两条不同链路。完整的 Cloudflare Quick/Named、OpenAI Secure、Managed OpenSSH Reverse 配置见 [Gateway Tunnel 配置指南](gateway-tunnel-configuration.md)；实验性 OpenAI client 的安装交互见 [OpenAI Secure MCP Tunnel](../packages/pi-maestro-flow/optional/OPENAI-TUNNEL-SETUP.md)。
+
+Pi 内使用 `/gateway tunnel` 打开专用人工操作面，也可使用 CLI：
+
+```bash
+# Gateway 运行状态和无副作用检查
+pi-maestro-gateway tunnel doctor --config ~/.pi/agent/gateway/config.yaml --json
+
+# 查看/启动一个已配置的 profile
+pi-maestro-gateway tunnel profile list --config ~/.pi/agent/gateway/config.yaml --json
+pi-maestro-gateway tunnel profile status PROFILE --config ~/.pi/agent/gateway/config.yaml --json
+pi-maestro-gateway tunnel profile start PROFILE --config ~/.pi/agent/gateway/config.yaml --json
+```
+
+Persistent profile 的 `enable|disable` 修改持久启用意图；`start|stop|restart` 只操作当前实例。启用公网 MCP access 时使用精确的 `actions` allowlist；OpenAI Secure 才能使用 `auth.kind: managed-forward`，其他 provider 不接受由 profile 代发的窄权限 action。固定公网 URL 为 `public_url + transport.http.path`，Quick URL 则每次启动可能变化。Tunnel 内部的短期 `gateway.tunnel` credential 不等同于公网 MCP 客户端 token，不应复制到客户端配置。
 
 ---
 
@@ -1173,7 +1227,7 @@ teammate({ tasks: [{ agent: "general", context: "fresh", prompt: "PURPOSE: 读�
 
 ```bash
 # ─── 安装 ───
-pi install npm:pi-maestro-flow@0.22.0
+pi install npm:pi-maestro-flow@0.30.0
 
 # ─── 知识 ───
 maestro search "查询" --code

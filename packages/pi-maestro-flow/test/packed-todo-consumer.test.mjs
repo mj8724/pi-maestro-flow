@@ -10,6 +10,8 @@ import test from "node:test";
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const teammateRoot = resolve(packageRoot, "..", "pi-maestro-teammate");
 const settingsCoreRoot = resolve(packageRoot, "..", "pi-maestro-settings-core");
+const backendCoreRoot = resolve(packageRoot, "..", "pi-maestro-backend-core");
+const backendsRoot = resolve(packageRoot, "..", "pi-maestro-backends");
 const cockpitRoot = resolve(packageRoot, "..", "pi-cockpit");
 const require = createRequire(import.meta.url);
 const localFlowPackage = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
@@ -18,7 +20,7 @@ const piSdkVersion = localFlowPackage.devDependencies["@earendil-works/pi-coding
 const npmCommand = [process.execPath, process.env.npm_execpath ?? require.resolve("npm/bin/npm-cli.js")];
 const packTimeout = 360_000;
 const installTimeout = 600_000;
-const testTimeout = packTimeout * 4 + installTimeout + 120_000;
+const testTimeout = packTimeout * 6 + installTimeout + 120_000;
 
 test("packed child Pi discovers shared Todo without root-only lifecycle tools", { timeout: testTimeout }, () => {
   const base = process.env.SystemDrive ? `${process.env.SystemDrive}\\tmp` : tmpdir();
@@ -34,6 +36,20 @@ test("packed child Pi discovers shared Todo without root-only lifecycle tools", 
       npmCommand,
       ["pack", "--json", "--pack-destination", root],
       settingsCoreRoot,
+      process.env,
+      packTimeout,
+    ).stdout);
+    const backendCorePack = parseTrailingJson(run(
+      npmCommand,
+      ["pack", "--json", "--pack-destination", root],
+      backendCoreRoot,
+      process.env,
+      packTimeout,
+    ).stdout);
+    const backendsPack = parseTrailingJson(run(
+      npmCommand,
+      ["pack", "--json", "--pack-destination", root],
+      backendsRoot,
       process.env,
       packTimeout,
     ).stdout);
@@ -59,10 +75,14 @@ test("packed child Pi discovers shared Todo without root-only lifecycle tools", 
       packTimeout,
     ).stdout);
     const settingsCoreTarball = join(root, settingsCorePack[0].filename);
+    const backendCoreTarball = join(root, backendCorePack[0].filename);
+    const backendsTarball = join(root, backendsPack[0].filename);
     const teammateTarball = join(root, teammatePack[0].filename);
     const cockpitTarball = join(root, cockpitPack[0].filename);
     const flowTarball = join(root, flowPack[0].filename);
     assert.equal(existsSync(settingsCoreTarball), true);
+    assert.equal(existsSync(backendCoreTarball), true);
+    assert.equal(existsSync(backendsTarball), true);
     assert.equal(existsSync(teammateTarball), true);
     assert.equal(existsSync(cockpitTarball), true);
     assert.equal(existsSync(flowTarball), true);
@@ -78,6 +98,8 @@ test("packed child Pi discovers shared Todo without root-only lifecycle tools", 
     run(npmCommand, [
       "install",
       settingsCoreTarball,
+      backendCoreTarball,
+      backendsTarball,
       teammateTarball,
       cockpitTarball,
       flowTarball,
@@ -126,13 +148,18 @@ export default function register(pi) {
   });
 }
 `);
+    const runtimeEnv = isolatedPiRuntimeEnv(env, home, {
+      PATH: `${join(consumer, "node_modules", ".bin")}${delimiter}${process.env.PATH ?? ""}`,
+    });
     run(piCommand, [
       "--offline", "--mode", "rpc", "--no-session", "--no-skills", "--no-context-files",
       "--extension", join(installedFlow, "src", "extension", "index.ts"),
       "--extension", discoveryVerifierPath,
-    ], workspace, { ...env, PATH: `${join(consumer, "node_modules", ".bin")}${delimiter}${process.env.PATH ?? ""}` }, 45_000, `${JSON.stringify({ id: "state", type: "get_state" })}\n`);
+    ], workspace, runtimeEnv, 45_000, `${JSON.stringify({ id: "state", type: "get_state" })}\n`);
     const discoveredTools = JSON.parse(readFileSync(discoveryEvidencePath, "utf8"));
-    assert.ok(discoveredTools.includes("teammate"), discoveredTools.join(","));
+    for (const toolName of ["teammate-send", "teammate-list", "observe"]) {
+      assert.ok(discoveredTools.includes(toolName), `${toolName}: ${discoveredTools.join(",")}`);
+    }
 
     const evidencePath = join(consumer, "child-tools.json");
     const verifierPath = join(consumer, "verify-child-tools.mjs");
@@ -143,21 +170,22 @@ export default function register(pi) {
   });
 }
 `);
-    const runtimeEnv = {
-      ...env,
-      PI_TEAMMATE_CHILD: "1",
-      PATH: `${join(consumer, "node_modules", ".bin")}${delimiter}${process.env.PATH ?? ""}`,
-    };
+    const childRuntimeEnv = { ...runtimeEnv, PI_TEAMMATE_CHILD: "1" };
     run(piCommand, [
       "--offline", "--mode", "rpc", "--no-session", "--no-skills",
       "--no-context-files",
       "--extension", join(installedFlow, "src", "extension", "index.ts"),
       "--extension", verifierPath,
-    ], workspace, runtimeEnv, 45_000, `${JSON.stringify({ id: "state", type: "get_state" })}\n`);
+    ], workspace, childRuntimeEnv, 45_000, `${JSON.stringify({ id: "state", type: "get_state" })}\n`);
 
     const tools = JSON.parse(readFileSync(evidencePath, "utf8"));
     assert.ok(tools.includes("ask-user-question"), tools.join(","));
     assert.ok(tools.includes("todo"), tools.join(","));
+    assert.equal(
+      tools.includes("flow-schedule"),
+      false,
+      `ordinary PI_TEAMMATE_CHILD subprocesses do not own managed-window Flow reporting: ${tools.join(",")}`,
+    );
     assert.equal(tools.includes("goal"), false, tools.join(","));
     assert.equal(tools.includes("run-control"), false, tools.join(","));
   } finally {
@@ -168,6 +196,21 @@ export default function register(pi) {
 function parseTrailingJson(stdout) {
   const arrayStart = stdout.lastIndexOf("\n[");
   return JSON.parse(arrayStart >= 0 ? stdout.slice(arrayStart + 1) : stdout);
+}
+
+function isolatedPiRuntimeEnv(baseEnv, home, overrides = {}) {
+  const env = { ...baseEnv };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("PI_") || key.startsWith("MCP_")) delete env[key];
+  }
+  return {
+    ...env,
+    PI_CODING_AGENT_DIR: join(home, ".pi", "agent"),
+    PI_GUI: "0",
+    MCP_DIRECT_TOOLS: "__none__",
+    XDG_CONFIG_HOME: join(home, ".config"),
+    ...overrides,
+  };
 }
 
 function run(command, args, cwd, env = process.env, timeout = 60_000, input) {

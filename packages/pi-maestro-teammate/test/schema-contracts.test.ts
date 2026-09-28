@@ -80,11 +80,12 @@ test("schema accepts a dedicated positive concurrency wait window", () => {
 
 // ---------------------------------------------------------------------------
 // teammate-send message contract (P1/B4): message required unless mode is
-// explicitly "abort"; a missing mode defaults to follow_up and still demands
+// explicitly "abort"; a missing mode defaults to steer and still demands
 // a message.
 // ---------------------------------------------------------------------------
 
-test("teammate-send requires message for steer/follow_up and default mode", () => {
+test("teammate-send requires message for steer/follow_up and defaults to steer", () => {
+  assert.match(JSON.stringify(TeammateSendParams.properties.mode), /"default":"steer"/);
   assert.equal(Check(TeammateSendParams, { to: "a", mode: "steer", message: "hi" }), true);
   assert.equal(Check(TeammateSendParams, { to: "a", mode: "steer" }), false);
   assert.equal(Check(TeammateSendParams, { to: "a", message: "hi" }), true);
@@ -98,10 +99,13 @@ test("teammate-send allows omitting message only for explicit abort", () => {
 });
 
 test("teammate-send accepts typed cross-session message kinds", () => {
-  for (const kind of ["coordination", "request", "status", "supervision"] as const) {
+  // "status" is a trusted host channel, not model-selectable, so it is not in the kind enum.
+  for (const kind of ["coordination", "request", "supervision"] as const) {
     assert.equal(Check(TeammateSendParams, { to: "owner:abc", message: "hi", kind }), true);
   }
-  assert.equal(Check(TeammateSendParams, { to: "owner:abc", message: "hi", kind: "instruction" }), false);
+  for (const kind of ["status", "instruction"] as const) {
+    assert.equal(Check(TeammateSendParams, { to: "owner:abc", message: "hi", kind }), false);
+  }
 });
 
 test("local teammate list schema excludes cross-window views", () => {
@@ -113,6 +117,12 @@ test("local teammate list schema excludes cross-window views", () => {
   assert.equal(Check(LocalTeammateListParams, { view: "active", peer: "owner:abc" }), false);
 
   assert.equal(Check(TeammateListParams, { view: "windows" }), true);
+  for (const scope of ["local", "remote", "all"] as const) {
+    assert.equal(Check(TeammateListParams, { view: "windows", scope }), true);
+  }
+  assert.equal(Check(TeammateListParams, { view: "active", scope: "remote" }), false);
+  assert.equal(Check(TeammateListParams, { view: "windows", scope: "other" }), false);
+  assert.equal(Check(LocalTeammateListParams, { view: "active", scope: "local" }), false);
   assert.equal(Check(TeammateListParams, { view: "inbox", limit: 10 }), true);
 });
 
@@ -143,11 +153,25 @@ test("observe schema scopes wait parameters to wait and requires count threshold
   assert.equal(Check(ObserveParams, { action: "wait", waitCount: 1, targets: target }), false);
 });
 
-test("observe schema accepts view=turns with turn and rejects misuse", () => {
+test("observe schema accepts turns plus workspace session and todos views with scoped cursors", () => {
   const target = [{ kind: "teammate", id: "worker" }];
+  const workspace = [{ kind: "workspace", id: "owner:abc" }];
+  const cursorTarget = [{ kind: "workspace", id: "owner:abc", cursor: "cursor-1" }];
   assert.equal(Check(ObserveParams, { action: "status", targets: target, view: "turns" }), true);
   assert.equal(Check(ObserveParams, { action: "status", targets: target, view: "turns", turn: 2 }), true);
   assert.equal(Check(ObserveParams, { action: "status", targets: target, view: "live" }), true);
+  assert.equal(Check(ObserveParams, { action: "status", targets: workspace, view: "session" }), true);
+  assert.equal(Check(ObserveParams, { action: "watch", targets: cursorTarget, view: "session", timeoutMs: 100 }), true);
+  assert.equal(Check(ObserveParams, { action: "status", targets: cursorTarget, view: "session" }), true);
+  assert.equal(Check(ObserveParams, { action: "status", targets: workspace, view: "todos" }), true);
+  assert.equal(Check(ObserveParams, { action: "watch", targets: workspace, view: "todos", timeoutMs: 100 }), true);
+  assert.equal(Check(ObserveParams, { action: "wait", targets: workspace, view: "todos" }), false);
+  assert.equal(Check(ObserveParams, { action: "diagnose", targets: workspace, view: "todos" }), false);
+  assert.equal(Check(ObserveParams, { action: "status", targets: target, view: "todos" }), false);
+  assert.equal(Check(ObserveParams, { action: "status", targets: cursorTarget }), false);
+  assert.equal(Check(ObserveParams, { action: "wait", targets: workspace, view: "session" }), false);
+  assert.equal(Check(ObserveParams, { action: "diagnose", targets: workspace, view: "session" }), false);
+  assert.equal(Check(LocalObserveParams, { action: "status", targets: target, view: "session" }), false);
   assert.equal(Check(ObserveParams, { action: "wait", targets: target, view: "turns" }), false);
   assert.equal(Check(ObserveParams, { action: "watch", targets: target, view: "turns" }), false);
   assert.equal(Check(ObserveParams, { action: "status", targets: target, turn: 1 }), false);
@@ -178,8 +202,46 @@ test("workspace-window schema scopes lifecycle fields to their actions", () => {
   assert.equal(Check(WorkspaceWindowParams, { action: "close" }), false);
   assert.equal(Check(WorkspaceWindowParams, { action: "list", objective: "unexpected" }), false);
   assert.equal(Check(WorkspaceWindowParams, { action: "close", presentation: "interactive", name: "backend" }), false);
+  assert.equal(Check(WorkspaceWindowParams, { action: "list", provider: "native" }), false);
+  assert.equal(Check(WorkspaceWindowParams, { action: "close", name: "backend", provider: "herdr" }), false);
   assert.equal(Check(WorkspaceWindowParams, { action: "create", name: "bad name", objective: "Build API" }), false);
   assert.equal(Check(WorkspaceWindowParams, { action: "create", name: "backend", objective: "Build API", presentation: "other" }), false);
+  assert.equal(Check(WorkspaceWindowParams, {
+    action: "create",
+    name: "backend",
+    objective: "Build API",
+    handle: { correlationId: "not-an-input" },
+  }), false);
+  assert.match((WorkspaceWindowParams.properties.action as { description?: string }).description ?? "", /agent:\/\/ resource/);
+});
+
+test("workspace-window schema preserves native defaults and fences Herdr session options", () => {
+  const create = { action: "create", name: "backend", objective: "Build API" } as const;
+  const provider = WorkspaceWindowParams.properties.provider as unknown as { default?: string };
+  const herdrSession = WorkspaceWindowParams.properties.herdrSession as unknown as {
+    default?: string;
+    minLength?: number;
+    maxLength?: number;
+    pattern?: string;
+  };
+
+  assert.equal(provider.default, "native");
+  assert.equal(herdrSession.default, "default");
+  assert.equal(herdrSession.minLength, 1);
+  assert.equal(herdrSession.maxLength, 64);
+  assert.equal(Check(WorkspaceWindowParams, create), true, "legacy create shape remains native-compatible");
+  assert.equal(Check(WorkspaceWindowParams, { ...create, provider: "native", presentation: "headless" }), true);
+  assert.equal(Check(WorkspaceWindowParams, { ...create, provider: "herdr" }), true);
+  assert.equal(Check(WorkspaceWindowParams, { ...create, provider: "herdr", presentation: "interactive" }), true);
+  assert.equal(Check(WorkspaceWindowParams, { ...create, provider: "herdr", herdrSession: "default-1.alpha" }), true);
+
+  assert.equal(Check(WorkspaceWindowParams, { ...create, provider: "other" }), false);
+  assert.equal(Check(WorkspaceWindowParams, { ...create, provider: "herdr", presentation: "headless" }), false);
+  assert.equal(Check(WorkspaceWindowParams, { ...create, herdrSession: "default" }), false);
+  assert.equal(Check(WorkspaceWindowParams, { ...create, provider: "native", herdrSession: "default" }), false);
+  assert.equal(Check(WorkspaceWindowParams, { ...create, provider: "herdr", herdrSession: "" }), false);
+  assert.equal(Check(WorkspaceWindowParams, { ...create, provider: "herdr", herdrSession: "unsafe session" }), false);
+  assert.equal(Check(WorkspaceWindowParams, { ...create, provider: "herdr", herdrSession: `a${"b".repeat(64)}` }), false);
 });
 
 test("remote-worker schema scopes configured targets, creation, and owner-fenced close", () => {

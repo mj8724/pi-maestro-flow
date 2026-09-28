@@ -41,6 +41,8 @@ export interface TeammateControlCenterOptions {
     agents?: readonly AgentConfig[];
     activeAgents?: readonly ControlCenterActiveAgent[];
     modelHealth?: readonly ModelCircuitSnapshot[];
+    /** Tab shown when the Control Center first opens. */
+    initialTab?: ControlCenterTab;
     onOpenAgent?: (correlationId: string) => Promise<void>;
     /** Remote configuration state for the Connections tab. */
     remoteState?: RemoteConfigState;
@@ -202,6 +204,9 @@ export declare class TeammateControlCenter implements Component, Focusable {
     private remoteCount;
     private filterLine;
     private statusLine;
+    /** Routing tab toggle row: require the root agent to consult model-availability. */
+    private smartToggleLine;
+    private toggleSmartMode;
     /** Routing tab toggle row: ask the user to pick model provider before dispatch. */
     private askToggleLine;
     private toggleAskBeforeDispatch;

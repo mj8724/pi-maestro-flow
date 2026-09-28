@@ -4,10 +4,11 @@
  * that root, proxy, and workspace agents share.
  */
 import { EventEmitter } from "node:events";
-import { MailboxConsumer } from "./consumer.ts";
+import { MailboxConsumer, type MailboxDispatchDisposition } from "./consumer.ts";
 import { MailboxFileStore } from "./file-store.ts";
-import { MailboxGC, QuotaAdmission } from "./gc.ts";
+import { MailboxGC, QuotaAdmission, type GCResult } from "./gc.ts";
 import { type MailboxAuthority, MailboxRouter } from "./router.ts";
+import type { MessageProvenanceV1 } from "../../shared/types.ts";
 import { type MailboxEnvelope, type MailboxEnqueueResult, type MailboxMessageKind, type MailboxDeliveryMode, type MailboxPaths } from "./types.ts";
 export type MailboxCapability = "v1" | "v2";
 export declare const MAILBOX_CAPABILITY_HEADER = "x-mailbox-capability";
@@ -26,10 +27,14 @@ export interface MailboxServiceOptions {
     teamId: string;
     /** Owner ID of this service instance. */
     ownerId: string;
+    /** Persist the authoritative applied effect before child injection or acknowledgement. */
+    commitApplied?: (envelope: MailboxEnvelope) => Promise<void>;
     /** Callback invoked when a message is ready for injection into the child. */
-    onDispatch: (envelope: MailboxEnvelope) => Promise<void>;
+    onDispatch: (envelope: MailboxEnvelope) => Promise<MailboxDispatchDisposition | void>;
     /** Poll interval for the consumer. */
     pollMs?: number;
+    /** Host reconciliation must settle before enqueues or consumer activation. */
+    startupBarrier?: Promise<void>;
     now?: () => number;
 }
 export declare class MailboxService extends EventEmitter {
@@ -59,12 +64,17 @@ export declare class MailboxService extends EventEmitter {
      * This is the primary entry point replacing direct stdin delivery.
      */
     enqueue(request: {
+        /** Stable caller-selected UUID for retry/receipt reconciliation. */
+        messageId?: string;
         senderId: string;
         recipientId: string;
         recipientCorrelationId: string;
         kind: MailboxMessageKind;
         mode: MailboxDeliveryMode;
+        /** Route capabilities frozen into the immutable envelope. */
+        capabilities?: readonly string[];
         payload: string;
+        provenance?: MessageProvenanceV1;
         requestId?: string;
         correlationId?: string;
     }): Promise<MailboxEnqueueResult>;
@@ -73,11 +83,8 @@ export declare class MailboxService extends EventEmitter {
      * Transitions ACCEPTED → APPLIED.
      */
     acknowledge(messageId: string): Promise<boolean>;
-    /** Run garbage collection. */
-    runGC(): Promise<{
-        removed: number;
-        errors: string[];
-    }>;
+    /** Run garbage collection. Every admitted sweep is drained by stop(). */
+    runGC(): Promise<GCResult>;
     /** Check if there is pending mail for the recipient (blocks eviction). */
     hasPendingMail(): Promise<boolean>;
     /** Get pending mail count for observability. */

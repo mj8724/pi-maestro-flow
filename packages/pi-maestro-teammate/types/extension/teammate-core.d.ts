@@ -5,19 +5,30 @@
  * TUI: Alt+R mode-aware session list, widget above editor, Alt+B foreground→background detach
  * Mode: RPC subprocess — stdin open for steer/follow_up/abort
  */
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { registerForegroundDetach, setPersistentUi } from "../public/v1/foreground-detach.ts";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { WorkspaceSessionScan } from "../transcript/session-transcript.ts";
 import type { RecentToolInfo } from "../shared/types.ts";
 import { type WorkspaceBackgroundJobSnapshot, type WorkspaceOwnerState } from "./workspace-peers.ts";
 import { type LeaseToken } from "../runs/session-handoff.ts";
 import type { RunTeammateOptions, RpcMessageMode, NormalizedTask } from "../runs/execution.ts";
-import type { TeammateState, AgentProgress, AgentProgressSnapshot, AgentRunPhase, ActiveAgent, AgentStatus, AgentTerminalStatus, SingleResult, StructuredResult } from "../shared/types.ts";
+import type { TeammateState, AgentProgress, AgentProgressSnapshot, AgentRunPhase, ActiveAgent, DeferredContextMessage, AgentStatus, AgentTerminalStatus, SingleResult, StructuredResult, TeammateResultPublicationResult } from "../shared/types.ts";
 import { TEAMMATE_STALL_TIMEOUT_MS } from "../shared/limits.ts";
 export { TEAMMATE_STALL_TIMEOUT_MS };
 export declare const TEAMMATE_PROMPT_SNIPPET = "Dispatch bounded work to discovered teammate roles for parallel, sequential, or specialist execution.";
 export declare const TEAMMATE_PROMPT_GUIDELINES: string[];
 export declare function terminalStatusForResult(result: SingleResult, callbackStatus?: AgentTerminalStatus): AgentTerminalStatus;
 export declare function resultIsError(result: SingleResult): boolean;
+/** Hold status-only context without starting an otherwise empty agent turn. */
+export declare function deferAgentContextMessage(agent: ActiveAgent, content: string, messageId?: string): void;
+/** Atomically reserve deferred context for one substantive delivery. */
+export declare function takeDeferredAgentContext(agent: ActiveAgent): DeferredContextMessage[];
+/** Restore a failed delivery ahead of status messages that arrived meanwhile. */
+export declare function restoreDeferredAgentContext(agent: ActiveAgent, messages: readonly DeferredContextMessage[]): void;
+/** Attach one reserved status-context snapshot to a substantive delivery. */
+export declare function messageWithDeferredAgentContext(context: readonly DeferredContextMessage[], message: string): string;
+/** Empty successful follow-up turns update lifecycle state but need no model notification. */
+export declare function shouldPublishAdditionalTurn(result: SingleResult, knownWarnings?: Set<string>): boolean;
 export declare function aggregateTerminalStatus(results: readonly SingleResult[]): AgentTerminalStatus;
 /**
  * Aggregates per-task lifecycle statuses recorded at terminal time. Graph
@@ -67,8 +78,8 @@ export declare function finalResultText(result: SingleResult): string | undefine
  * payload minimal.
  */
 export declare function toStructuredResults(results: readonly SingleResult[], originCwd: string): StructuredResult[] | undefined;
-/** Publish one consumable result and await durable work claimed by listeners. */
-export declare function emitTeammateResultPublished(pi: ExtensionAPI, result: SingleResult, originCwd: string): Promise<void>;
+/** Publish one consumable result and await work claimed by listeners. */
+export declare function emitTeammateResultPublished(pi: ExtensionAPI, result: SingleResult, originCwd: string): Promise<TeammateResultPublicationResult>;
 /** Replace the retained turn value; undefined intentionally clears stale data. */
 export declare function setAgentStructuredOutput(agent: ActiveAgent, output: unknown): void;
 export type TeammateRuntimeOptions = Pick<RunTeammateOptions, "spawnChildProcess" | "resultReadyGraceMs" | "foregroundMaxRunMs"> & {
@@ -81,8 +92,8 @@ export declare function buildTeammateToolDescription(cwd: string, options?: {
 export declare const LOCAL_TEAMMATE_LIST_DESCRIPTION = "List roles or teammate agents owned by this Pi process. view defaults to \"active\".\n\n- \"active\": live local agents except completed entries\n- \"named\": addressable local agents\n- \"all\": all tracked local agents\n- \"roles\": builtin, project, and user-defined role definitions";
 export declare const LOCAL_TEAMMATE_LIST_SNIPPET = "List local teammate roles or agent status.";
 export declare const LOCAL_TEAMMATE_LIST_GUIDELINES: string[];
-export declare const TEAMMATE_SEND_DESCRIPTION = "Send a typed message to a running or sleeping teammate agent, addressed by name, @name, displayed name#correlation-id-prefix, correlation ID (or prefix), or a cross-session target such as owner:<ownerId> for a window or owner:<ownerId>:<correlationId> for a remote agent. Cross-session targets do not require Monitor mode to send: discovering windows (and their agent correlation IDs) through teammate-list view=windows does, and an incoming workspace message carries its sender address, which is a valid reply target.\n\nModes: \"steer\" | \"follow_up\" (default) | \"abort\". Use steer only when the target must see a correction or constraint before its current turn completes: it is low-latency but interrupts and may cancel the active model/tool turn. Use follow_up when the current work must not be interrupted: it is not real-time and is consumed only after the current turn fully settles and earlier queued input drains, so long tools or turns can delay it substantially. An unacknowledged steer degrades to queued follow_up. Cross-session targets support only \"steer\" and \"follow_up\".\n\nCross-session kinds: \"coordination\" (default, execution constraints only), \"request\" (a peer request without human authorization), \"status\" (informational and always queued), or \"supervision\" (safety/lifecycle constraints). The kind does not alter local-agent direct-message behavior. A queued or accepted cross-session receipt confirms enqueueing only, not that the target model consumed the message; do not resend it without new evidence.";
-export declare const TEAMMATE_SEND_SNIPPET = "Send a typed coordination, request, status, or supervision message to a teammate target.";
+export declare const TEAMMATE_SEND_DESCRIPTION = "Send a typed message to a running or sleeping teammate agent, addressed by name, @name, displayed name#correlation-id-prefix, correlation ID (or prefix), or a cross-session target such as owner:<ownerId> for a window or owner:<ownerId>:<correlationId> for a remote agent. A child agent may address its dispatching root session as root or @root. Cross-session targets do not require Monitor mode to send: discovering windows (and their agent correlation IDs) through teammate-list view=windows does, and an incoming workspace message carries its sender address, which is a valid reply target.\n\nModes: \"steer\" (default) | \"follow_up\" | \"interrupt\" | \"abort\". Steer does NOT interrupt: it is queued on the target AgentSession steer queue and injected at the turn boundary (after the current model response and any tool calls finish); multiple steers can be queued and, with steeringMode \"all\", co-injected into one assistant turn. Interrupt requests cancellation of the active agent turn and, after cancellation is acknowledged, delivers the message as the replacement or next prompt; it is never inserted into the middle of a running tool call, and a second interrupt while one is pending is rejected. Omit mode only when interruption is NOT intended (steer/follow_up); use interrupt when the target must see a correction before active work continues. Follow_up does not interrupt and must be selected explicitly when the target should finish its current turn first; it is consumed only when the target AgentSession would otherwise stop: the active model response plus every tool call, continuation, native retry, and compaction in that turn must finish first. A tool returning is not a delivery boundary; earlier queued input is consumed first, and a session that never reaches its stop point can delay follow_up indefinitely. An unacknowledged interrupt degrades to queued follow_up. Abort terminates the agent. Cross-session targets support only \"steer\" and \"follow_up\" (interrupt/abort are local-only).\n\nMessage kinds: \"coordination\" (default, execution constraints only), \"request\" (a peer request without human authorization), or \"supervision\" (safety/lifecycle constraints). Informational status is reserved for trusted host telemetry and is not model-selectable. A queued or accepted cross-session receipt confirms enqueueing only, not that the target model consumed the message; do not resend it without new evidence.";
+export declare const TEAMMATE_SEND_SNIPPET = "Send a typed coordination, request, or supervision message to a teammate target.";
 export declare const TEAMMATE_SEND_GUIDELINES: string[];
 export declare const TEAMMATE_LIST_DESCRIPTION = "List available roles, teammate agents, cross-session windows, or persisted window messages. view defaults to \"active\". Sending is reserved for new information, corrections, explicit response requests, safety/lifecycle constraints, or termination; routine acknowledgements/status pings and resends of queued messages are prohibited.\n\n- \"active\": live agents except completed entries\n- \"named\": addressable agents\n- \"all\": all tracked live entries\n- \"roles\": builtin, project, and user-defined role definitions\n- \"windows\": available peer Pi windows and their addressable targets\n- \"inbox\": persisted cross-window messages from current and reclaimed sessions; supports session, peer, direction, status, since, and limit filters. Messages are time-filtered to the last 24h by default; pass since as an ISO timestamp, a relative duration like \"7d\", or \"all\" to widen or disable the window. Queued or accepted entries confirm persistence/enqueueing, not target-model consumption";
 export declare const TEAMMATE_LIST_SNIPPET = "List teammate roles, agent status, cross-session windows, or persisted window messages.";
@@ -93,11 +104,11 @@ export declare const TEAMMATE_WATCH_GUIDELINES: string[];
 export declare const TEAMMATE_WAIT_DESCRIPTION = "Wait once for a teammate result by correlation ID (a task name is a compatibility alias), or provide waitMs for a fixed delay. Named waits default to a bounded 600000 ms (10 minutes) timeout and settle on result-ready (not terminal lifecycle); they are the single-target convenience form of observe action=\"wait\" \u2014 use observe with until=\"completed\" to wait for full termination. Agent waits replace repeated teammate-watch calls.";
 export declare const TEAMMATE_WAIT_SNIPPET = "Wait once for a teammate result or for a bounded delay.";
 export declare const TEAMMATE_WAIT_GUIDELINES: string[];
-export declare const LOCAL_OBSERVE_DESCRIPTION = "Observe local teammate and background Bash targets through one status/wait/watch interface.\n\n- \"status\": one-shot snapshot of every target\n- \"wait\": block on an all/any/count barrier with one request-level timeout\n- \"watch\": poll targets until a bounded timeout and return status transitions\n- view=\"turns\" with status lists local teammate session turns\n\nTargets use { kind, id }, where the supported local kinds are \"teammate\" and \"bash_bg\". Use detail=full only when recent output or a settled result is required.";
-export declare const LOCAL_OBSERVE_SNIPPET = "Observe, wait for, or watch local teammate and background Bash targets.";
+export declare const LOCAL_OBSERVE_DESCRIPTION = "Observe local teammate and background Bash targets through one status/diagnose/wait/watch interface.\n\n- \"status\": one-shot snapshot of every target\n- \"diagnose\": one-shot canonical runtime diagnosis for supported teammate targets; it does not wait\n- \"wait\": block on an all/any/count barrier with one request-level timeout\n- \"watch\": poll targets until a bounded timeout and return status transitions\n- view=\"turns\" with status lists local teammate session turns\n\nTargets use { kind, id }, where the supported local kinds are \"teammate\" and \"bash_bg\". Use detail=full only when recent output or a settled result is required.";
+export declare const LOCAL_OBSERVE_SNIPPET = "Observe, diagnose, wait for, or watch local teammate and background Bash targets.";
 export declare const LOCAL_OBSERVE_GUIDELINES: string[];
-export declare const OBSERVE_DESCRIPTION = "Observe mixed teammate and background Bash targets through one status/wait/watch interface.\n\n- \"status\": one-shot snapshot of every target\n- \"wait\": block on an all/any/count barrier with one request-level timeout; set until=\"completed\" to block until agents fully terminate instead of first result\n- \"watch\": poll every target until the bounded timeoutMs you provide, returning the full status-transition timeline (richer than status, no barrier required); omitted timeoutMs defaults to 600000 (10 minutes)\n- view=\"turns\" (status only): list the target's session turn history instead of the live snapshot; add turn=<n> to expand one 1-based turn into its messages, tool calls, and results\n\nTargets use { kind, id }, where kind is currently \"teammate\" or \"bash_bg\". Use detail=full (or tail) to include a settled teammate's captured result \u2014 including the structured_output value for schema tasks. kind=\"workspace\" accepts owner:<ownerId> or a window name and returns the peer snapshot (view=\"turns\" lists its agent runs, snapshot-limited because peers do not publish full transcripts). Persisted cross-window message bodies are not published by peers; read them with teammate-list view=\"inbox\". Legacy teammate observation tools remain available internally but are hidden from the default LLM tool catalog.";
-export declare const OBSERVE_SNIPPET = "Observe, wait for, or watch mixed teammate and background Bash targets; view='turns' lists session turn history.";
+export declare const OBSERVE_DESCRIPTION = "Observe mixed teammate and background Bash targets through one status/diagnose/wait/watch interface.\n\n- \"status\": one-shot snapshot of every target\n- \"diagnose\": one-shot canonical runtime diagnosis for supported teammate targets; it does not wait\n- \"wait\": block on an all/any/count barrier with one request-level timeout; set until=\"completed\" to block until agents fully terminate instead of first result\n- \"watch\": poll every target until the bounded timeoutMs you provide, returning the full status-transition timeline (richer than status, no barrier required); omitted timeoutMs defaults to 600000 (10 minutes)\n- view=\"turns\" (status only): list the target's session turn history instead of the live snapshot; add turn=<n> to expand one 1-based turn into its messages, tool calls, and results\n- view=\"session\" (workspace/remote status/watch): inspect sanitized root-session or remote-run progress (assistant text, tool-status, and lifecycle activity); target.cursor continues after a prior page\n- view=\"todos\" (workspace status/watch): inspect sanitized Todo projections from the worker root session; summary reports counts, while detail=full or tail includes structured items and rendered rows\n\nTargets use { kind, id, cursor? }, where kind is currently \"teammate\", \"bash_bg\", \"workspace\", or \"remote\". Use detail=full (or tail) to include a settled teammate's captured result \u2014 including the structured_output value for schema tasks. kind=\"workspace\" accepts owner:<ownerId> or a window name and returns the peer snapshot: view=\"turns\" groups the peer's published root-session progress into turns (assistant text, tool calls, and tool results) with turn=<n> expansion, falling back to the bounded agent run list when the peer published no session progress; view=\"session\" is the cursor-paginated stream view of the same progress; view=\"todos\" reports the peer's bounded, sanitized worker-root Todo projection (summary counts only; detail=full or tail includes Todo rows). kind=\"remote\" accepts a remote:<runId> id returned by remote-worker and returns the owned remote/ACP run: view=\"turns\" groups the run's retained driver events (assistant text, tool calls/results, usage) into turns with turn=<n> expansion, and view=\"session\" cursor-paginates the same event ring. Persisted cross-window message bodies are not published by peers; read them with teammate-list view=\"inbox\". Legacy teammate observation tools remain available internally but are hidden from the default LLM tool catalog.";
+export declare const OBSERVE_SNIPPET = "Observe, diagnose, wait for, or watch mixed teammate and background Bash targets; view='turns' lists history and view='todos' shows workspace Todo projections.";
 export declare const OBSERVE_GUIDELINES: string[];
 export declare const TEAMMATE_MONITOR_DESCRIPTION = "Observe multiple teammate targets or block on a multi-agent barrier. Monitor mode is user-controlled via /monitor; this tool only queries and waits.\n\n- \"status\": one-shot compact snapshot of targets \u2014 non-blocking\n- \"wait\": block until the barrier condition (all/any/count targets reach a result; result-ready, not terminal)\n\nOutput is compact by default (one line per target). Set verbose=true for expanded output.\n\nteammate-only: targets are plain agent-name strings (not observe's { kind, id } objects). This tool has no watch action, until threshold, or detail parameter; use observe for mixed bash_bg targets, transition watching, or until=\"completed\" waits.";
 export declare const TEAMMATE_MONITOR_SNIPPET = "Query monitor snapshot or block on a multi-agent barrier.";
@@ -112,9 +123,7 @@ export declare function backgroundWaitGuidance(correlationId: string): string;
  * discoverable across the root single, root graph, and nested foreground paths.
  */
 export declare const FOREGROUND_DETACH_HINT: string;
-export declare function setPersistentUi(ui: ExtensionUIContext | undefined, resetOwners?: boolean): void;
-/** Registers one foreground owner; unregister is idempotent on every race path. */
-export declare function registerForegroundDetach(detach: () => void, ui?: ExtensionUIContext): () => void;
+export { registerForegroundDetach, setPersistentUi };
 export declare function foregroundWaitWindowMs(tasks: ReadonlyArray<{
     timeoutMs?: number;
 }>, fallbackMs?: number): number;
@@ -189,7 +198,7 @@ export declare const TEAMMATE_INTERACTION_TIMEOUT_MS: number;
  */
 export declare const TEAMMATE_INTERACTION_QUEUE_LIMIT = 16;
 export declare const WAKEABLE_AGENT_BUDGET: Readonly<{
-    maxSleepingAgents: 12;
+    maxSleepingAgents: number;
     anonymousTtlMs: number;
     namedTtlMs: number;
 }>;
@@ -229,7 +238,7 @@ export interface ProgressFlushGate {
     flush(): void;
     dispose(): void;
 }
-export declare function createProgressFlushGate(onFlush: () => void, intervalMs?: number): ProgressFlushGate;
+export declare function createProgressFlushGate(onFlush: () => void, intervalMs?: number, ownsGeneration?: () => boolean): ProgressFlushGate;
 export declare function flushProgressBatch<T>(pending: Map<number, T>, latest: T | undefined, apply: (value: T) => void, publish: (latestValue: T) => void): void;
 export declare function runWithProgressFlushCleanup<T>(run: () => Promise<T>, gate: ProgressFlushGate | undefined): Promise<T>;
 export interface AgentWidgetTheme {
@@ -344,7 +353,7 @@ export declare function applyTeammateAgentCommand(state: TeammateState, pi: Agen
     error?: string;
 }, payload: unknown): Promise<void>;
 /** Reactivate a wakeable child and republish it to lifecycle-only consumers. */
-export declare function wakeSleepingAgent(pi: ExtensionAPI, agent: ActiveAgent, now?: number): boolean;
+export declare function wakeSleepingAgent(pi: ExtensionAPI, agent: ActiveAgent, now?: number, projection?: import("../shared/types.ts").SessionProjectionIdentity): boolean;
 export declare function buildAgentSelectorRows(agents: ActiveAgent[]): AgentSelectorRow[];
 /**
  * Rows for completed teammate sessions recovered from disk after a restart.
@@ -363,7 +372,7 @@ export declare function compactMetric(value: number): string;
 export declare function toolAction(name: string): string;
 export declare function formatRetryDelay(delayMs: number): string;
 export declare function agentWidgetRows(agents: ActiveAgent[]): AgentWidgetRow[];
-export declare function renderAgentStatusWidget(agents: ActiveAgent[], width: number, theme: AgentWidgetTheme): string[];
+export declare function renderAgentStatusWidget(agents: ActiveAgent[], width: number, theme: AgentWidgetTheme, height?: number): string[];
 export declare function handleChildLifecycleEvent(state: TeammateState, event: Record<string, unknown>): void;
 export declare function restoreMainOwnershipIfHandbackPending(agent: ActiveAgent): LeaseToken | undefined;
 export declare const CHILD_PROXY_TIMEOUT_MS: number;

@@ -1,11 +1,23 @@
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import { getAgentDir, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type Theme, type ThemeColor } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import { ambientKeysShouldYield, capturingOverlayVisible } from "./capturing-overlay.ts";
 import { Key, decodeKittyPrintable, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { AgentsStore, effectiveAgentStatus, type CompletePayload, type MessagePayload, type StartedPayload } from "./agents-store.ts";
-import { statusText, titleFor, workingMessage, type AmbientState } from "./ambient.ts";
+import {
+	AgentReadStoreRouter,
+	RUNTIME_READ_MODEL_DELTA_EVENT,
+	RUNTIME_READ_MODEL_QUERY_EVENT,
+	RUNTIME_READ_MODEL_SNAPSHOT_EVENT,
+	RUNTIME_READ_MODEL_UNAVAILABLE_EVENT,
+	effectiveAgentStatus,
+	runtimeV2ReadEnabled,
+	type CompletePayload,
+	type MessagePayload,
+	type StartedPayload,
+} from "./agents-store.ts";
+import { AmbientSurfaceCache, nextUiPromptDepth, shouldHideWorkingDuration, statusText, titleFor, workingMessage, type AmbientState } from "./ambient.ts";
 import { generateTitleWithModel } from "./title-llm.ts";
 import { suggestTitle } from "./title-gen.ts";
 import { BashBgStore } from "./bash-bg-store.ts";
@@ -14,6 +26,9 @@ import { MaestroStore } from "./maestro-store.ts";
 import { createSidebarController, type SidebarController } from "./sidebar-controller.ts";
 import { COCKPIT_SPLIT_PANE_MARKER } from "./split-pane.ts";
 import { attachViewportStability, type ViewportStabilityPatch } from "./viewport-stability.ts";
+import { patchSummary, reportPatch } from "./patch-health.ts";
+import { agentRowsKey, bashJobsKey, memoized, memoizedLines, refId } from "./render-memo.ts";
+import { attachCompactionStyle, type CompactionStylePatch } from "./compaction-style.ts";
 import {
 	COCKPIT_EDITOR_BOTTOM_MARKER,
 	EDITOR_BOTTOM_WIDGET_KEY,
@@ -35,6 +50,7 @@ import { TodoOverlay } from "./todo-overlay.ts";
 import { AgentOverlay } from "./agent-overlay.ts";
 import { renderBashBgSummary } from "./bash-bg-widget.ts";
 import { registerQuietTools } from "./quiet-tools.ts";
+import { registerTeammateMessageRenderer } from "./teammate-message.ts";
 import { registerGuardedEditTool } from "./edit-guard.ts";
 import { ensureThinkingFolded, readHideThinkingBlock } from "./thinking-fold.ts";
 import { ThinkingFoldTimer } from "./thinking-timer.ts";
@@ -55,10 +71,17 @@ import {
 import { SessionUiState } from "./session-ui-state.ts";
 import { nextSessionTabId } from "./session-tabs.ts";
 import { renderWindowBar, windowSessionColor } from "./window-bar.ts";
+import {
+	buildWindowAutocompleteTargets,
+	createWindowAutocompleteProvider,
+	ownerDisplayToken,
+	resolveWindowRouteInput,
+	type WindowAutocompleteTarget,
+} from "./window-autocomplete.ts";
 import { makeWindowThreadWidget } from "./window-thread-view.ts";
 import { agentPanelRows, panelRows } from "./viewport.ts";
 import { createZenBrowseController, type ZenBrowseController } from "./zen-browse.ts";
-import { enumerateZenNavRows, renderZenStack } from "./zen-render.ts";
+import { buildZenStack } from "./zen-render.ts";
 import {
 	ZenSheet,
 	buildZenMissionSheet,
@@ -67,11 +90,12 @@ import {
 	buildZenTaskSheet,
 	type ZenSheetDocument,
 } from "./zen-sheet.ts";
-import { routeAgentInput } from "./input-routing.ts";
+import { isLegacyTodoOverlayInput, isLocalInputText, routeAgentInput } from "./input-routing.ts";
 import { activeThemeName, ThemePicker } from "./theme-picker.ts";
 import { ModelPicker, type ModelPickerEntry } from "./model-picker.ts";
 import { getUsageTotals, invalidateUsageCache, renderFooter, setUsageThrottle, type PaintTheme, type WidthUtils } from "./footer.ts";
 import { collectExtensionStatuses } from "./extension-status.ts";
+import { createUsageSubsystem, type UsageSubsystem } from "./usage/extension.ts";
 import { ANIMATION_PERIOD_MS, resolveGlyphs, spinFrame } from "./icons.ts";
 import { ensureConfigExists, loadConfig, saveConfig } from "./config.ts";
 import { applyRow, buildRows, rowKeyForAccel, type SaveState } from "./settings-view.ts";
@@ -87,6 +111,7 @@ import {
 	COCKPIT_PREEMPT_RESIZE_EVENT,
 	COCKPIT_SESSION_LIST_EVENT,
 	COCKPIT_TODO_TOGGLE_EVENT,
+	MAESTRO_TODO_STATE_CHANGED_EVENT,
 	MAESTRO_UI_SNAPSHOT_EVENT,
 	MAESTRO_UI_SNAPSHOT_VERSION,
 	SUPERVISION_EVENT,
@@ -98,11 +123,13 @@ import {
 	BASH_BG_QUERY_EVENT,
 	BASH_BG_UPDATE_EVENT,
 	COCKPIT_UI_OWNERSHIP_EVENT,
+	COCKPIT_UI_OWNERSHIP_QUERY_EVENT,
 	DEFAULT_CONFIG,
 	STACK_WIDGET_KEY,
 	TEAMMATE_COMPLETE_EVENT,
 	TEAMMATE_MESSAGE_EVENT,
 	TEAMMATE_STARTED_EVENT,
+	TEAMMATE_OPEN_AGENT_EVENT,
 	TEAMMATE_AGENT_COMMAND_EVENT,
 	TODO_TOOL_NAME,
 	WORKFLOW_STATUS_KEY,
@@ -110,9 +137,18 @@ import {
 	type CockpitConfig,
 } from "./types.ts";
 import type { MailboxHostRegistry } from "pi-maestro-teammate/v1/mailbox";
+import type * as ExternalAgentProjectionApi from "pi-maestro-teammate/v1/external-agent-projections";
+import {
+	buildCockpitTargetCatalogue,
+	createTargetAutocompleteProvider,
+	formatPendingTargetContext,
+	routeCanonicalTargetInput,
+	type PendingTargetReference,
+} from "./target-integration.ts";
 
 export {
 	EndpointStore,
+	FABRIC_MONITOR_SNAPSHOT_EVENT,
 	LEGACY_MAIN_ENDPOINT_ID,
 	SESSION_HOST_REGISTRY_EVENT,
 	SESSION_HOST_REGISTRY_KEY,
@@ -132,11 +168,20 @@ export { makeWindowThreadWidget, renderWindowThreadView, windowThreadBody } from
 
 const MAILBOX_REGISTRY_KEY = Symbol.for("pi-maestro-teammate.mailbox-registry");
 
+async function listSshHostPickerEntries() {
+	const sshHosts = await import("pi-maestro-teammate/v1/ssh-hosts");
+	return sshHosts.listSshHostPickerEntries();
+}
+
+async function activateSshHost(hostId: string): Promise<void> {
+	const sshHosts = await import("pi-maestro-teammate/v1/ssh-hosts");
+	await sshHosts.activateSshHost(hostId);
+}
+
 const FOOTER_UTILS: WidthUtils = { measure: visibleWidth, clip: truncateToWidth };
 const BASH_BG_OVERLAY_KEY = "alt+j";
 const TODO_OVERLAY_KEY = "alt+shift+t";
 const SIDEBAR_RESIZE_KEY = "ctrl+shift+r";
-const WINDOW_MONITOR_TOGGLE_KEY = "alt+w";
 const SIDEBAR_FOCUS_KEY = "alt+l";
 const SESSION_DETAIL_TOGGLE_KEY = "alt+e";
 const COCKPIT_STATUS_KEY = "cockpit";
@@ -144,7 +189,7 @@ const COCKPIT_STATUS_KEY = "cockpit";
 // a turn runs (screens/REPL.tsx TITLE_STATIC_PREFIX / TITLE_ANIMATION_FRAMES).
 const TITLE_STATIC = "✳";
 const TITLE_FRAMES = ["⠂", "⠐"];
-const WIDTH_POLL_INTERVAL_MS = 250;
+const WIDTH_POLL_INTERVAL_MS = 500;
 // Static mode keeps token totals fresh enough without recomputing on every message.
 const USAGE_REFRESH_THROTTLE_MS = 10_000;
 // Quiet mode's rename of pi's hidden-thinking label. The live thinking timer
@@ -287,8 +332,6 @@ function isStartedPayload(value: unknown): value is StartedPayload {
 
 function isProgressPayload(value: unknown): value is MessagePayload {
 	return isRecord(value)
-		&& value.isSend !== true
-		&& value.isInteraction !== true
 		&& typeof value.correlationId === "string"
 		&& value.correlationId.length > 0;
 }
@@ -302,13 +345,15 @@ function isCompletePayload(value: unknown): value is CompletePayload {
 }
 
 export default function (pi: ExtensionAPI): void {
-	const agents = new AgentsStore();
+	const agentReads = new AgentReadStoreRouter();
+	let agents = agentReads.current;
 	const endpoints = new EndpointStore({ getLegacyAgents: () => visibleAgentRows(agents.snapshot()) });
 	const sessionUi = new SessionUiState();
 	const bashBg = new BashBgStore();
 	const todos = new TodoStore();
 	const maestro = new MaestroStore();
 	const supervision = new SupervisionStore();
+	let usageSubsystem: UsageSubsystem | undefined;
 	const settingsRegistry = new SettingsProviderRegistry({
 		on: (event, handler) => pi.events.on(event, handler),
 		emit: (event, payload) => pi.events.emit(event, payload),
@@ -317,6 +362,8 @@ export default function (pi: ExtensionAPI): void {
 	// torn down at session_shutdown (start/dispose are idempotent), so a host
 	// reload cannot accumulate stale shared-bus listeners from old instances.
 	let settingsProviderDisposer: (() => void) | undefined;
+	let externalAgentProjectionDisposer: (() => void) | undefined;
+	let externalAgentProjectionGeneration = 0;
 	const registerSettingsProvider = (): void => {
 		if (settingsProviderDisposer) return;
 		const eventBus = {
@@ -341,6 +388,48 @@ export default function (pi: ExtensionAPI): void {
 	// thinking label / teammate tree still stream above the visible viewport.
 	let stabilityTui: TUI | undefined;
 	let viewportStabilityPatch: ViewportStabilityPatch | undefined;
+	let compactionStylePatch: CompactionStylePatch | undefined;
+
+	// pi-tui versions the host patches were validated against. A mismatch does
+	// not block anything — every patch fails closed — but the user should know
+	// the cockpit is running on an unverified host shape.
+	const VERIFIED_PI_TUI = /^(0\.83\.|0\.84\.)/;
+	let hostVersionWarned = false;
+	const checkHostVersion = (ctx: ExtensionContext): void => {
+		if (hostVersionWarned) return;
+		try {
+			const require = createRequire(import.meta.url);
+			const pkgPath = require.resolve("@earendil-works/pi-tui/package.json");
+			const version = (JSON.parse(readFileSync(pkgPath, "utf8")) as { version?: string }).version;
+			if (!version || VERIFIED_PI_TUI.test(version)) return;
+			hostVersionWarned = true;
+			ctx.ui.notify(tuiT("notice.hostVersion", { version }), "warning");
+		} catch {
+			// version probe is best-effort; never block session start
+		}
+	};
+	const ensureViewportStability = (tui: TUI): void => {
+		// Native fullscreen owns a fixed application viewport and has no main-screen
+		// applyLineResets hook. Do not cache that expected miss: the same dynamic TUI
+		// reference can later dispatch to the regular renderer.
+		if (tui.mode === "fullscreen") return;
+		if (stabilityTui === tui && viewportStabilityPatch?.active) return;
+		viewportStabilityPatch?.detach();
+		const patch = attachViewportStability(tui);
+		reportPatch("viewport-stability", patch.active, patch.reason);
+		viewportStabilityPatch = patch;
+		stabilityTui = patch.active ? tui : undefined;
+	};
+	const requestCapturedRender = (): void => {
+		try {
+			const tui = capturedTui;
+			if (!tui) return;
+			ensureViewportStability(tui);
+			tui.requestRender();
+		} catch {
+			// tui may be gone between sessions
+		}
+	};
 	// True while Cockpit owns a capturing overlay (bash jobs, theme picker,
 	// settings panel). Split-pane resize must yield to the overlay's focus and
 	// refuse to start while one is open; otherwise the resize listener — a
@@ -374,6 +463,8 @@ export default function (pi: ExtensionAPI): void {
 	let sessionTheme: Theme | undefined;
 	// Fullscreen (alternate-screen fixed editor) controller, reload-gated.
 	let fullscreenController: FullscreenController | undefined;
+	/** Disposer for the legacy Alt+Shift+T compatibility hook (per applyUi). */
+	let todoOverlayShortcutDisposer: (() => void) | undefined;
 	/** Disposer for the session ←/→ navigation hook (per applyUi). */
 	let sessionBarNavDisposer: (() => void) | undefined;
 	/** Disposer for the agent-list Shift+↑/↓ scroll hook (per applyUi). */
@@ -385,13 +476,21 @@ export default function (pi: ExtensionAPI): void {
 	let surfaceState: CockpitSurfaceState = "disabled";
 	let running = false;
 	let runningStartedAt: number | undefined;
+	let uiPromptDepth = 0;
 	// Auto-generated session title from the first turn (the rule-based / LLM
 	// stand-in for Claude Code's Haiku title). Cleared per session.
 	let aiTitle: string | undefined;
 	let firstUserText: string | undefined;
+	let pendingTargetReference: PendingTargetReference | undefined;
 	let titleRequested = false;
 	let titleFrameIndex = 0;
 	let mainOutputRevision = 0;
+	const v2ReadRequested = runtimeV2ReadEnabled();
+	let usingRuntimeV2 = false;
+	const requestRuntimeSnapshot = (): void => {
+		if (!v2ReadRequested) return;
+		pi.events.emit(RUNTIME_READ_MODEL_QUERY_EVENT, { version: 2 });
+	};
 	// Session fence for async title generation: bumped on session start/shutdown
 	// so a stale request can never write into a newer session (MW-3).
 	let titleGeneration = 0;
@@ -402,6 +501,7 @@ export default function (pi: ExtensionAPI): void {
 	// Persisted rather than toasted: a config that failed to load silently downgrades
 	// the whole session to defaults, so it belongs in a slot that does not scroll away.
 	let configProblem: string | undefined;
+	const ambientSurfaces = new AmbientSurfaceCache();
 	let quietToolsRegistered = false;
 
 	// Register quiet tools at extension load time, not just in session_start.
@@ -414,9 +514,16 @@ export default function (pi: ExtensionAPI): void {
 	// AgentSession construction — before renderInitialMessages runs.
 	ensureConfigExists();
 	config = loadConfig();
+	compactionStylePatch = attachCompactionStyle({
+		isEnabled: () => config.enabled,
+		getTheme: () => lastCtx?.ui.theme,
+		getGlyphs: () => resolveGlyphs(config.icons.mode),
+	});
+	reportPatch("compaction-style", compactionStylePatch.active, compactionStylePatch.reason);
 	// Guarded edit replaces the built-in edit (same name, same execution, plus a
 	// UTF-8 gate): editing a non-UTF-8 file would otherwise corrupt its bytes.
 	registerGuardedEditTool(pi);
+	registerTeammateMessageRenderer(pi, () => config.enabled);
 	// Reads config live, so toggling static mode re-throttles without re-registering.
 	setUsageThrottle(() => (config.staticMode ? USAGE_REFRESH_THROTTLE_MS : 0));
 	if (config.quietMode) {
@@ -428,13 +535,7 @@ export default function (pi: ExtensionAPI): void {
 	// while the model thinks, then the settled duration. Pi owns the fold.
 	const thinkingTimer = new ThinkingFoldTimer({
 		getTui: () => capturedTui,
-		requestRender: () => {
-			try {
-				capturedTui?.requestRender();
-			} catch {
-				// tui may be gone between sessions
-			}
-		},
+		requestRender: requestCapturedRender,
 		getBaseLabel: () => (config.quietMode ? quietThinkingLabel() : undefined),
 		getGlyphs: () => resolveGlyphs(config.icons.mode),
 		isThinkingHidden: () => (lastCtx ? readHideThinkingBlock(lastCtx.cwd) : false),
@@ -449,6 +550,7 @@ export default function (pi: ExtensionAPI): void {
 				// non-TUI or mid-teardown
 			}
 		},
+		reportPatchHealth: (active, reason) => reportPatch("thinking-label", active, reason),
 	});
 
 	// The streaming line, the tab title and the footer status slot are all fed from
@@ -468,8 +570,8 @@ export default function (pi: ExtensionAPI): void {
 		const g = resolveGlyphs(config.icons.mode);
 		try {
 			if (!config.enabled) {
-				ctx.ui.setWorkingMessage(undefined);
-				ctx.ui.setStatus(COCKPIT_STATUS_KEY, undefined);
+				ambientSurfaces.setWorkingMessage((message) => ctx.ui.setWorkingMessage(message), undefined);
+				ambientSurfaces.setStatus(COCKPIT_STATUS_KEY, (key, text) => ctx.ui.setStatus(key, text), undefined);
 				return;
 			}
 			const activeTool = [...activeTools.values()].at(-1);
@@ -479,13 +581,14 @@ export default function (pi: ExtensionAPI): void {
 				agents: agents.snapshot(),
 				jobs: bashBg.snapshot(),
 				running,
+				waitingForInput: uiPromptDepth > 0,
 				cwd: title.showCwd ? formatCwd(ctx.sessionManager.getCwd()) : undefined,
 				activeTool: activeTool?.name,
 				workingStartedAt: activeTool?.startedAt ?? runningStartedAt,
-				hideLiveDuration: config.staticMode,
+				hideLiveDuration: shouldHideWorkingDuration(capturedTui?.mode, config.staticMode),
 				separator: ` ${g.separator} `,
 			};
-			ctx.ui.setWorkingMessage(workingMessage(state, now));
+			ambientSurfaces.setWorkingMessage((message) => ctx.ui.setWorkingMessage(message), workingMessage(state, now));
 			if (title.enabled) {
 				state.session = title.showSession ? sessionTag(ctx.sessionManager, aiTitle) : undefined;
 				state.model = title.showModel ? modelTag(ctx.model) : undefined;
@@ -495,10 +598,13 @@ export default function (pi: ExtensionAPI): void {
 				state.maestroKnowledge = title.showMaestro
 					? maestroKnowledgeTag(maestro.snapshot()?.workflow?.knowledge)
 					: undefined;
-				state.frame = titleFrame(running);
-				ctx.ui.setTitle(titleFor(state, { ok: g.check, fail: g.cross }, g.separator, { maxLength: title.maxLength }));
+				state.frame = titleFrame(running && uiPromptDepth === 0);
+				ambientSurfaces.setTitle(
+					(value) => ctx.ui.setTitle(value),
+					titleFor(state, { ok: g.check, fail: g.cross }, g.separator, { maxLength: title.maxLength }),
+				);
 			}
-			ctx.ui.setStatus(COCKPIT_STATUS_KEY, statusText(configProblem, g.blocked));
+			ambientSurfaces.setStatus(COCKPIT_STATUS_KEY, (key, text) => ctx.ui.setStatus(key, text), statusText(configProblem, g.blocked));
 		} catch {
 			// ambient surfaces are best-effort; never let them break a render
 		}
@@ -536,7 +642,21 @@ export default function (pi: ExtensionAPI): void {
 		const spinner = jobs.some((job) => job.status === "running" || job.status === "stopping")
 			? spinFrame(resolveGlyphs(config.icons.mode), now, shouldAnimateFrames(policy()))
 			: "";
-		return JSON.stringify([spinner, agentState, jobState]);
+		// The 250 ms tick uses this key to skip a full tree render when only the
+		// wall clock moved. Todo rows and endpoint selection/content change the
+		// visible UI too, so include lightweight summaries (not full objects).
+		const todoItems = todos.snapshot();
+		const todoState = todoItems.slice(0, 25).map((item) => [item.id, item.status, item.subject.slice(0, 40)]);
+		const todoCounts: Record<string, number> = {};
+		for (const item of todoItems) todoCounts[item.status] = (todoCounts[item.status] ?? 0) + 1;
+		const endpointSnapshot = endpoints.snapshot();
+		const endpointState = [
+			endpointSnapshot.contentRevision,
+			endpointSnapshot.mainEndpointId,
+			endpointSnapshot.viewMode,
+			endpointSnapshot.endpoints.map((e) => [e.id, e.status, e.kind, e.outputRevision ?? ""]),
+		];
+		return JSON.stringify([spinner, agentState, jobState, todoState, todoCounts, endpointState]);
 	};
 
 	// One microtask dirty latch: a burst of store events in the same tick (a
@@ -570,7 +690,7 @@ export default function (pi: ExtensionAPI): void {
 			if (refreshAmbientSurface) refreshAmbient(now);
 			if (agentPriorityChanged) publishUiOwnership();
 			try {
-				capturedTui?.requestRender();
+				requestCapturedRender();
 				activeAgentOverlayRender?.();
 				sidebarController?.requestRender();
 			} catch {
@@ -578,6 +698,21 @@ export default function (pi: ExtensionAPI): void {
 			}
 		});
 	};
+	// The usage-bars subsystem is created once `req` exists; its onStatusChange
+	// callback re-renders the footer so the quota bar updates after each poll.
+	// Guarded by config.usage.enabled at every call site so the subsystem is
+	// inert when disabled (its poller/overlay simply never run).
+	usageSubsystem = createUsageSubsystem({
+		pi,
+		getConfig: () => config,
+		onStatusChange: () => req(),
+		setPollIntervalMs: (ms: number) => {
+			config = { ...config, usage: { ...config.usage, pollIntervalMs: ms } };
+			const result = saveConfig(config);
+			req();
+			return result.ok;
+		},
+	});
 	const policy = (): TickPolicyState => ({
 		staticMode: config.staticMode,
 		running,
@@ -645,6 +780,7 @@ export default function (pi: ExtensionAPI): void {
 			sidebar: ownsDock,
 			goal: ownsDock,
 			todoExpanded: effectiveTodoExpanded(),
+			todoDurationChart: config.todoDurationChart,
 			quiet: config.enabled && config.quietMode,
 			quietSymbols: config.quietSymbols,
 			static: config.staticMode,
@@ -701,13 +837,6 @@ export default function (pi: ExtensionAPI): void {
 	};
 
 
-	const ensureViewportStability = (tui: TUI): void => {
-		if (stabilityTui === tui) return;
-		viewportStabilityPatch?.detach();
-		viewportStabilityPatch = attachViewportStability(tui);
-		stabilityTui = tui;
-	};
-
 	const sessionListOverlayActive = (): boolean =>
 		capturingOverlayActive || ambientKeysShouldYield(capturedTui);
 
@@ -722,6 +851,29 @@ export default function (pi: ExtensionAPI): void {
 		const globals = globalThis as typeof globalThis & Record<symbol, unknown>;
 		const candidate = globals[SESSION_HOST_REGISTRY_KEY];
 		return isSessionHostRegistryLike(candidate) ? candidate : undefined;
+	};
+
+	const disconnectExternalAgentProjections = (): void => {
+		externalAgentProjectionGeneration += 1;
+		try { externalAgentProjectionDisposer?.(); } catch { /* best effort */ }
+		externalAgentProjectionDisposer = undefined;
+		endpoints.setExternalAgents([]);
+	};
+
+	const connectExternalAgentProjections = (sessionId: string): void => {
+		disconnectExternalAgentProjections();
+		const generation = externalAgentProjectionGeneration;
+		void import("pi-maestro-teammate/v1/external-agent-projections").then((api: typeof ExternalAgentProjectionApi) => {
+			if (generation !== externalAgentProjectionGeneration) return;
+			const refresh = (): void => {
+				if (generation !== externalAgentProjectionGeneration) return;
+				endpoints.setExternalAgents(api.collectExternalAgentProjections(sessionId));
+			};
+			externalAgentProjectionDisposer = api.registerExternalAgentProjectionDirtyListener(refresh);
+			refresh();
+		}).catch(() => {
+			// Teammate is an optional peer; Cockpit remains fully functional without it.
+		});
 	};
 
 	const selectedEndpoint = (): CockpitEndpoint | undefined => {
@@ -848,6 +1000,19 @@ export default function (pi: ExtensionAPI): void {
 		};
 	};
 
+	const selectedHashWindowTargets = new Map<string, WindowAutocompleteTarget>();
+	const windowAutocompleteTargets = () => buildWindowAutocompleteTargets(endpoints.snapshot(), {
+		current: tuiT("window.autocompleteCurrent"),
+		peer: tuiT("window.autocompletePeer"),
+	});
+	const targetCatalogue = async () => {
+		try {
+			return buildCockpitTargetCatalogue(endpoints.snapshot(), await listSshHostPickerEntries(), true);
+		} catch {
+			return buildCockpitTargetCatalogue(endpoints.snapshot(), [], false);
+		}
+	};
+
 	const publishInputTarget = (force = false): void => {
 		const target = sessionUi.mode === "window" ? selectedWindowInputTarget() : selectedAgentTarget();
 		const sigil = target && "sigil" in target ? target.sigil : "@";
@@ -893,7 +1058,12 @@ export default function (pi: ExtensionAPI): void {
 			(tui) => {
 				capturedTui = tui;
 				ensureViewportStability(tui);
-				controller.attach(tui);
+				try {
+					controller.attach(tui);
+					reportPatch("editor-bottom", true);
+				} catch (error) {
+					reportPatch("editor-bottom", false, error instanceof Error ? error.message : "attach-error");
+				}
 				controller.show();
 				return createEditorBottomSentinel();
 			},
@@ -940,6 +1110,7 @@ export default function (pi: ExtensionAPI): void {
 			claudeEditorInstalled = false;
 		}
 		if (current) {
+			reportPatch("custom-editor", false, "foreign-owner");
 			if (!claudeEditorForeignWarned) {
 				claudeEditorForeignWarned = true;
 				ctx.ui.notify(
@@ -965,6 +1136,7 @@ export default function (pi: ExtensionAPI): void {
 			),
 		}));
 		claudeEditorInstalled = true;
+		reportPatch("custom-editor", true);
 	};
 
 	const clearClaudeEditor = (ctx: ExtensionContext): void => {
@@ -1030,7 +1202,12 @@ export default function (pi: ExtensionAPI): void {
 			COCKPIT_FULLSCREEN_WIDGET_KEY,
 			(tui) => {
 				capturedTui = tui;
-				controller.attach(tui);
+				try {
+					controller.attach(tui);
+					reportPatch("fullscreen", true);
+				} catch (error) {
+					reportPatch("fullscreen", false, error instanceof Error ? error.message : "attach-error");
+				}
 				return { render: () => [] as string[], invalidate() {} };
 			},
 			{ placement: "aboveEditor" },
@@ -1047,6 +1224,13 @@ export default function (pi: ExtensionAPI): void {
 		if (config.enabled) syncAgentWidgetPlacement(ctx, "belowEditor");
 	};
 
+	const sessionBarHint = () => {
+		if (sessionListOverlayActive()) return undefined;
+		return maestro.snapshot()?.artifact?.available
+			? { text: tuiT("artifact.hint"), color: "accent" as const }
+			: tuiT(sessionUi.mode === "agent" ? "session.agentListHint" : "session.listHint");
+	};
+
 	const installSessionBar = (ctx: ExtensionContext): void => {
 		ctx.ui.setWidget(
 			SESSION_BAR_WIDGET_KEY,
@@ -1058,7 +1242,7 @@ export default function (pi: ExtensionAPI): void {
 					getState: () => sessionUi,
 					getNow: () => nowSnapshot,
 					isMainRunning: () => running,
-					getShortcutHint: () => sessionListOverlayActive() ? undefined : tuiT("session.listHint"),
+					getShortcutHint: sessionBarHint,
 				})(tui, theme);
 				return {
 					render(width: number): string[] {
@@ -1067,10 +1251,9 @@ export default function (pi: ExtensionAPI): void {
 							? renderWindowBar(
 								snapshot.windows,
 								sessionUi,
-								snapshot.monitoredEndpointIds,
 								width,
 								theme,
-								{ shortcutHint: sessionListOverlayActive() ? undefined : tuiT("session.listHint") },
+								{ shortcutHint: sessionBarHint() },
 							)
 							: agentWidget.render(width);
 					},
@@ -1113,6 +1296,7 @@ export default function (pi: ExtensionAPI): void {
 					getExpanded: effectiveTodoExpanded,
 					isAnimating,
 				})(tui, theme);
+				const zenMemo = memoized<ReturnType<typeof buildZenStack>>();
 				// stackStyle is dispatched per render, not per install, so a settings
 				// toggle switches the projection live without re-registering widgets.
 				return {
@@ -1121,20 +1305,36 @@ export default function (pi: ExtensionAPI): void {
 							zenNavRows = [];
 							return todoWidget.render(width);
 						}
-						const input = {
+						const agentRows = sessionUi.mode === "window" ? [] : visibleAgentRows(agents.snapshot());
+						const jobs = bashBg.snapshot();
+						const now = Date.now();
+						// The wall clock only feeds live durations; when nothing is live a
+						// host-driven frame (assistant stream) can reuse the last build.
+						const needsClock = !config.staticMode
+							&& (agentRows.some((row) => row.status === "running" || row.status === "retrying")
+								|| jobs.some((job) => job.status === "running" || job.status === "stopping"));
+						const browse = browseController.state();
+						const memoKey = [
+							width, refId(theme), config.icons.mode, config.staticMode, config.todoExpanded,
+							effectiveTodoExpanded(), sessionUi.mode, panelRows(terminalRows(tui)),
+							browse?.selectedId ?? "", browse?.expandedId ?? "",
+							needsClock ? Math.floor(now / 1000) : "-",
+							maestro.contentRevision, todos.revision, bashBg.revision, agentRowsKey(agentRows), bashJobsKey(jobs),
+						].join(";");
+						const stack = zenMemo(memoKey, () => buildZenStack({
 							maestro: maestro.snapshot(),
 							todos: todos.snapshot(),
-							agents: sessionUi.mode === "window" ? [] : visibleAgentRows(agents.snapshot()),
-							jobs: bashBg.snapshot(),
+							agents: agentRows,
+							jobs,
 							config: { ...config, todoExpanded: effectiveTodoExpanded() },
 							width,
 							theme,
-							now: Date.now(),
+							now,
 							maxRows: panelRows(terminalRows(tui)),
-							browse: browseController.state(),
-						};
-						zenNavRows = enumerateZenNavRows(input);
-						return renderZenStack(input);
+							browse,
+						}));
+						zenNavRows = stack.navIds;
+						return stack.lines;
 					},
 					invalidate(): void { todoWidget.invalidate(); },
 					dispose(): void { todoWidget.dispose(); },
@@ -1295,6 +1495,8 @@ export default function (pi: ExtensionAPI): void {
 		clearWidgets(ctx);
 		ctx.ui.setWidget(SESSION_BAR_WIDGET_KEY, undefined);
 		ctx.ui.setWidget(SESSION_DETAIL_WIDGET_KEY, undefined);
+		todoOverlayShortcutDisposer?.();
+		todoOverlayShortcutDisposer = undefined;
 		sessionBarNavDisposer?.();
 		sessionBarNavDisposer = undefined;
 		agentScrollDisposer?.();
@@ -1310,6 +1512,7 @@ export default function (pi: ExtensionAPI): void {
 		} catch {
 			// ambient surfaces are best-effort
 		}
+		ambientSurfaces.reset();
 		stopTick();
 		viewportStabilityPatch?.detach();
 		viewportStabilityPatch = undefined;
@@ -1357,6 +1560,7 @@ export default function (pi: ExtensionAPI): void {
 			}, WIDTH_POLL_INTERVAL_MS);
 			widthTimer.unref?.();
 			const unsubscribeBranch = footerData.onBranchChange(() => tui.requestRender());
+			const footerMemo = memoizedLines();
 			const component = {
 				render(width: number): string[] {
 					if (Number.isFinite(width) && width > 0) observedWidth = width;
@@ -1365,8 +1569,9 @@ export default function (pi: ExtensionAPI): void {
 					const extensionStatuses = collectExtensionStatuses(footerData.getExtensionStatuses());
 					const glyphs = resolveGlyphs(config.icons.mode);
 					const now = nowSnapshot;
+					const jobs = bashBg.snapshot();
 					const bashBgStatus = renderBashBgSummary(
-						bashBg.snapshot(),
+						jobs,
 						width,
 						theme,
 						FOOTER_UTILS,
@@ -1377,7 +1582,24 @@ export default function (pi: ExtensionAPI): void {
 							hideLiveDuration: config.staticMode,
 						},
 					)[0];
-					return renderFooter({
+					const totals = getUsageTotals(ctx.sessionManager.getEntries());
+					const usageStatus = config.usage.enabled && config.usage.footer
+						? usageSubsystem?.getStatus(theme, config.usage.barWidth)
+						: undefined;
+					const maestroWorkflow = maestro.workflow();
+					// Host-driven frames repaint the footer without touching its data;
+					// fingerprint the rendered inputs and skip the rebuild on them.
+					const footerKey = [
+						width, refId(theme), config.icons.mode, config.staticMode,
+						ctx.model?.id ?? "no-model", ctx.model?.provider ?? "", pi.getThinkingLevel(),
+						formatCwd(ctx.sessionManager.getCwd()),
+						cu?.percent ?? 0, cu?.tokens ?? 0, cu?.contextWindow ?? ctx.model?.contextWindow ?? 0,
+						refId(totals), config.currency ?? "", config.currencyRate ?? "",
+						branch ?? "", bashBgStatus ?? "", usageStatus ?? "",
+						extensionStatuses.map((status) => `${status.key}:${status.text}`).join("|"),
+						refId(maestroWorkflow), maestro.contentRevision,
+					].join(";");
+					return footerMemo(footerKey, () => renderFooter({
 						width,
 						model: ctx.model?.id ?? "no-model",
 						provider: ctx.model?.provider,
@@ -1386,17 +1608,19 @@ export default function (pi: ExtensionAPI): void {
 						ctxPct: cu?.percent ?? 0,
 						ctxTokens: cu?.tokens ?? 0,
 						ctxWindow: cu?.contextWindow ?? ctx.model?.contextWindow ?? 0,
-						totals: getUsageTotals(ctx.sessionManager.getEntries()),
+						totals,
 						currency: config.currency,
 						currencyRate: config.currencyRate,
 						git: branch ?? undefined,
 						bashBgStatus,
+						usageStatus,
 						workflowStatus: extensionStatuses.find((status) => status.key === WORKFLOW_STATUS_KEY)?.text,
+						maestroWorkflow,
 						extensionStatuses: extensionStatuses.filter((status) => status.key !== WORKFLOW_STATUS_KEY),
 						glyphs,
 						theme,
 						utils: FOOTER_UTILS,
-					});
+					}));
 				},
 				invalidate(): void {},
 				dispose(): void {
@@ -1457,6 +1681,16 @@ export default function (pi: ExtensionAPI): void {
 		// window mode swaps in the window bar. Installed on every surface (dock
 		// and widgets), inserted last so it sits closest to the editor.
 		installSessionBar(ctx);
+		// Legacy terminals encode Alt+Shift+T as ESC + uppercase T, which the
+		// host shortcut matcher cannot distinguish without enhanced key reporting.
+		todoOverlayShortcutDisposer?.();
+		todoOverlayShortcutDisposer = ctx.ui.onTerminalInput((data) => {
+			if (!isLegacyTodoOverlayInput(data) || ambientKeysShouldYield(capturedTui)) return undefined;
+			void openTodoOverlay(ctx).catch((error) => {
+				ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
+			});
+			return { consume: true };
+		});
 		// ←/→ cycles tabs only with an empty composer. Window mode additionally
 		// accepts Alt+←/→ so drafts can be switched without losing cursor arrows.
 		// A capturing modal overlay owns navigation while it is open.
@@ -1585,6 +1819,11 @@ export default function (pi: ExtensionAPI): void {
 	const subscribeBusEvents = (): void => {
 		if (busDisposers.length > 0) return;
 		busDisposers.push(
+			// Ownership handshake: a consumer that subscribed after the session_start
+			// broadcast asks once and gets the current ownership re-emitted.
+			pi.events.on(COCKPIT_UI_OWNERSHIP_QUERY_EVENT, () => {
+				publishUiOwnership();
+			}),
 			cockpitTuiLocale.subscribe(() => {
 				if (config.quietMode && lastCtx) {
 					try { lastCtx.ui.setHiddenThinkingLabel(quietThinkingLabel()); } catch { /* non-TUI */ }
@@ -1595,8 +1834,13 @@ export default function (pi: ExtensionAPI): void {
 				on: (event, handler) => pi.events.on(event, handler),
 			}),
 			pi.events.on(TEAMMATE_STARTED_EVENT, (payload) => {
-				if (!isStartedPayload(payload)) return;
-				agents.applyStarted(payload);
+				// Re-broadcast ownership at the exact moment a native agent widget
+				// would appear; a late-loaded teammate may have missed the
+				// session_start broadcast (and its query may have raced startup).
+				publishUiOwnership();
+				if (!isStartedPayload(payload) || !agentReads.applyLegacyStarted(payload)) return;
+				if (usingRuntimeV2) return;
+				agents = agentReads.current;
 				endpoints.refreshLegacy();
 				// A background agent needs the loop to keep its elapsed/stall repaints
 				// alive even after the foreground turn ended (SB-4).
@@ -1604,18 +1848,56 @@ export default function (pi: ExtensionAPI): void {
 				req();
 			}),
 			pi.events.on(TEAMMATE_MESSAGE_EVENT, (payload) => {
-				if (!isProgressPayload(payload)) return;
-				agents.applyMessage(payload);
+				if (!isProgressPayload(payload) || !agentReads.applyLegacyMessage(payload)) return;
+				if (usingRuntimeV2) return;
+				agents = agentReads.current;
 				endpoints.refreshLegacy();
 				syncTick();
 				req();
 			}),
 			pi.events.on(TEAMMATE_COMPLETE_EVENT, (payload) => {
-				if (!isCompletePayload(payload)) return;
-				agents.applyComplete(payload);
+				if (!isCompletePayload(payload) || !agentReads.applyLegacyComplete(payload)) return;
+				if (usingRuntimeV2) return;
+				agents = agentReads.current;
 				endpoints.refreshLegacy();
 				// A failure that arrives after the session went idle still needs a loop to
 				// expire it, so the tick is re-evaluated rather than assumed to be running.
+				syncTick();
+				req();
+			}),
+			pi.events.on(RUNTIME_READ_MODEL_SNAPSHOT_EVENT, (payload) => {
+				if (!v2ReadRequested) return;
+				const applied = agentReads.applyRuntimeSnapshotResult(payload);
+				if (applied === "stale") return;
+				usingRuntimeV2 = applied === "applied";
+				if (!usingRuntimeV2) return;
+				agents = agentReads.current;
+				endpoints.refreshLegacy();
+				syncTick();
+				req();
+			}),
+			pi.events.on(RUNTIME_READ_MODEL_DELTA_EVENT, (payload) => {
+				if (!v2ReadRequested) return;
+				const applied = agentReads.applyRuntimeDeltaResult(payload);
+				if (applied === "stale") return;
+				if (!usingRuntimeV2 || applied !== "applied") {
+					usingRuntimeV2 = false;
+					agentReads.fallback();
+					agents = agentReads.current;
+					requestRuntimeSnapshot();
+					return;
+				}
+				agents = agentReads.current;
+				endpoints.refreshLegacy();
+				syncTick();
+				req();
+			}),
+			pi.events.on(RUNTIME_READ_MODEL_UNAVAILABLE_EVENT, (payload) => {
+				if (!v2ReadRequested || !agentReads.acceptProjectionPayload(payload)) return;
+				usingRuntimeV2 = false;
+				agentReads.fallback();
+				agents = agentReads.current;
+				endpoints.refreshLegacy();
 				syncTick();
 				req();
 			}),
@@ -1629,6 +1911,12 @@ export default function (pi: ExtensionAPI): void {
 				if (!maestro.applySnapshot(payload)) return;
 				req();
 			}),
+			pi.events.on(MAESTRO_TODO_STATE_CHANGED_EVENT, (payload) => {
+				if (!payload || typeof payload !== "object" || (payload as { version?: unknown }).version !== 1) return;
+				const ctx = lastCtx;
+				if (!ctx || !todos.hydrateFromEntries(ctx.sessionManager.getEntries())) return;
+				req();
+			}),
 			pi.events.on(SUPERVISION_EVENT, (payload) => {
 				if (!supervision.applyEvent(payload)) return;
 				req();
@@ -1639,6 +1927,17 @@ export default function (pi: ExtensionAPI): void {
 					? (payload as { expanded?: unknown }).expanded
 					: undefined;
 				setTodoExpanded(typeof requested === "boolean" ? requested : !effectiveTodoExpanded());
+			}),
+			pi.events.on(TEAMMATE_OPEN_AGENT_EVENT, (payload) => {
+				if (!config.enabled) return;
+				const ctx = lastCtx;
+				if (!ctx) return;
+				const correlationId = payload && typeof payload === "object"
+					? (payload as { correlationId?: unknown }).correlationId
+					: undefined;
+				void openAgentOverlay(ctx, typeof correlationId === "string" ? correlationId : undefined).catch(() => {
+					// Best-effort: an overlay failure must not break the event bus.
+				});
 			}),
 			pi.events.on(COCKPIT_PREEMPT_RESIZE_EVENT, () => {
 				// A capturing overlay opened by another extension (teammate attach,
@@ -1683,6 +1982,12 @@ export default function (pi: ExtensionAPI): void {
 	// --- session + agent lifecycle ---
 	pi.on("session_start", (_e, ctx) => {
 		lastCtx = ctx;
+		uiPromptDepth = 0;
+		checkHostVersion(ctx);
+		ambientSurfaces.reset();
+		agentReads.bindSession(ctx.sessionManager.getSessionId());
+		agents = agentReads.current;
+		usingRuntimeV2 = false;
 		lastPublishedInputTarget = undefined;
 		sessionUi.reset();
 		mainOutputRevision = 0;
@@ -1690,7 +1995,9 @@ export default function (pi: ExtensionAPI): void {
 		endpoints.connect({
 			registry: sessionRegistry(),
 			events: { on: (event, handler) => pi.events.on(event, handler) },
+			sessionId: ctx.sessionManager.getSessionId(),
 		});
+		connectExternalAgentProjections(ctx.sessionManager.getSessionId());
 		subscribeBusEvents();
 		settingsRegistry.start();
 		registerSettingsProvider();
@@ -1703,6 +2010,7 @@ export default function (pi: ExtensionAPI): void {
 		maestro.clear();
 		aiTitle = undefined;
 		firstUserText = undefined;
+		pendingTargetReference = undefined;
 		titleRequested = false;
 		titleFrameIndex = 0;
 		titleGeneration += 1;
@@ -1716,6 +2024,15 @@ export default function (pi: ExtensionAPI): void {
 		});
 		settingsLocale.reload();
 		settingsRegistry.emitLocale(settingsLocale.locale);
+		selectedHashWindowTargets.clear();
+		ctx.ui.addAutocompleteProvider((current) => createTargetAutocompleteProvider(
+			createWindowAutocompleteProvider(
+				current,
+				() => config.enabled ? windowAutocompleteTargets() : [],
+				(target) => selectedHashWindowTargets.set(target.token.toLocaleLowerCase("en"), target),
+			),
+			async () => config.enabled ? targetCatalogue() : buildCockpitTargetCatalogue(endpoints.snapshot(), [], false),
+		));
 		invalidateUsageCache();
 		// Quiet mode: register compact tool renderers and fold thinking blocks.
 		// Tools are normally registered at extension load time (above) so they
@@ -1750,7 +2067,9 @@ export default function (pi: ExtensionAPI): void {
 		// reachable already; a no-op when cockpit is disabled or non-TUI.
 		if (config.quietMode) ensureThinkingFolded(capturedTui, ctx.cwd, true);
 		pi.events.emit(BASH_BG_QUERY_EVENT, undefined);
+		requestRuntimeSnapshot();
 		emitMaestroQuery();
+		if (config.usage.enabled) void usageSubsystem?.start(ctx);
 		req();
 	});
 
@@ -1783,6 +2102,7 @@ export default function (pi: ExtensionAPI): void {
 			sidebar: false,
 			goal: false,
 			todoExpanded: config.todoExpanded,
+			todoDurationChart: config.todoDurationChart,
 			quiet: false,
 			quietSymbols: config.quietSymbols,
 			static: config.staticMode,
@@ -1804,22 +2124,37 @@ export default function (pi: ExtensionAPI): void {
 			// best effort
 		}
 		settingsProviderDisposer = undefined;
+		disconnectExternalAgentProjections();
 		endpoints.disconnect();
+		compactionStylePatch?.detach();
+		compactionStylePatch = undefined;
 		lastCtx = undefined;
+		pendingTargetReference = undefined;
 		running = false;
 		runningStartedAt = undefined;
+		uiPromptDepth = 0;
 		activeTools.clear();
 		thinkingTimer.reset();
 		invalidateUsageCache();
 		sessionUi.reset();
-		agents.clear();
+		agentReads.clear();
+		agents = agentReads.current;
+		usingRuntimeV2 = false;
 		agentListScroll = { offset: 0, following: true };
 		agentPriorityActive = false;
 		todoExpandedOverAgents = false;
 		bashBg.clear();
 		maestro.clear();
+		usageSubsystem?.stop(ctx);
 	});
 
+	pi.on("before_agent_start", async (event) => {
+		const reference = pendingTargetReference;
+		pendingTargetReference = undefined;
+		if (!reference) return undefined;
+		const context = formatPendingTargetContext(reference, await targetCatalogue());
+		return context ? { systemPrompt: `${event.systemPrompt}\n\n${context}` } : undefined;
+	});
 	pi.on("agent_start", () => {
 		running = true;
 		runningStartedAt = Date.now();
@@ -1827,11 +2162,22 @@ export default function (pi: ExtensionAPI): void {
 		req();
 	});
 	pi.on("agent_end", () => {
+		pendingTargetReference = undefined;
 		running = false;
 		runningStartedAt = undefined;
 		activeTools.clear();
 		thinkingTimer.stop();
 		syncTick();
+		req();
+	});
+	pi.on("ui_prompt_start", () => {
+		uiPromptDepth = nextUiPromptDepth(uiPromptDepth, "start");
+		req();
+	});
+	pi.on("ui_prompt_end", () => {
+		const nextDepth = nextUiPromptDepth(uiPromptDepth, "end");
+		if (nextDepth === uiPromptDepth) return;
+		uiPromptDepth = nextDepth;
 		req();
 	});
 
@@ -1856,6 +2202,7 @@ export default function (pi: ExtensionAPI): void {
 		if (isTuiContext(ctx)) req();
 	});
 	pi.on("model_select", (_e, ctx) => {
+		if (config.usage.enabled) usageSubsystem?.onModelSelect(ctx, ctx.model);
 		if (isTuiContext(ctx)) req();
 	});
 	pi.on("session_compact", (_e, ctx) => {
@@ -1876,7 +2223,95 @@ export default function (pi: ExtensionAPI): void {
 		const mailboxRegistry = globals[MAILBOX_REGISTRY_KEY] as MailboxHostRegistry | undefined;
 		const hasImages = (e.images?.length ?? 0) > 0;
 		const interactiveText = e.source === "interactive" && e.text.trim().length > 0;
-		const isSynthetic = e.text.startsWith("/") || e.text.startsWith("!");
+
+		if (config.enabled && e.source === "interactive") {
+			pendingTargetReference = undefined;
+			const canonical = await routeCanonicalTargetInput({
+				text: e.text,
+				hasImages,
+				getCatalogue: targetCatalogue,
+				activateSsh: activateSshHost,
+				send: async (request) => {
+					const liveRegistry = sessionRegistry() ?? endpoints.registry;
+					const delivery = await (liveRegistry?.send?.({
+						...request,
+						source: "user",
+					}) ?? liveRegistry?.router?.route({
+						...request,
+						source: "user",
+					}));
+					return delivery ?? { delivered: false, error: tuiT("notice.deliveryRegistryUnavailable") };
+				},
+				notify: (message, type) => ctx.ui.notify(message, type),
+				restore: (text) => {
+					const selectedId = sessionUi.selectedId(sessionUi.mode);
+					if (selectedId) sessionUi.setDraft(selectedId, text);
+					ctx.ui.setEditorText(text);
+				},
+			});
+			if (canonical?.action === "handled") return { action: "handled" as const };
+			if (canonical?.action === "transform") {
+				pendingTargetReference = canonical.reference;
+				if (!firstUserText) firstUserText = canonical.text;
+				return { action: "transform" as const, text: canonical.text };
+			}
+		}
+
+		const isSynthetic = isLocalInputText(e.text);
+		const hashWindowRoute = config.enabled && e.source === "interactive" && !isSynthetic
+			? resolveWindowRouteInput(e.text, windowAutocompleteTargets(), selectedHashWindowTargets)
+			: undefined;
+
+		if (hashWindowRoute) {
+			if (hashWindowRoute.code !== "resolved") {
+				ctx.ui.notify(tuiT(hashWindowRoute.code === "stale"
+					? "notice.windowTargetUnavailable"
+					: "notice.windowTargetAmbiguous"), "warning");
+				ctx.ui.setEditorText(e.text);
+				return { action: "handled" as const };
+			}
+			if (!hashWindowRoute.message) {
+				ctx.ui.notify(tuiT("notice.windowMessageRequired"), "warning");
+				ctx.ui.setEditorText(e.text);
+				return { action: "handled" as const };
+			}
+			if (hashWindowRoute.target.current) {
+				selectedHashWindowTargets.delete(hashWindowRoute.token);
+				if (!firstUserText) firstUserText = hashWindowRoute.message;
+				return { action: "transform" as const, text: hashWindowRoute.message };
+			}
+			if (hasImages) {
+				ctx.ui.notify(tuiT("notice.imagePeer"), "warning");
+				ctx.ui.setEditorText(e.text);
+				return { action: "handled" as const };
+			}
+			if (!registry) {
+				ctx.ui.notify(tuiT("notice.peerDeliveryUnavailable"), "warning");
+				ctx.ui.setEditorText(e.text);
+				return { action: "handled" as const };
+			}
+			const delivery = await (registry.send?.({
+				selector: hashWindowRoute.target.routeSelector,
+				message: hashWindowRoute.message,
+				mode: e.streamingBehavior === "steer" ? "steer" : "follow_up",
+				source: "user",
+			}) ?? registry.router?.route({
+				selector: hashWindowRoute.target.routeSelector,
+				message: hashWindowRoute.message,
+				mode: e.streamingBehavior === "steer" ? "steer" : "follow_up",
+				source: "user",
+			}));
+			if (!delivery?.delivered) {
+				ctx.ui.notify(tuiT("notice.peerMessageFailed", {
+					label: hashWindowRoute.target.label,
+					message: delivery?.error ?? tuiT("notice.deliveryRegistryUnavailable"),
+				}), "error");
+				ctx.ui.setEditorText(e.text);
+			} else {
+				selectedHashWindowTargets.delete(hashWindowRoute.token);
+			}
+			return { action: "handled" as const };
+		}
 
 		if (e.source === "interactive" && !hasImages && e.text.trim() === "monitor") {
 			if (!registry?.requestWindowMode) {
@@ -1887,7 +2322,7 @@ export default function (pi: ExtensionAPI): void {
 			return { action: "handled" as const };
 		}
 
-		if (sessionUi.mode === "window" && (interactiveText || hasImages) && !isSynthetic) {
+		if (config.enabled && sessionUi.mode === "window" && (interactiveText || hasImages) && !isSynthetic) {
 			const target = selectedWindowEndpoint();
 			if (!target) {
 				ctx.ui.notify(tuiT("notice.noMonitorWindow"), "warning");
@@ -1930,6 +2365,16 @@ export default function (pi: ExtensionAPI): void {
 			} else {
 				sessionUi.setDraft(target.id, "");
 			}
+			return { action: "handled" as const };
+		}
+
+		const selectedReadOnlyAgent = sessionUi.mode === "agent" && selectedEndpoint()?.readOnly === true
+			? selectedEndpoint()
+			: undefined;
+		if (selectedReadOnlyAgent && (interactiveText || hasImages) && !isSynthetic) {
+			sessionUi.setDraft(selectedReadOnlyAgent.id, e.text);
+			ctx.ui.notify(tuiT("notice.externalAgentReadOnly", { label: selectedReadOnlyAgent.label }), "warning");
+			ctx.ui.setEditorText(e.text);
 			return { action: "handled" as const };
 		}
 
@@ -2122,15 +2567,16 @@ export default function (pi: ExtensionAPI): void {
 			: allEntries;
 		const choices = entries.map((endpoint) => {
 			const current = endpoint.id === selectedId ? tuiStatus("selected") : "";
-			const monitored = mode === "window" && snapshot.monitoredEndpointIds.includes(endpoint.id)
-				? tuiStatus("monitored")
-				: "";
 			const agentCount = mode === "window" && endpoint.agentCount !== undefined
 				? tuiT("common.agents", { count: endpoint.agentCount })
 				: "";
-			const detail = [current, tuiStatus(endpoint.status), monitored, agentCount].filter(Boolean).join(" · ");
+			const detail = [current, tuiStatus(endpoint.status), agentCount].filter(Boolean).join(" · ");
 			const sigil = mode === "window" ? "#" : "@";
-			return `${sigil}${endpoint.label}${detail ? ` · ${detail}` : ""}`;
+			const showOwner = mode === "window" || endpoint.kind === "root";
+			const label = showOwner && endpoint.registryEndpoint
+				? ownerDisplayToken(endpoint.label, endpoint.registryEndpoint.ownerId)
+				: endpoint.label;
+			return `${sigil}${label}${detail ? ` · ${detail}` : ""}`;
 		});
 		let previewAgent = false;
 		enterCapturingOverlay();
@@ -2386,6 +2832,20 @@ export default function (pi: ExtensionAPI): void {
 				zenBrowseController?.end();
 				zenNavRows = [];
 			}
+			if (changedKeys.some((key) => key.startsWith("usage."))) {
+				// Master switch: stop the poller when disabled, (re)start when enabled.
+				if (previous.usage.enabled !== nextConfig.usage.enabled) {
+					if (nextConfig.usage.enabled) void usageSubsystem?.start(ctx);
+					else usageSubsystem?.stop(ctx);
+			}
+				// footer/footer-toggle/barWidth change only the rendered string (the
+				// next render reads them fresh); pollIntervalMs change restarts the
+				// poller (0 switches to manual refresh: no timer, no footer bar).
+				if (previous.usage.pollIntervalMs !== nextConfig.usage.pollIntervalMs && nextConfig.usage.enabled) {
+					usageSubsystem?.rescheduleTimer();
+					usageSubsystem?.refresh();
+				}
+			}
 			publishUiOwnership();
 			req();
 		},
@@ -2405,33 +2865,6 @@ export default function (pi: ExtensionAPI): void {
 
 	const nativePiSettingsProvider = createNativePiSettingsProvider({
 		getThemes: () => (lastCtx?.ui.getAllThemes?.() ?? []).map((theme) => theme.name),
-	});
-
-	pi.registerShortcut(WINDOW_MONITOR_TOGGLE_KEY, {
-		description: "Toggle supervision for the selected Window Bar session",
-		async handler(ctx) {
-			if (sessionUi.mode !== "window") return;
-			const window = selectedWindowEndpoint();
-			const registry = sessionRegistry() ?? endpoints.registry;
-			if (!window || !registry?.setMonitored || isMonitorControlEndpoint(window)) {
-				ctx.ui.notify(
-					isMonitorControlEndpoint(window)
-						? tuiT("notice.selectedControl")
-						: tuiT("notice.noMonitorableWindow"),
-					"warning",
-				);
-				return;
-			}
-			const enabled = !endpoints.snapshot().monitoredEndpointIds.includes(window.id);
-			try {
-				await registry.setMonitored(window.id, enabled);
-				ctx.ui.notify(tuiT(enabled ? "notice.monitoring" : "notice.monitoringStopped", {
-					label: window.label,
-				}), "info");
-			} catch (error) {
-				ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
-			}
-		},
 	});
 
 	pi.registerShortcut(BASH_BG_OVERLAY_KEY, {
@@ -2615,6 +3048,23 @@ export default function (pi: ExtensionAPI): void {
 			await openSettings(ctx);
 		},
 	});
+
+	// /usage (command key is configurable via config.usage.commandKey; registered
+	// at session_start so a commandKey change takes effect after /reload).
+	const registerUsageCommand = (): void => {
+		const key = config.usage.commandKey || "usage";
+		pi.registerCommand(key, {
+			description: "Show quota, balance, and spend for configured usage providers",
+			handler: async (_args, ctx) => {
+				if (!config.usage.enabled) {
+					if (ctx.hasUI) ctx.ui.notify(tuiT("notice.usageDisabled"), "warning");
+					return;
+				}
+				await usageSubsystem?.openCommand(ctx);
+			},
+		});
+	};
+	registerUsageCommand();
 
 	pi.registerCommand("supervision", {
 		description: "Supervision: /supervision [events] — unified goal/monitor/advisor telemetry",
@@ -2909,7 +3359,9 @@ export default function (pi: ExtensionAPI): void {
 						settingsCursor = (settingsCursor + delta + rows.length) % rows.length;
 					} else if (matchesKey(data, Key.enter) || data === " " || decodeKittyPrintable(data) === " ") {
 						const row = rows[settingsCursor];
-						if (row.kind === "text") {
+						if (row.kind === "info") {
+							// read-only status row — nothing to apply
+						} else if (row.kind === "text") {
 							// Enter on a text row opens the editor with the stored value
 							// (not the "(rule-based)" display string) as the draft.
 							editingText = row.key;

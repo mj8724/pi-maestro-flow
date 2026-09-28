@@ -18,8 +18,9 @@ import { type ChildProcess } from "node:child_process";
 import type { Writable } from "node:stream";
 import { type AgentConfig } from "../agents/agents.ts";
 import { type ReplyTarget } from "../shared/routing.ts";
-import type { SingleResult } from "../shared/types.ts";
+import type { SingleResult, MessageProvenanceV1 } from "../shared/types.ts";
 import { type LeaseToken } from "./session-handoff.ts";
+import { ReplayEvidenceCollector } from "./recovery-protocol.ts";
 import type { RunSingleTeammateParams, RunTeammateOptions } from "./execution-infra.ts";
 export declare const attemptReclamations: WeakMap<SingleResult, Promise<unknown>>;
 export type AttemptSettlementCapability = "agent_settled" | "legacy" | "unknown";
@@ -29,8 +30,9 @@ interface AttemptRecoveryFacts {
     inFlightToolCount: number;
     /** A non-zero close before any child event, stderr, or possible side effect. */
     preActivityInfrastructureExit: boolean;
-    /** IPC or non-protocol output that may represent untracked external work. */
+    /** Exact compatibility projection of replayEvidence. */
     externalReplayRisk: boolean;
+    replayEvidence?: ReturnType<ReplayEvidenceCollector["snapshot"]>;
     /** Non-JSON stdout was attributed as assistant content (protocol violation). Optional: not all settlement paths populate it. */
     stdoutProtocolViolation?: boolean;
 }
@@ -53,8 +55,9 @@ export declare const TOOL_EXECUTION_HEARTBEAT_MS = 10000;
  */
 export declare function resolveAgentCacheRetention(env?: NodeJS.ProcessEnv): string;
 export declare function runSingleAttempt(params: RunSingleTeammateParams, agentConfig: AgentConfig, cwd: string, correlationId: string, replyTo: ReplyTarget, startTime: number, modelOverride: string | undefined, options: RunTeammateOptions): Promise<SingleResult>;
-export type RpcMessageMode = "prompt" | "steer" | "follow_up" | "abort";
-export declare function sendRpcMessage(stdin: Writable, message: string, mode?: RpcMessageMode, token?: LeaseToken): boolean;
+export type RpcMessageMode = "prompt" | "steer" | "follow_up" | "abort" | "interrupt";
+export declare function hasRpcTurnSidecar(stdin: Writable): boolean;
+export declare function sendRpcMessage(stdin: Writable, message: string, mode?: RpcMessageMode, token?: LeaseToken, provenance?: MessageProvenanceV1): boolean;
 export declare function sendChildIpcMessage(child: ChildProcess, message: Record<string, unknown>): boolean;
 export declare function dispatchChildIpcMessage(message: Record<string, unknown>, onRequest: RunTeammateOptions["onChildRequest"], onEvent: RunTeammateOptions["onChildEvent"], reply: (message: unknown) => void): "request" | "event";
 export {};

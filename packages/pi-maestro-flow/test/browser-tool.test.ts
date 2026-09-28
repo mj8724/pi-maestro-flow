@@ -5,7 +5,8 @@ import * as fs from "node:fs/promises";
 import * as http from "node:http";
 import * as path from "node:path";
 import { BrowserParams, createBrowserTool } from "../src/tools/browser-tool.ts";
-import { BrowserManager, browserRunErrorHint, compileRunCode, type BrowserManagerLike, type BrowserOpenOptions, type BrowserRunOutput, type BrowserTabInfo } from "../src/tools/browser/manager.ts";
+import { BrowserManager, browserRunErrorHint, canonicalizeBrowserOpenOptions, compileNavigationPolicy, compileRunCode, domainMatcher, observeBrowserRunApis, parseDevToolsActivePort, settleBrowserDialog, type BrowserManagerLike, type BrowserManagerStatus, type BrowserOpenOptions, type BrowserPickCaptureCallback, type BrowserPickResult, type BrowserRunOutput, type BrowserTabInfo } from "../src/tools/browser/manager.ts";
+import { PICKER_INJECT_JS, PICKER_POLL_JS, PICKER_TEARDOWN_JS } from "../src/tools/browser/picker.ts";
 import { STEALTH_INIT_JS, STEALTH_LAUNCH_ARGS } from "../src/tools/browser/stealth.ts";
 
 class FakeBrowserManager implements BrowserManagerLike {
@@ -14,11 +15,50 @@ class FakeBrowserManager implements BrowserManagerLike {
   closed: string[] = [];
   closeAllCount = 2;
   abortRun = false;
+  statusResult: BrowserManagerStatus = {
+    bridge: {
+      serverStarted: true,
+      state: "connected",
+      listeningPort: 19222,
+      authenticatedConnected: true,
+      tabCount: 3,
+      pendingPairings: [{
+        requestId: "11111111-1111-4111-8111-111111111111",
+        code: "123456",
+        expiresAt: 4_000_000_000_000,
+        generation: 7,
+        origin: "chrome-extension://test",
+      }],
+    },
+    namedTabs: [{
+      name: "docs",
+      channel: "cdp",
+      ownership: "borrowed",
+      capabilities: { page: true, cdp: true, cookies: true },
+    }],
+  };
 
   async open(options: BrowserOpenOptions): Promise<BrowserTabInfo> {
-    this.opened = options;
-    const kind = options.cdpUrl || options.attachUserProfile ? "connected" : options.visible ? "headed" : "headless";
-    return { name: options.name, kind, url: options.url ?? "about:blank", title: "Example", reused: false, viewport: { width: 1000, height: 700 } };
+    const canonical = canonicalizeBrowserOpenOptions(options);
+    this.opened = canonical;
+    const kind = canonical.channel === "extension"
+      ? "extension"
+      : canonical.channel === "managed"
+        ? canonical.visible ? "headed" : "headless"
+        : "connected";
+    return {
+      name: canonical.name,
+      kind,
+      connection: {
+        channel: canonical.channel,
+        ownership: canonical.channel === "managed" ? "owned" : "borrowed",
+        capabilities: { page: canonical.channel !== "extension", cdp: true, cookies: true },
+      },
+      url: canonical.url ?? "about:blank",
+      title: "Example",
+      reused: false,
+      viewport: { width: 1000, height: 700 },
+    };
   }
   async run(name: string, code: string, cwd: string, signal: AbortSignal | undefined, timeoutMs: number): Promise<BrowserRunOutput> {
     if (this.abortRun || signal?.aborted) {
@@ -32,6 +72,17 @@ class FakeBrowserManager implements BrowserManagerLike {
       url: "https://example.com",
     };
   }
+  pickResult: BrowserPickResult = { captures: [], status: "sent", errorCount: 0 };
+  pickCalls: Array<{ name: string; timeoutMs: number; hadCallback: boolean }> = [];
+  async pick(name: string, onCapture: BrowserPickCaptureCallback | undefined, _signal: AbortSignal | undefined, timeoutMs: number): Promise<BrowserPickResult> {
+    this.pickCalls.push({ name, timeoutMs, hadCallback: onCapture !== undefined });
+    if (onCapture && this.pickResult.captures.length > 0) onCapture(this.pickResult.captures);
+    return this.pickResult;
+  }
+  async status(): Promise<BrowserManagerStatus> { return structuredClone(this.statusResult); }
+  async pair(requestId: string, code: string) {
+    return { requestId, port: 19222, installationId: `11111111-1111-4111-8111-${code.repeat(2)}` };
+  }
   async close(name: string): Promise<boolean> { this.closed.push(name); return true; }
   async closeAll(): Promise<number> { return this.closeAllCount; }
 }
@@ -44,16 +95,48 @@ test("stealth module exports the webdriver/plugins/chrome/permissions patches an
   assert.ok(STEALTH_LAUNCH_ARGS.includes('--disable-blink-features=AutomationControlled'), 'STEALTH_LAUNCH_ARGS must disable AutomationControlled');
 });
 
-test("browser schema preserves open/run/close and full control inputs", () => {
-  assert.deepEqual((BrowserParams.properties.action as { enum: string[] }).enum, ["open", "close", "run", "guide"]);
+test("browser dialog settlement contains the stale CDP dialog race", async () => {
+  const stale = new Error("Protocol error (Page.handleJavaScriptDialog): No dialog is showing");
+  stale.name = "ProtocolError";
+  let reported: unknown;
+
+  await settleBrowserDialog({
+    accept: async () => { throw stale; },
+    dismiss: async () => undefined,
+  }, "accept", (error) => { reported = error; });
+
+  assert.equal(reported, undefined);
+});
+
+test("browser dialog settlement reports unexpected failures", async () => {
+  const failure = new Error("CDP session disconnected");
+  let reported: unknown;
+
+  await settleBrowserDialog({
+    accept: async () => undefined,
+    dismiss: async () => { throw failure; },
+  }, "dismiss", (error) => { reported = error; });
+
+  assert.equal(reported, failure);
+});
+
+test("browser schema preserves legacy actions and adds explicit status/pair surfaces", () => {
+  assert.deepEqual((BrowserParams.properties.action as { enum: string[] }).enum, ["open", "close", "run", "guide", "status", "pair", "pick"]);
   assert.deepEqual(Object.keys(BrowserParams.properties).sort(), [
-    "action", "all", "app", "code", "dialogs", "kill", "name", "timeout", "topic", "url", "viewport", "visible", "wait_until",
+    "action", "all", "app", "code", "dialogs", "kill", "name", "request_id", "timeout", "topic", "url", "viewport", "visible", "wait_until",
   ]);
   assert.equal(Check(BrowserParams, { action: "open" }), true);
   assert.equal(Check(BrowserParams, { action: "close" }), true);
   assert.equal(Check(BrowserParams, { action: "run" }), false);
   assert.equal(Check(BrowserParams, { action: "run", code: "return true;" }), true);
   assert.equal(Check(BrowserParams, { action: "run", code: "" }), false);
+  assert.equal(Check(BrowserParams, { action: "status" }), true);
+  assert.equal(Check(BrowserParams, { action: "pair" }), false);
+  assert.equal(Check(BrowserParams, { action: "pair", request_id: "request", code: "123456" }), true);
+  assert.equal(Check(BrowserParams, { action: "pair", request_id: "request", code: "wrong" }), false);
+  assert.equal(Check(BrowserParams, { action: "pick" }), true);
+  assert.equal(Check(BrowserParams, { action: "pick", name: "docs", timeout: 60 }), true);
+  assert.match((BrowserParams.properties.timeout as { description?: string }).description ?? "", /total wall-clock/i);
 });
 
 test("browser tool guidelines expose probe/snapshot/diff/monitor helpers", async () => {
@@ -82,9 +165,15 @@ test("browser tool guidelines expose probe/snapshot/diff/monitor helpers", async
   assert.match(joined, /tab\.autofillRelease\(/, "guidelines must mention tab.autofillRelease()");
   assert.match(joined, /tab\.setDownloadBehavior\(/, "guidelines must mention tab.setDownloadBehavior()");
   assert.match(joined, /tab\.cdpBatch\(/, "guidelines must mention tab.cdpBatch()");
-  // Schema is unchanged: no new top-level action or param was added.
+  assert.match(joined, /action:status/, "guidelines must identify status as the live bridge probe");
+  assert.match(joined, /pendingPairings/, "guidelines must expose pending pairing requests");
+  assert.match(joined, /action:pair/, "guidelines must expose one-time pairing approval");
+  assert.match(joined, /total wall-clock budget/, "guidelines must explain the outer timeout budget");
+  assert.match(joined, /closes the named tab/, "guidelines must explain managed timeout cleanup");
+  assert.match(joined, /never falls back|no managed-browser fallback/, "guidelines must state that extension fails closed without fallback");
+  // Channel stays nested under app; pairing adds only its explicit request id.
   assert.deepEqual(Object.keys(BrowserParams.properties).sort(), [
-    "action", "all", "app", "code", "dialogs", "kill", "name", "timeout", "topic", "url", "viewport", "visible", "wait_until",
+    "action", "all", "app", "code", "dialogs", "kill", "name", "request_id", "timeout", "topic", "url", "viewport", "visible", "wait_until",
   ]);
 });
 
@@ -97,7 +186,11 @@ test("browser tool forwards named-tab open options and returns run displays, ima
     viewport: { width: 1000, height: 700, scale: 1 }, wait_until: "domcontentloaded", dialogs: "dismiss",
   }, undefined, undefined, ctx);
   assert.equal(opened.details?.browser, "connected");
+  assert.equal(opened.details?.connection?.channel, "cdp");
+  assert.equal(opened.details?.connection?.ownership, "borrowed");
+  assert.deepEqual(opened.details?.connection?.capabilities, { page: true, cdp: true, cookies: true });
   assert.equal(manager.opened?.name, "docs");
+  assert.equal(manager.opened?.channel, "cdp");
   assert.equal(manager.opened?.waitUntil, "domcontentloaded");
 
   const run = await tool.execute("run", { action: "run", name: "docs", code: "return await tab.observe();", timeout: 5 }, undefined, undefined, ctx);
@@ -115,7 +208,10 @@ test("browser open forwards visible for a headed launch and reports the kind", a
     action: "open", name: "ui", url: "https://example.com", visible: true,
   }, undefined, undefined, ctx);
   assert.equal(manager.opened?.visible, true);
+  assert.equal(manager.opened?.channel, "managed");
   assert.equal(opened.details?.browser, "headed");
+  assert.equal(opened.details?.connection?.channel, "managed");
+  assert.equal(opened.details?.connection?.ownership, "owned");
 });
 
 test("browser open forwards attach_user_profile + user_profile_dir into the manager", async () => {
@@ -136,15 +232,160 @@ test("browser open forwards attach_user_profile + user_profile_dir into the mana
   // attachUserProfile is set, mirroring the real connectBrowser attach branch.
   assert.equal(manager.opened?.attachUserProfile, true);
   assert.equal(manager.opened?.userProfileDir, "C:/Users/me/AppData/Local/Google/Chrome/User Data");
+  assert.equal(manager.opened?.channel, "profile");
   assert.equal(opened.details?.browser, "connected");
+  assert.equal(opened.details?.connection?.channel, "profile");
 });
 
-test("browser schema accepts app.attach_user_profile / app.user_profile_dir", () => {
+test("browser schema accepts legacy profile selectors and canonical app.channel", () => {
   assert.equal(Check(BrowserParams, {
     action: "open",
     app: { attach_user_profile: true, user_profile_dir: "C:/x" },
   }), true);
   assert.equal(Check(BrowserParams, { action: "open", app: { attach_user_profile: true } }), true);
+  for (const channel of ["managed", "profile", "cdp", "extension"]) {
+    assert.equal(Check(BrowserParams, { action: "open", app: { channel } }), true, channel);
+  }
+  assert.equal(Check(BrowserParams, { action: "open", app: { channel: "connected" } }), false);
+});
+
+test("canonical browser channel inference preserves legacy routing", () => {
+  const base = { name: "main", cwd: "D:/workspace", timeoutMs: 30_000 };
+  assert.equal(canonicalizeBrowserOpenOptions(base).channel, "managed");
+  assert.equal(canonicalizeBrowserOpenOptions({ ...base, cdpUrl: "http://127.0.0.1:9222" }).channel, "cdp");
+  assert.equal(canonicalizeBrowserOpenOptions({ ...base, attachUserProfile: true, userProfileDir: "C:/profile" }).channel, "profile");
+  assert.equal(
+    canonicalizeBrowserOpenOptions({ ...base, cdpUrl: "http://127.0.0.1:9222", attachUserProfile: true, userProfileDir: "C:/profile" }).channel,
+    "profile",
+    "the historical attach_user_profile precedence must remain intact",
+  );
+  assert.equal(canonicalizeBrowserOpenOptions({ ...base, channel: "managed" }).channel, "managed");
+  assert.equal(canonicalizeBrowserOpenOptions({ ...base, channel: "extension" }).channel, "extension");
+  assert.equal(canonicalizeBrowserOpenOptions({ ...base, channel: "profile", userProfileDir: "C:/profile" }).channel, "profile");
+  assert.equal(canonicalizeBrowserOpenOptions({ ...base, channel: "cdp", cdpUrl: "http://127.0.0.1:9222" }).channel, "cdp");
+});
+
+test("browser DevToolsActivePort parsing validates port and ws path", () => {
+  assert.deepEqual(parseDevToolsActivePort("9222\n/devtools/browser/abc-def\n"), { port: 9222, wsPath: "/devtools/browser/abc-def" });
+  assert.deepEqual(parseDevToolsActivePort("  9222 \r\n/devtools/browser/x"), { port: 9222, wsPath: "/devtools/browser/x" });
+  assert.equal(parseDevToolsActivePort("9222\n"), undefined, "missing ws path");
+  assert.equal(parseDevToolsActivePort("9222\n/other/path"), undefined, "ws path must start with /devtools/browser/");
+  assert.equal(parseDevToolsActivePort("0\n/devtools/browser/x"), undefined);
+  assert.equal(parseDevToolsActivePort("65536\n/devtools/browser/x"), undefined);
+  assert.equal(parseDevToolsActivePort("notaport\n/devtools/browser/x"), undefined);
+  assert.equal(parseDevToolsActivePort(""), undefined);
+});
+
+test("browser navigation policy compiles matchers and gates http(s) hosts", () => {
+  assert.equal(compileNavigationPolicy(undefined), undefined);
+  const policy = compileNavigationPolicy({ allow: ["*.example.com", "allowed.org"], deny: ["bad.example.com"] });
+  assert.ok(policy);
+  assert.equal(policy.allowed("about:blank"), true);
+  assert.equal(policy.allowed("data:text/html,<p>x</p>"), true);
+  assert.equal(policy.allowed("blob:https://example.com/id"), true);
+  assert.equal(policy.allowed("https://example.com/path"), true, "*.example.com includes the apex");
+  assert.equal(policy.allowed("https://sub.example.com"), true);
+  assert.equal(policy.allowed("https://bad.example.com"), false, "deny wins over allow");
+  assert.equal(policy.allowed("https://allowed.org"), true);
+  assert.equal(policy.allowed("https://other.org"), false, "not in the allow list");
+  assert.equal(policy.allowed("https://notexample.com"), false, "wildcard must not overmatch");
+  assert.equal(policy.allowed("https://example.com.evil.org"), false);
+  assert.equal(policy.allowed("file:///etc/passwd"), false, "non-http(s) denied under a policy");
+  assert.equal(policy.allowed("https://user:pw@example.com"), false, "credentialed URLs denied");
+  assert.equal(policy.allowed("not a url"), false);
+  const denyOnly = compileNavigationPolicy({ deny: ["denied.com"] });
+  assert.ok(denyOnly);
+  assert.equal(denyOnly.allowed("https://denied.com"), false);
+  assert.equal(denyOnly.allowed("https://sub.denied.com"), true, "exact deny does not cover subdomains");
+  assert.equal(denyOnly.allowed("https://ok.com"), true);
+  assert.throws(() => domainMatcher("*.bad*pat"), /wildcard/);
+  assert.throws(() => domainMatcher("http://x.com"), /hostname/);
+  assert.throws(() => compileNavigationPolicy({ deny: "x.com" as never }), /array/);
+});
+
+test("browser open canonicalization validates policy and rejects it on the extension channel", () => {
+  const base = { name: "main", cwd: "D:/workspace", timeoutMs: 30_000 };
+  const ok = canonicalizeBrowserOpenOptions({ ...base, policy: { deny: ["x.com"] } });
+  assert.equal(ok.channel, "managed");
+  assert.throws(
+    () => canonicalizeBrowserOpenOptions({ ...base, channel: "extension", policy: { deny: ["x.com"] } }),
+    /app\.channel "extension" conflicts with legacy app\.policy/,
+  );
+  assert.throws(
+    () => canonicalizeBrowserOpenOptions({ ...base, policy: { allow: ["not a host!!"] } }),
+    /hostname|wildcard/,
+  );
+});
+
+test("browser schema accepts app.policy and the tool forwards it to the manager", async () => {
+  assert.equal(Check(BrowserParams, { action: "open", app: { policy: { allow: ["*.ok.com"], deny: ["bad.com"] } } }), true);
+  assert.equal(Check(BrowserParams, { action: "open", app: { policy: "nope" } }), false);
+  const manager = new FakeBrowserManager();
+  const tool = createBrowserTool(manager);
+  await tool.execute("open", { action: "open", app: { policy: { deny: ["deny.example.com"] } } }, undefined, undefined, { cwd: "D:/workspace" } as never);
+  assert.deepEqual(manager.opened?.policy, { deny: ["deny.example.com"] });
+});
+
+test("browser tool guidelines and description expose the AX/CDP-event/policy helpers", () => {
+  const tool = createBrowserTool(new FakeBrowserManager());
+  const joined = `${tool.description}\n${(tool.promptGuidelines ?? []).join("\n")}`;
+  for (const name of ["tab.axTree", "tab.clickNode", "tab.typeNode", "tab.waitForCdp", "app.policy"]) {
+    assert.ok(joined.includes(name), `tool surface must mention ${name}`);
+  }
+});
+
+test("canonical browser channel conflicts fail closed", () => {
+  const base = { name: "main", cwd: "D:/workspace", timeoutMs: 30_000 };
+  assert.throws(
+    () => canonicalizeBrowserOpenOptions({ ...base, channel: "managed", cdpUrl: "http://127.0.0.1:9222" }),
+    /app\.channel "managed" conflicts with legacy app\.cdp_url/,
+  );
+  assert.throws(
+    () => canonicalizeBrowserOpenOptions({ ...base, channel: "cdp", attachUserProfile: true, userProfileDir: "C:/profile", cdpUrl: "http://127.0.0.1:9222" }),
+    /app\.channel "cdp" conflicts with legacy app\.attach_user_profile/,
+  );
+  assert.throws(
+    () => canonicalizeBrowserOpenOptions({ ...base, channel: "profile", userProfileDir: "C:/profile", cdpUrl: "http://127.0.0.1:9222" }),
+    /app\.channel "profile" conflicts with legacy app\.cdp_url/,
+  );
+  assert.throws(() => canonicalizeBrowserOpenOptions({ ...base, channel: "profile" }), /requires app\.user_profile_dir/);
+  assert.throws(() => canonicalizeBrowserOpenOptions({ ...base, channel: "cdp" }), /requires app\.cdp_url/);
+});
+
+test("browser tool forwards an explicit canonical channel and returns structured live status", async () => {
+  const manager = new FakeBrowserManager();
+  const tool = createBrowserTool(manager);
+  const ctx = { cwd: "D:/workspace" } as never;
+  const opened = await tool.execute("open", {
+    action: "open",
+    app: { channel: "cdp", cdp_url: "http://127.0.0.1:9222" },
+  }, undefined, undefined, ctx);
+  assert.equal(manager.opened?.channel, "cdp");
+  assert.equal(opened.details?.browser, "connected", "the legacy browser projection must remain available");
+  assert.equal(opened.details?.connection?.channel, "cdp");
+  const status = await tool.execute("status", { action: "status" }, undefined, undefined, ctx);
+  assert.equal(status.details?.action, "status");
+  assert.deepEqual(status.details?.status, manager.statusResult);
+  assert.equal(status.details?.status?.bridge.serverStarted, true);
+  assert.equal(status.details?.status?.bridge.authenticatedConnected, true);
+  assert.equal(status.details?.status?.bridge.tabCount, 3);
+  assert.equal(status.details?.status?.bridge.pendingPairings[0]?.code, "123456");
+  assert.deepEqual(status.details?.status?.namedTabs[0], {
+    name: "docs",
+    channel: "cdp",
+    ownership: "borrowed",
+    capabilities: { page: true, cdp: true, cookies: true },
+  });
+  assert.match(status.details?.result ?? "", /Browser status \(live\)/);
+
+  const paired = await tool.execute("pair", {
+    action: "pair",
+    request_id: "11111111-1111-4111-8111-111111111111",
+    code: "123456",
+  }, undefined, undefined, ctx);
+  assert.equal(paired.details?.action, "pair");
+  assert.equal(paired.details?.pairingApproval?.requestId, "11111111-1111-4111-8111-111111111111");
+  assert.match(paired.details?.result ?? "", /store the credentials and reconnect/i);
 });
 
 test("browser guide returns registry index; topic loads one document", async () => {
@@ -170,6 +411,10 @@ test("browser guide returns registry index; topic loads one document", async () 
   assert.match(coreText, /evalInFrame/, "core SOP must mention evalInFrame");
   assert.match(coreText, /cdpClick/, "core SOP must mention cdpClick");
   assert.match(coreText, /attach_user_profile/, "core SOP must mention attach_user_profile");
+  const antipatterns = await tool.execute("guide", { action: "guide", topic: "automation-antipatterns" }, undefined, undefined, ctx);
+  const antipatternText = antipatterns.content.filter((item) => item.type === "text").map((item) => "text" in item ? item.text : "").join("\n");
+  assert.match(antipatternText, /total wall-clock budget/i, "automation SOP must explain the outer timeout budget");
+  assert.match(antipatternText, /empty named-tab status.*expected cleanup/i, "automation SOP must explain managed timeout cleanup");
   // Unknown topic -> error listing available ids
   await assert.rejects(
     () => tool.execute("guide", { action: "guide", topic: "nope" }, undefined, undefined, ctx),
@@ -224,9 +469,49 @@ test("browser run error hints explain evaluate callback scoping", () => {
   assert.equal(browserRunErrorHint(plain), plain);
 });
 
+test("browser run error hints explain timeout budgeting and managed-tab cleanup", () => {
+  const timeout = browserRunErrorHint(new Error("Browser operation timed out after 300000ms.")) as Error;
+  assert.match(timeout.message, /total wall-clock budget/);
+  assert.match(timeout.message, /split long serial cases/);
+  assert.match(timeout.message, /stable semantic state/);
+  assert.match(timeout.message, /close the named tab/);
+  assert.match(timeout.message, /reopen it before retrying/);
+});
+
 test("compileRunCode surfaces ReferenceError with the undefined name", async () => {
   const execute = compileRunCode("return missingClicked;");
   await assert.rejects(() => execute(undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined), /missingClicked is not defined/);
+});
+
+test("browser run API contains floating method rejections without swallowing awaited failures", async () => {
+  const reports: Array<{ operation: string; message: string }> = [];
+  const page = {
+    value: "ok",
+    read() { return Promise.resolve(this.value); },
+    fail(message: string) { return Promise.reject(new Error(message)); },
+  };
+  const browser = { pages() { return Promise.resolve([]); } };
+  const tab = {
+    page,
+    cookies: { fail(message: string) { return Promise.reject(new Error(message)); } },
+  };
+  const observed = observeBrowserRunApis("test", page, browser, tab, (operation, error) => {
+    reports.push({ operation, message: error instanceof Error ? error.message : String(error) });
+  });
+
+  assert.equal(observed.tab.page, observed.page);
+  assert.equal(await observed.page.read(), "ok", "method this binding and awaited resolution must stay intact");
+  void observed.page.fail("floating-page");
+  void observed.tab.cookies.fail("floating-cookie");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(reports, [
+    { operation: "page.fail", message: "floating-page" },
+    { operation: "tab.cookies.fail", message: "floating-cookie" },
+  ]);
+
+  await assert.rejects(observed.page.fail("awaited"), /awaited/, "awaited failures must still reject normally");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(reports.length, 2, "an awaited rejection must not be reported as floating");
 });
 
 test("browser temporary screenshots use exclusive owner-only creation", async () => {
@@ -247,6 +532,11 @@ test("browser manager drives a real local Chromium tab when an executable is ava
   try {
     const opened = await Promise.all([manager.open(openOptions), manager.open(openOptions)]);
     assert.deepEqual(opened.map((item) => item.reused).sort(), [false, true]);
+    assert.deepEqual(opened.map((item) => item.kind), ["headless", "headless"], "managed browser remains headless by default");
+    assert.deepEqual(opened.map((item) => item.connection), [
+      { channel: "managed", ownership: "owned", capabilities: { page: true, cdp: true, cookies: true } },
+      { channel: "managed", ownership: "owned", capabilities: { page: true, cdp: true, cookies: true } },
+    ]);
   } catch (error) {
     if (error instanceof Error && /No Chromium browser found/.test(error.message)) {
       t.skip("No local Chromium executable is available.");
@@ -266,6 +556,10 @@ test("browser manager drives a real local Chromium tab when an executable is ava
     `, process.cwd(), undefined, 15_000);
     assert.equal((output.returnValue as { value: string }).value, "Ada");
     assert.equal(output.screenshots.length, 1);
+    await assert.rejects(
+      manager.run("live", "display('x'.repeat(128)); return true;", process.cwd(), undefined, 15_000, 64),
+      /Browser output exceeds 64 UTF-8 bytes/,
+    );
     const collision = await manager.run("live", `
       const wait = "w"; const page = "p"; const assert = "a"; const display = "d";
       const print = "pr"; const signal = "s"; const console = "c"; const browser = "b";
@@ -491,10 +785,126 @@ test("browser manager scopes request interception listeners to one run", async (
     const second = await manager.run("interception", `
       await page.setRequestInterception(false);
       await page.goto(${JSON.stringify(`${baseUrl}normal`)});
-      await page.waitForNetworkIdle({ idleTime: 50, timeout: 2_000 });
       return { title: await page.title(), requestListeners: page.listenerCount("request") };
     `, process.cwd(), undefined, 15_000);
     assert.deepEqual(second.returnValue, { title: "Interception", requestListeners: firstResult.baseline });
+  } finally {
+    await manager.closeAll();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("browser AX helpers, CDP event wait, output spill, and navigation policy on a real Chromium", async (t) => {
+  // Serve a real http page so the framenavigated guard sees a committed navigation.
+  const server = http.createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "text/html" });
+    response.end("<!doctype html><title>Denied Host</title>");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const deniedUrl = `http://127.0.0.1:${address.port}/denied`;
+  const manager = new BrowserManager();
+  try {
+    try {
+      await manager.open({
+        name: "ax",
+        cwd: process.cwd(),
+        url: "data:text/html," + encodeURIComponent("<title>AX</title><input id='name' value='old'><button id='btn' onclick='this.dataset.hit=\"1\"'>Go</button>"),
+        timeoutMs: 15_000,
+      });
+    } catch (error) {
+      if (error instanceof Error && /No Chromium browser found/.test(error.message)) {
+        t.skip("No local Chromium executable is available.");
+        return;
+      }
+      throw error;
+    }
+    const axOut = await manager.run("ax", `
+      const tree = await tab.axTree();
+      const input = tree.nodes.find(n => n.role === 'textbox');
+      const button = tree.nodes.find(n => n.role === 'button' && /Go/.test(n.name));
+      assert(input, 'textbox node missing in axTree');
+      assert(button, 'button node missing in axTree');
+      await tab.typeNode(input.id, 'Hello 世界', { replace: true });
+      await tab.clickNode(button.id);
+      const value = await tab.evaluate(() => document.getElementById('name').value);
+      const hit = await tab.evaluate(() => document.getElementById('btn').dataset.hit);
+      // One-shot CDP event waiter: subscribe BEFORE the triggering action.
+      await tab.cdp('Page.enable');
+      const nav = tab.waitForCdp('Page.loadEventFired', { timeout: 10000 });
+      await tab.goto('data:text/html,<title>After</title>');
+      await nav;
+      return { value, hit, nodeCount: tree.nodes.length, title: await page.title() };
+    `, process.cwd(), undefined, 20_000);
+    const ax = axOut.returnValue as { value: string; hit: string; nodeCount: number; title: string };
+    assert.equal(ax.value, "Hello 世界", "typeNode(replace:true) must overwrite the input value via the CDP input pipeline");
+    assert.equal(ax.hit, "1", "clickNode must dispatch a real click at the node's box-model centroid");
+    assert.ok(ax.nodeCount > 0, "axTree must return nodes");
+    assert.equal(ax.title, "After", "waitForCdp must resolve on the awaited event and navigation must complete");
+    // Timeout path of the waiter.
+    await assert.rejects(
+      manager.run("ax", "await tab.waitForCdp('Page.neverFiredEvent', { timeout: 200 });", process.cwd(), undefined, 15_000),
+      /CDP event Page\.neverFiredEvent exceeded 200 ms/,
+    );
+    await manager.close("ax");
+
+    // Navigation policy: denied goto throws pre-flight; a committed denied
+    // navigation (link click) is bounced to about:blank and reported.
+    await manager.open({
+      name: "pol",
+      cwd: process.cwd(),
+      url: "data:text/html,<title>Pol</title>",
+      timeoutMs: 15_000,
+      policy: { deny: ["127.0.0.1"] },
+    });
+    try {
+      await assert.rejects(
+        manager.run("pol", `await tab.goto(${JSON.stringify(deniedUrl)});`, process.cwd(), undefined, 15_000),
+        /Browser navigation blocked by domain policy/,
+      );
+      const allowed = await manager.run("pol", "await tab.goto('data:text/html,<title>Allowed</title>'); return page.url();", process.cwd(), undefined, 15_000);
+      assert.ok(String(allowed.returnValue).startsWith("data:"), "data: navigations stay allowed under a deny-only policy");
+      const clicked = await manager.run("pol", `
+        await tab.evaluate((href) => { const a = document.createElement('a'); a.href = href; a.textContent = 'x'; document.body.appendChild(a); a.click(); }, ${JSON.stringify(deniedUrl)});
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline && page.url() !== 'about:blank') await new Promise(r => setTimeout(r, 100));
+        return page.url();
+      `, process.cwd(), undefined, 15_000);
+      assert.equal(clicked.returnValue, "about:blank", "denied in-page navigation must bounce to about:blank");
+      assert.ok(
+        clicked.displays.some((item) => item.type === "text" && item.text.includes("[policy] blocked")),
+        "run output must surface the policy violation",
+      );
+      // Re-opening without policy clears the guard.
+      await manager.open({ name: "pol", cwd: process.cwd(), timeoutMs: 15_000 });
+      const cleared = await manager.run("pol", `await tab.goto(${JSON.stringify(deniedUrl)}); return page.url();`, process.cwd(), undefined, 15_000);
+      assert.ok(String(cleared.returnValue).startsWith("http://127.0.0.1:"), "re-open without policy must clear the guard");
+    } finally {
+      await manager.close("pol");
+    }
+
+    // Output overflow preserves captured text to a spill file.
+    await manager.open({ name: "spill", cwd: process.cwd(), url: "data:text/html,<title>Spill</title>", timeoutMs: 15_000 });
+    try {
+      let spillPath = "";
+      await assert.rejects(
+        manager.run("spill", "print('x'.repeat(512)); return true;", process.cwd(), undefined, 15_000, 128),
+        (error: unknown) => {
+          assert.ok(error instanceof Error);
+          const match = /Captured output \(pre-limit\): (.+)$/.exec(error.message);
+          assert.ok(match, `overflow error must carry the spill file path: ${error.message}`);
+          spillPath = match[1]!.trim();
+          return true;
+        },
+      );
+      const spilled = await fs.readFile(spillPath, "utf8");
+      assert.ok(spilled.includes("x".repeat(64)), "spill file must contain the captured pre-limit output");
+      await fs.rm(spillPath, { force: true });
+    } finally {
+      await manager.close("spill");
+    }
   } finally {
     await manager.closeAll();
     server.closeAllConnections();
@@ -618,4 +1028,63 @@ test("browser run wrapper exposes every helper when the user does not shadow it"
   assert.equal(waited, true);
   assert.deepEqual(displays, ["P", "hello t"]);
   assert.equal(returnValue, "no-signal");
+});
+
+test("browser pick pastes captures into the user editor and reports status", async () => {
+  const manager = new FakeBrowserManager();
+  manager.pickResult = {
+    status: "sent",
+    errorCount: 2,
+    captures: [
+      { kind: "element", tagName: "button", id: "save", selector: "body > div > button", outerHtml: "<button id=\"save\">Save</button>", text: "Save", reactComponentName: "SaveButton", vueComponentName: null, filePath: "src/Save.tsx", line: 42 },
+      { kind: "console", errors: ["TypeError: boom"] },
+    ],
+  };
+  const tool = createBrowserTool(manager);
+  const pasted: string[] = [];
+  const ctx = { cwd: "D:/workspace", ui: { pasteToEditor: (text: string) => pasted.push(text) } } as never;
+  const result = await tool.execute("pick", { action: "pick", name: "docs", timeout: 60 }, undefined, undefined, ctx);
+  assert.equal(manager.pickCalls.length, 1);
+  assert.equal(manager.pickCalls[0].name, "docs");
+  assert.equal(manager.pickCalls[0].hadCallback, true, "pick must receive an onCapture callback when an editor exists");
+  assert.equal(pasted.length, 1, "one paste per drained batch");
+  assert.match(pasted[0], /\[Browser capture #1: <button> <SaveButton \/> src\/Save\.tsx:42\]/);
+  assert.match(pasted[0], /<button id="save">Save<\/button>/);
+  assert.match(pasted[0], /\[Browser console errors \(1\)\]\nTypeError: boom/);
+  assert.equal(result.details?.action, "pick");
+  assert.equal(result.details?.pick?.status, "sent");
+  assert.match(result.details?.result ?? "", /pasted into the user's input box/);
+});
+
+test("browser pick without an editor returns captures inline instead of pasting", async () => {
+  const manager = new FakeBrowserManager();
+  manager.pickResult = {
+    status: "escape",
+    errorCount: 0,
+    captures: [
+      { kind: "element", tagName: "div", id: null, selector: "body > div", outerHtml: "<div>x</div>", text: "x", reactComponentName: null, vueComponentName: "Panel", filePath: null, line: null },
+    ],
+  };
+  const tool = createBrowserTool(manager);
+  const ctx = { cwd: "D:/workspace" } as never;
+  const result = await tool.execute("pick", { action: "pick" }, undefined, undefined, ctx);
+  assert.equal(manager.pickCalls[0].hadCallback, false, "no editor means no onCapture callback");
+  const text = result.details?.result ?? "";
+  assert.match(text, /status: escape/);
+  assert.match(text, /returned inline/);
+  assert.match(text, /\[Browser capture #1: <div> <Panel \/>\]/);
+});
+
+test("browser picker scripts parse as valid JavaScript", () => {
+  for (const [name, source] of [["PICKER_INJECT_JS", PICKER_INJECT_JS], ["PICKER_POLL_JS", PICKER_POLL_JS], ["PICKER_TEARDOWN_JS", PICKER_TEARDOWN_JS]] as const) {
+    assert.doesNotThrow(() => new Function(source), `${name} must parse`);
+  }
+  // The poll must not drain the live console.error buffer — that belongs to the
+  // in-page Send errors button.
+  assert.doesNotMatch(PICKER_POLL_JS, /errors\.splice/);
+  assert.match(PICKER_INJECT_JS, /__piElementPick/);
+  assert.match(PICKER_INJECT_JS, /__reactFiber\$|__reactInternalInstance\$/);
+  assert.match(PICKER_INJECT_JS, /_debugSource|__source|_debugStack/);
+  assert.match(PICKER_INJECT_JS, /__vueParentComponent/);
+  assert.match(PICKER_INJECT_JS, /console\.error/);
 });

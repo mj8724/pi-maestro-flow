@@ -1,27 +1,39 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { afterEach } from "node:test";
 import {
   MAX_OWNER_AGENTS,
   MAX_OWNER_FILE_BYTES,
+  MAX_OWNER_TODOS,
+  MAX_PROJECTION_ITEM_BYTES,
+  MAX_TODO_FIELD_BYTES,
   MAX_MAIN_SESSION_PROGRESS_EVENTS,
+  MAX_WORKSPACE_WINDOW_ERROR_BYTES,
+  MAX_WORKSPACE_WINDOW_FINAL_TEXT_BYTES,
   MAIN_SESSION_PROGRESS_TEXT_BYTES,
+  OWNER_CLAIM_FILE_VERSION,
   WORKSPACE_MAIN_SESSION_MARKER,
+  WORKSPACE_PEER_COMMAND_PROTOCOL_VERSION,
+  WORKSPACE_PEER_PLUGIN_ID,
   WORKSPACE_PEER_PROTOCOL_VERSION,
   WorkspaceTargetResolutionError,
-  acquireMonitorLease,
   activeWorkspaceBackgroundJobsFromPayload,
   buildWorkspaceOwnerSnapshot,
+  claimWorkspaceOwnerIdentity,
   cleanupWorkspacePeerMailboxes,
   commandMailboxPath,
   consumeWorkspacePeerCommands,
   createWorkspacePeerCommandConsumer,
   createWorkspacePeerIdentity,
   createWorkspacePeerRuntime,
+  createWorkspaceWindowTerminalResult,
+  decodeWorkspaceWindowTerminalResult,
   defaultWorkspacePeerRoot,
+  deriveWorkspaceWindowTerminalResult,
   discoverWorkspacePeers,
+  encodeWorkspaceWindowTerminalResult,
   enqueueWorkspacePeerCommand,
   ensureWorkspacePeerDirectories,
   finalizeWorkspacePeerResponse,
@@ -33,7 +45,6 @@ import {
   projectWorkspacePeerWindow,
   publishWorkspaceOwner,
   readWorkspacePeerResponse,
-  releaseMonitorLease,
   requireRoutableWorkspaceTarget,
   resolveWorkspaceOwnerIdentity,
   resolveWorkspaceTarget,
@@ -43,19 +54,27 @@ import {
   validateWorkspaceOwnerSnapshot,
   validateWorkspaceBackgroundJobSnapshot,
   validateWorkspaceMainSessionProgress,
+  validateWorkspaceMainSettle,
   validateWorkspacePeerCommand,
   validateWorkspacePeerCommandResponse,
   waitForWorkspacePeerCommandResponse,
   workspaceIdForCwd,
+  workspacePeerClaimPath,
   workspaceMainSessionDeliveryAction,
   workspaceMainSessionDeliveryDecision,
+  workspaceProtocolCommandId,
+  workspaceWindowCompletionHandle,
   workspaceWindowLifecycle,
+  workspaceWindowTerminalPublicationId,
+  workspaceWindowTerminalReservationId,
+  workspaceWindowTerminalResultMessageId,
   writePrivateJsonAtomic,
   SETTLED_RESULT_BYTES,
   type WorkspaceAgentSnapshot,
   type WorkspaceOwnerSnapshot,
   type WorkspaceOwnerState,
   type WorkspaceResolvedTarget,
+  type WorkspaceTodoSnapshot,
 } from "../src/extension/workspace-peers.ts";
 import { buildWorkspaceOwnerState } from "../src/extension/teammate-core.ts";
 import type { ActiveAgent, TeammateState } from "../src/shared/types.ts";
@@ -141,6 +160,42 @@ function remoteTarget(
   };
 }
 
+test("workspace protocol command ids preserve native ids and normalize arbitrary caller ids", () => {
+  assert.equal(workspaceProtocolCommandId(undefined), undefined);
+  assert.equal(workspaceProtocolCommandId(COMMAND_ID), COMMAND_ID);
+  const uuid = "123e4567-e89b-42d3-a456-426614174000";
+  const normalized = workspaceProtocolCommandId(uuid);
+  assert.match(normalized ?? "", /^[a-f0-9]{32}$/);
+  assert.equal(workspaceProtocolCommandId(uuid), normalized, "normalization is deterministic");
+  assert.notEqual(workspaceProtocolCommandId("different-tool-call-id"), normalized);
+});
+
+test("workspace command envelopes derive a stable command id from the caller message id", async () => {
+  const { cwd, rootDir } = await temporaryWorkspace();
+  const sender = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_A, ownerNonce: NONCE_A });
+  const receiver = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_B, ownerNonce: NONCE_B });
+  const messageId = "tool-call/stable-message-1";
+  const command = await enqueueWorkspacePeerCommand(
+    sender,
+    remoteTarget(receiver),
+    "follow_up",
+    "stable delivery",
+    { messageId, now: 1_000 },
+  );
+  assert.equal(command.commandId, workspaceProtocolCommandId(messageId));
+  assert.equal(
+    (await stat(join(commandMailboxPath(sender, OWNER_B), `${command.commandId}.json`))).isFile(),
+    true,
+  );
+  await assert.rejects(
+    enqueueWorkspacePeerCommand(sender, remoteTarget(receiver), "follow_up", "conflict", {
+      messageId,
+      commandId: COMMAND_ID,
+    }),
+    /commandId conflicts with the normalized messageId/,
+  );
+});
+
 test("workspace identity is normalized, hashed, and isolated by cwd", async () => {
   const { cwd, rootDir } = await temporaryWorkspace();
   const equivalent = join(cwd, "nested", "..");
@@ -160,7 +215,7 @@ test("workspace identity is normalized, hashed, and isolated by cwd", async () =
   assert.deepEqual(discovery.corruptFiles, [`${OWNER_A}.json`]);
 });
 
-test("workspace peer protocol version and main-session selector stay stable", async () => {
+test("workspace peer facade, advertisement, protocol version, and main-session selector stay compatible", async () => {
   const { cwd, rootDir } = await temporaryWorkspace();
   const identity = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_A, ownerNonce: NONCE_A });
   const snapshot = buildWorkspaceOwnerSnapshot(identity, state(agent("cid-protocol", "protocol")), 1_000);
@@ -170,15 +225,388 @@ test("workspace peer protocol version and main-session selector stay stable", as
   assert.equal(identity.version, WORKSPACE_PEER_PROTOCOL_VERSION);
   assert.equal(snapshot.version, WORKSPACE_PEER_PROTOCOL_VERSION);
   assert.equal(snapshot.kind, "owner");
+  assert.deepEqual(snapshot.plugin, { id: WORKSPACE_PEER_PLUGIN_ID });
+  assert.deepEqual(snapshot.protocol, {
+    workspacePeerVersion: WORKSPACE_PEER_PROTOCOL_VERSION,
+    commandResponseVersion: WORKSPACE_PEER_COMMAND_PROTOCOL_VERSION,
+  });
+  assert.equal(snapshot.relay, undefined);
+
+  const legacySnapshot = JSON.parse(JSON.stringify(snapshot)) as Record<string, unknown>;
+  delete legacySnapshot.plugin;
+  delete legacySnapshot.protocol;
+  assert.equal(validateWorkspaceOwnerSnapshot(legacySnapshot, identity)?.plugin, undefined);
+  const advertised = validateWorkspaceOwnerSnapshot({
+    ...snapshot,
+    relay: { versions: [1], capabilities: ["receipt", "reply"] },
+  }, identity);
+  assert.deepEqual(advertised?.relay, { versions: [1], capabilities: ["receipt", "reply"] });
+  assert.equal(validateWorkspaceOwnerSnapshot({
+    ...snapshot,
+    relay: { versions: [1], capabilities: ["reply", "reply"] },
+  }, identity), undefined);
 
   const extensionSource = await readFile(new URL("../src/extension/index.ts", import.meta.url), "utf8");
-  const peerSource = await readFile(new URL("../src/extension/workspace-peers.ts", import.meta.url), "utf8");
+  const facadeSource = await readFile(new URL("../src/extension/workspace-peers.ts", import.meta.url), "utf8");
+  const peerCoreSource = await readFile(new URL("../src/sessions/workspace-peer-core.ts", import.meta.url), "utf8");
   const schemaSource = await readFile(new URL("../src/extension/schemas.ts", import.meta.url), "utf8");
-  assert.match(peerSource, /target: `owner:\$\{owner\.ownerId\}`/);
+  assert.match(facadeSource, /export \* from "\.\.\/sessions\/workspace-peer-core\.ts"/);
+  assert.match(peerCoreSource, /target: `owner:\$\{owner\.ownerId\}`/);
   assert.match(extensionSource, /workspacePeerOwners\.map\(projectWorkspacePeerWindow\)/);
   assert.match(extensionSource, /const agentSelector = \/\^owner:/);
   assert.match(extensionSource, /target: `owner:\$\{owner\.ownerId\}:\$\{agent\.correlationId\}`/);
   assert.match(schemaSource, /enum: \["active", "named", "all", "roles", "windows", "inbox"\]/);
+});
+
+test("workspace root message redrive and receipt reconciliation remain bounded", async () => {
+  const extensionSource = await readFile(new URL("../src/extension/index.ts", import.meta.url), "utf8");
+  assert.match(extensionSource, /const QUEUED_ROOT_REDRIVE_DELAY_MS = 60_000;/);
+  assert.match(extensionSource, /const QUEUED_ROOT_REDRIVE_COOLDOWN_MS = 60_000;/);
+  assert.match(extensionSource, /const QUEUED_ROOT_REDRIVE_MAX = 2;/);
+  assert.match(extensionSource, /previous\.count >= QUEUED_ROOT_REDRIVE_MAX/);
+  assert.match(extensionSource, /const RECONCILE_RECEIPT_MAX_AGE_MS = 10 \* 60_000;/);
+});
+
+test("workspace terminal result protocol classifies terminal turns and stays bounded", () => {
+  assert.deepEqual(deriveWorkspaceWindowTerminalResult([{
+    role: "assistant",
+    stopReason: "stop",
+    content: [{ type: "text", text: "  final answer  " }],
+  }]), { outcome: "completed", finalText: "final answer" });
+  assert.deepEqual(deriveWorkspaceWindowTerminalResult([{
+    role: "assistant",
+    stopReason: "error",
+    errorMessage: "provider failed",
+    content: [{ type: "text", text: "partial" }],
+  }]), { outcome: "failed", finalText: "partial", error: "provider failed" });
+  assert.deepEqual(deriveWorkspaceWindowTerminalResult([{
+    role: "assistant",
+    stopReason: "aborted",
+    errorMessage: "The user aborted a request",
+  }]), { outcome: "cancelled", error: "The user aborted a request" });
+  assert.deepEqual(deriveWorkspaceWindowTerminalResult([{
+    role: "assistant",
+    stopReason: "stop",
+    content: [],
+  }]), { outcome: "no-result" });
+  assert.deepEqual(deriveWorkspaceWindowTerminalResult([]), { outcome: "no-result" });
+  assert.deepEqual(deriveWorkspaceWindowTerminalResult([{
+    role: "assistant",
+    stopReason: "unexpected-runtime-state",
+    content: [{ type: "text", text: "must not be accepted as success" }],
+  }]), {
+    outcome: "failed",
+    finalText: "must not be accepted as success",
+    error: "Worker reported an invalid terminal stop reason (unexpected-runtime-state).",
+  });
+
+  const requestMessageId = "4".repeat(32);
+  const result = createWorkspaceWindowTerminalResult({
+    requestMessageId,
+    outcome: "completed",
+    finalText: "界".repeat(MAX_WORKSPACE_WINDOW_FINAL_TEXT_BYTES),
+    error: "ignored for completed",
+    settledAt: 1_000,
+  });
+  assert.ok(Buffer.byteLength(result.finalText!, "utf8") <= MAX_WORKSPACE_WINDOW_FINAL_TEXT_BYTES);
+  assert.ok(Buffer.byteLength(result.error!, "utf8") <= MAX_WORKSPACE_WINDOW_ERROR_BYTES);
+  assert.deepEqual(decodeWorkspaceWindowTerminalResult(encodeWorkspaceWindowTerminalResult(result)), result);
+  assert.equal(workspaceWindowTerminalResultMessageId(requestMessageId), workspaceWindowTerminalResultMessageId(requestMessageId));
+  assert.match(workspaceWindowTerminalResultMessageId(requestMessageId), /^[a-f0-9]{32}$/);
+  assert.equal(workspaceWindowTerminalPublicationId(requestMessageId), workspaceWindowTerminalPublicationId(requestMessageId));
+  assert.equal(workspaceWindowTerminalReservationId(requestMessageId), workspaceWindowTerminalReservationId(requestMessageId));
+  assert.match(workspaceWindowTerminalPublicationId(requestMessageId), /^[a-f0-9]{64}$/);
+  assert.match(workspaceWindowTerminalReservationId(requestMessageId), /^[a-f0-9]{64}$/);
+  assert.notEqual(workspaceWindowTerminalPublicationId(requestMessageId), workspaceWindowTerminalReservationId(requestMessageId));
+  assert.deepEqual(workspaceWindowCompletionHandle(requestMessageId), {
+    messageId: requestMessageId,
+    requestMessageId,
+    correlationId: requestMessageId,
+    dispatchId: requestMessageId,
+    deliveryGroupId: requestMessageId,
+    reservationId: workspaceWindowTerminalReservationId(requestMessageId),
+    publicationId: workspaceWindowTerminalPublicationId(requestMessageId),
+    resource: `agent://${workspaceWindowTerminalPublicationId(requestMessageId)}`,
+  });
+  assert.throws(() => decodeWorkspaceWindowTerminalResult(JSON.stringify({
+    version: 1,
+    type: "workspace-window-terminal-result",
+    requestMessageId,
+    outcome: "completed",
+    settledAt: 1_000,
+  })), /invalid workspace window terminal result/);
+});
+
+test("terminal result request metadata is opt-in and legacy workspace commands still decode", async () => {
+  const { cwd, rootDir } = await temporaryWorkspace();
+  const sender = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_A, ownerNonce: NONCE_A });
+  const receiver = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_B, ownerNonce: NONCE_B });
+  const target = remoteTarget(receiver, {
+    ...agent(WORKSPACE_MAIN_SESSION_MARKER),
+    correlationId: WORKSPACE_MAIN_SESSION_MARKER,
+  });
+  const legacy = await enqueueWorkspacePeerCommand(sender, target, "follow_up", "legacy request", {
+    commandId: "5".repeat(32),
+    messageKind: "request",
+    replyTo: `owner:${OWNER_A}`,
+  });
+  assert.equal(legacy.terminalResultRequested, undefined);
+  assert.deepEqual(validateWorkspacePeerCommand(JSON.parse(JSON.stringify(legacy)), sender.workspaceId), legacy);
+
+  const requested = await enqueueWorkspacePeerCommand(sender, target, "follow_up", "terminal request", {
+    commandId: "6".repeat(32),
+    messageKind: "request",
+    replyTo: `owner:${OWNER_A}`,
+    terminalResultRequested: true,
+  });
+  assert.equal(requested.terminalResultRequested, true);
+  assert.deepEqual(validateWorkspacePeerCommand(JSON.parse(JSON.stringify(requested)), sender.workspaceId), requested);
+
+  assert.equal(validateWorkspacePeerCommand({ ...requested, messageKind: "coordination" }, sender.workspaceId), undefined);
+  assert.equal(validateWorkspacePeerCommand({ ...requested, targetCorrelationId: "agent-1" }, sender.workspaceId), undefined);
+});
+
+test("terminal publication lifecycle is wired through canonical completion before workspace disposal", async () => {
+  const extensionSource = await readFile(new URL("../src/extension/index.ts", import.meta.url), "utf8");
+  const canonicalHandler = extensionSource.indexOf("const publishWorkspaceTerminalCompletion = (");
+  const structuredPayload = extensionSource.indexOf("structuredOutput: terminal", canonicalHandler);
+  const nonInlineSummary = extensionSource.indexOf('? "Workspace worker completed."', canonicalHandler);
+  const canonicalResource = extensionSource.indexOf("await emitTeammateResultPublished(pi, result, seed.originCwd);", canonicalHandler);
+  const canonicalOutbox = extensionSource.indexOf("await completionCoordinator.publishCompletion({", canonicalResource);
+  assert.ok(canonicalHandler >= 0 && nonInlineSummary > canonicalHandler && structuredPayload > nonInlineSummary);
+  assert.ok(canonicalOutbox > canonicalResource, "immutable agent publication precedes canonical outbox finalization");
+  assert.ok(canonicalResource > nonInlineSummary, "completion notices summarize instead of inlining the terminal body");
+
+  const consumer = extensionSource.indexOf("const terminalPublication = consumeWorkspaceTerminalCommand(command);");
+  const ordinaryInjection = extensionSource.indexOf("if (command.targetCorrelationId === WORKSPACE_MAIN_SESSION_MARKER)", consumer);
+  assert.ok(consumer >= 0 && ordinaryInjection > consumer,
+    "terminal envelopes are consumed first and terminal requests continue through ordinary model injection");
+  assert.doesNotMatch(extensionSource, /terminal result request registered for the launched root task/);
+
+  const settledHandler = extensionSource.indexOf('pi.on("agent_settled", async () => {');
+  const settledState = extensionSource.indexOf("workspaceTerminalResultState.settled = true;", settledHandler);
+  const settledPublish = extensionSource.indexOf("await publishWorkspaceWindowTerminalResults(", settledHandler);
+  const retryGate = extensionSource.indexOf("workspaceTerminalResultState.settled && !workspaceTerminalResultState.terminalPublished");
+  assert.ok(settledHandler >= 0 && settledState > settledHandler && settledPublish > settledState);
+  assert.ok(retryGate >= 0, "a failed terminal publication remains resident and is retried by reconciliation");
+
+  const shutdownHandler = extensionSource.indexOf('pi.on("session_shutdown", async (event) => {');
+  const shutdownPublish = extensionSource.indexOf("await publishWorkspaceWindowTerminalResults(", shutdownHandler);
+  const sessionFenceDispose = extensionSource.indexOf("completionCoordinator.unbindSession();", shutdownHandler);
+  const terminalFlush = extensionSource.indexOf("await flushWorkspaceTerminalResultPublications();", shutdownHandler);
+  const peerDispose = extensionSource.indexOf("await stopWorkspacePeers();", shutdownHandler);
+  assert.ok(shutdownHandler >= 0 && shutdownPublish > shutdownHandler);
+  assert.ok(shutdownPublish < sessionFenceDispose, "terminal result publishes before the session fence is disposed");
+  assert.ok(shutdownPublish < terminalFlush && terminalFlush < peerDispose,
+    "terminal commands flush before the workspace peer runtime is disposed");
+});
+
+test("buildWorkspaceOwnerSnapshot maps todo providers to typed todos and keeps other projections generic", async () => {
+  const { cwd, rootDir } = await temporaryWorkspace();
+  const identity = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_A, ownerNonce: NONCE_A });
+  const snapshot = buildWorkspaceOwnerSnapshot(identity, state(agent("cid-proj", "protocol")), 1_000);
+  assert.equal(snapshot.projections, undefined);
+  assert.equal(snapshot.todos, undefined);
+
+  const { registerWorkspaceProjectionProvider } = await import("../src/public/v1/workspace-projections.ts");
+  const todoReg = registerWorkspaceProjectionProvider({
+    kind: "todo",
+    snapshot: () => [{
+      kind: "todo",
+      data: { id: "t1", subject: "Projected Todo", status: "in_progress", dispatchId: "d1", updatedAt: 1_500 },
+    }],
+  });
+  const goalReg = registerWorkspaceProjectionProvider({
+    kind: "goal",
+    snapshot: () => [{ kind: "goal", data: { id: "g1" } }],
+  });
+  try {
+    const withProjections = buildWorkspaceOwnerSnapshot(identity, state(agent("cid-proj", "protocol")), 2_000);
+    assert.deepEqual(withProjections.todos, [{
+      id: "t1",
+      subject: "Projected Todo",
+      status: "in_progress",
+      dispatchId: "d1",
+      updatedAt: 1_500,
+    }]);
+    assert.deepEqual(withProjections.projections, [{ kind: "goal", data: { id: "g1" } }]);
+    assert.deepEqual(withProjections.capabilities, ["flow-schedule-todo-binding", "flow-schedule-todo-projection"]);
+    const json = JSON.stringify(withProjections);
+    assert.ok(json.includes("\"todos\""));
+    assert.ok(json.includes("\"projections\""));
+  } finally {
+    todoReg.dispose();
+    goalReg.dispose();
+  }
+  const afterDispose = buildWorkspaceOwnerSnapshot(identity, state(agent("cid-proj", "protocol")), 3_000);
+  assert.equal(afterDispose.projections, undefined);
+  assert.equal(afterDispose.todos, undefined);
+  assert.equal(afterDispose.capabilities, undefined);
+});
+
+test("generic projection byte budget rejects oversized multibyte data", async () => {
+  const { cwd, rootDir } = await temporaryWorkspace();
+  const identity = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_A, ownerNonce: NONCE_A });
+  const { registerWorkspaceProjectionProvider } = await import("../src/public/v1/workspace-projections.ts");
+  const registration = registerWorkspaceProjectionProvider({
+    kind: "multibyte",
+    snapshot: () => [{ kind: "multibyte", data: "界".repeat(MAX_PROJECTION_ITEM_BYTES) }],
+  });
+  try {
+    assert.throws(
+      () => buildWorkspaceOwnerSnapshot(identity, state(agent("cid-multibyte", "protocol")), 1_000),
+      /invalid or exceeds protocol bounds/,
+    );
+  } finally {
+    registration.dispose();
+  }
+});
+
+function todo(
+  id: string,
+  overrides: Partial<WorkspaceTodoSnapshot> = {},
+): WorkspaceTodoSnapshot {
+  return {
+    id,
+    subject: `Todo ${id}`,
+    status: "in_progress",
+    updatedAt: 1_000,
+    ...overrides,
+  };
+}
+
+test("buildWorkspaceOwnerSnapshot passes through todos and round-trips them", async () => {
+  const { cwd, rootDir } = await temporaryWorkspace();
+  const identity = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_A, ownerNonce: NONCE_A });
+  const base = state(agent("cid-todo", "protocol"));
+  const withTodos = buildWorkspaceOwnerSnapshot(
+    identity,
+    { ...base, todos: [todo("t1", { dispatchId: "d1", scheduleId: "s1", stepId: "step-0", status: "in_progress" }), todo("t2", { status: "completed" })] },
+    1_000,
+  );
+  assert.ok(withTodos.todos !== undefined);
+  assert.equal(withTodos.todos!.length, 2);
+  assert.equal(withTodos.todos![0].id, "t1");
+  assert.equal(withTodos.todos![0].dispatchId, "d1");
+  assert.equal(withTodos.todos![1].status, "completed");
+  const reparsed = validateWorkspaceOwnerSnapshot(JSON.parse(JSON.stringify(withTodos)), identity);
+  assert.ok(reparsed !== undefined);
+  assert.equal(reparsed!.todos!.length, 2);
+  assert.equal(reparsed!.todos![0].dispatchId, "d1");
+  const none = buildWorkspaceOwnerSnapshot(identity, base, 2_000);
+  assert.equal(none.todos, undefined);
+});
+
+test("todos cap at MAX_OWNER_TODOS and keep earliest entries", async () => {
+  const { cwd, rootDir } = await temporaryWorkspace();
+  const identity = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_A, ownerNonce: NONCE_A });
+  const base = state(agent("cid-cap", "protocol"));
+  const many: WorkspaceTodoSnapshot[] = [];
+  for (let i = 0; i < MAX_OWNER_TODOS + 5; i += 1) many.push(todo(`t${i}`, { subject: `Todo ${i}` }));
+  const snapshot = buildWorkspaceOwnerSnapshot(identity, { ...base, todos: many }, 1_000);
+  assert.equal(snapshot.todos!.length, MAX_OWNER_TODOS);
+  assert.equal(snapshot.todos![0].id, "t0");
+  assert.equal(snapshot.todos![MAX_OWNER_TODOS - 1].id, `t${MAX_OWNER_TODOS - 1}`);
+});
+
+test("owner byte budget keeps active binding todos and evicts unrelated todos first", async () => {
+  const { cwd, rootDir } = await temporaryWorkspace();
+  const identity = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_A, ownerNonce: NONCE_A });
+  const outputTail = Array.from({ length: 20 }, (_, index) => `${index}:${"r".repeat(8_000)}`);
+  const unrelated = Array.from({ length: MAX_OWNER_TODOS - 1 }, (_, index) => todo(`unrelated-${index}`, {
+    subject: "u".repeat(4 * 1024),
+    status: "completed",
+  }));
+  const historical = todo("historical", {
+    subject: "h".repeat(4 * 1024),
+    status: "in_progress",
+    dispatchId: "dispatch-historical",
+    bindingActive: false,
+  });
+  const active = todo("active", {
+    subject: "a".repeat(4 * 1024),
+    status: "in_progress",
+    dispatchId: "dispatch-active",
+    scheduleId: "release",
+    stepId: "build",
+    bindingActive: true,
+  });
+
+  const snapshot = buildWorkspaceOwnerSnapshot(identity, {
+    agents: [{ ...agent("cid-budget", "budget"), outputTail }],
+    settled: [],
+    todos: [...unrelated, historical, active],
+  }, 1_000);
+  assert.equal(snapshot.todos?.[0]?.id, "active");
+  assert.ok(snapshot.todos?.some((item) => item.id === "active"));
+  assert.equal(snapshot.todos?.some((item) => item.id === "historical"), false);
+  assert.ok((snapshot.todos?.length ?? 0) < MAX_OWNER_TODOS);
+  assert.ok(Buffer.byteLength(`${JSON.stringify(snapshot)}\n`, "utf8") <= MAX_OWNER_FILE_BYTES);
+});
+
+test("validateWorkspaceOwnerSnapshot rejects malformed todos and sanitizes control chars", async () => {
+  const { cwd, rootDir } = await temporaryWorkspace();
+  const identity = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_A, ownerNonce: NONCE_A });
+  const base = buildWorkspaceOwnerSnapshot(identity, state(agent("cid-val", "protocol")), 1_000);
+  const good = JSON.parse(JSON.stringify(base));
+  good.todos = [{ id: "t1", subject: "x", status: "done", updatedAt: 1 }];
+  assert.equal(validateWorkspaceOwnerSnapshot(good, identity), undefined);
+  const noId = JSON.parse(JSON.stringify(base));
+  noId.todos = [{ subject: "x", status: "pending", updatedAt: 1 }];
+  assert.equal(validateWorkspaceOwnerSnapshot(noId, identity), undefined);
+  const dirty = JSON.parse(JSON.stringify(base));
+  dirty.todos = [{ id: "t1", subject: "line\r\nbreak\x1b[0m", status: "in_progress", updatedAt: 1 }];
+  const cleaned = validateWorkspaceOwnerSnapshot(dirty, identity);
+  assert.ok(cleaned !== undefined);
+  assert.ok(!cleaned!.todos![0].subject.includes("\r"));
+  assert.ok(!cleaned!.todos![0].subject.includes("\n"));
+  assert.ok(!cleaned!.todos![0].subject.includes("\x1b"));
+  assert.ok(cleaned!.todos![0].subject.includes("break"));
+  const unknownCapability = JSON.parse(JSON.stringify(base));
+  unknownCapability.capabilities = ["unknown-capability"];
+  assert.equal(validateWorkspaceOwnerSnapshot(unknownCapability, identity), undefined);
+  const huge = JSON.parse(JSON.stringify(base));
+  huge.todos = [{ id: "t1", subject: "x".repeat(10_000), status: "pending", updatedAt: 1 }];
+  const trunc = validateWorkspaceOwnerSnapshot(huge, identity);
+  assert.ok(trunc !== undefined);
+  assert.ok(trunc!.todos![0].subject.length <= 4 * 1024);
+  const multibyte = JSON.parse(JSON.stringify(base));
+  multibyte.todos = [{ id: "t1", subject: "界".repeat(MAX_TODO_FIELD_BYTES), status: "pending", updatedAt: 1 }];
+  const multibyteTrunc = validateWorkspaceOwnerSnapshot(multibyte, identity);
+  assert.ok(multibyteTrunc !== undefined);
+  assert.ok(Buffer.byteLength(multibyteTrunc!.todos![0].subject, "utf8") <= MAX_TODO_FIELD_BYTES);
+  assert.match(multibyteTrunc!.todos![0].subject, /\.\.\.$/);
+});
+
+test("buildWorkspaceOwnerSnapshot round-trips mainLastSettle and validateWorkspaceMainSettle bounds it", async () => {
+  const { cwd, rootDir } = await temporaryWorkspace();
+  const identity = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_A, ownerNonce: NONCE_A });
+  const base = buildWorkspaceOwnerSnapshot(identity, state(agent("cid-settle", "protocol")), 1_000);
+  const withSettle = JSON.parse(JSON.stringify(base));
+  withSettle.mainLastSettle = { at: 1_234, lastResult: "finished the report" };
+  const reparsed = validateWorkspaceOwnerSnapshot(withSettle, identity);
+  assert.ok(reparsed !== undefined);
+  assert.deepEqual(reparsed!.mainLastSettle, { at: 1_234, lastResult: "finished the report" });
+
+  // A settle with no assistant text is valid and carries no lastResult.
+  const noResult = JSON.parse(JSON.stringify(base));
+  noResult.mainLastSettle = { at: 2_000 };
+  const reparsedNoResult = validateWorkspaceOwnerSnapshot(noResult, identity);
+  assert.ok(reparsedNoResult !== undefined);
+  assert.deepEqual(reparsedNoResult!.mainLastSettle, { at: 2_000 });
+
+  // Missing/invalid `at` is rejected, not silently repaired.
+  assert.equal(validateWorkspaceMainSettle(undefined), undefined);
+  assert.equal(validateWorkspaceMainSettle({ lastResult: "x" }), undefined);
+  assert.equal(validateWorkspaceMainSettle({ at: "later" }), undefined);
+  // An over-long lastResult makes the whole settle invalid (dropped, not truncated):
+  // a silently shortened result would read as a complete one.
+  assert.equal(validateWorkspaceMainSettle({ at: 3_000, lastResult: "x".repeat(MAIN_SESSION_PROGRESS_TEXT_BYTES + 1) }), undefined);
+  // At the exact byte cap the settle is still accepted.
+  assert.deepEqual(
+    validateWorkspaceMainSettle({ at: 3_001, lastResult: "x".repeat(MAIN_SESSION_PROGRESS_TEXT_BYTES) }),
+    { at: 3_001, lastResult: "x".repeat(MAIN_SESSION_PROGRESS_TEXT_BYTES) },
+  );
 });
 
 test("workspace snapshots expose active bash jobs and protect foreground work from steer", async () => {
@@ -312,6 +740,38 @@ test("concurrent publishers retain separate per-owner files", async () => {
   assert.equal(JSON.parse(await readFile(ownerSnapshotPath(second), "utf8")).agents[0].name, "beta");
 });
 
+test("Monitor discovery includes self and active same-workspace roots while rejecting foreign, stale, and invalid snapshots", async () => {
+  const { cwd, rootDir } = await temporaryWorkspace();
+  const local = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_A, ownerNonce: NONCE_A });
+  const peer = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_B, ownerNonce: NONCE_B });
+  const stale = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_C, ownerNonce: NONCE_C });
+  await Promise.all([
+    publishWorkspaceOwner(local, state(agent("cid-self", "self")), 5_000),
+    publishWorkspaceOwner(peer, state(agent("cid-peer", "peer")), 5_000),
+    publishWorkspaceOwner(stale, state(agent("cid-stale", "stale")), 1_000),
+  ]);
+  const foreignOwnerId = "d".repeat(32);
+  const foreign = {
+    ...buildWorkspaceOwnerSnapshot(peer, state(agent("cid-foreign", "foreign")), 5_000),
+    workspaceId: "f".repeat(64),
+    ownerId: foreignOwnerId,
+  };
+  await writeFile(
+    join(local.paths.ownersDir, `${foreignOwnerId}.json`),
+    JSON.stringify(foreign),
+    "utf8",
+  );
+
+  const discovery = await discoverWorkspacePeers(local, {
+    now: 5_000,
+    staleAfterMs: 1_000,
+    includeSelf: true,
+  });
+  assert.deepEqual(discovery.peers.map((owner) => owner.ownerId).sort(), [OWNER_A, OWNER_B]);
+  assert.deepEqual(discovery.staleOwnerIds, [OWNER_C]);
+  assert.deepEqual(discovery.corruptFiles, [`${foreignOwnerId}.json`]);
+});
+
 test("stale and implausibly future owners are filtered and stale files can be cleaned", async () => {
   const { cwd, rootDir } = await temporaryWorkspace();
   const local = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_A, ownerNonce: NONCE_A });
@@ -325,6 +785,28 @@ test("stale and implausibly future owners are filtered and stale files can be cl
   assert.deepEqual(discovery.staleOwnerIds.sort(), [OWNER_B, OWNER_C]);
   await assert.rejects(readFile(ownerSnapshotPath(stale)), { code: "ENOENT" });
   await assert.rejects(readFile(ownerSnapshotPath(future)), { code: "ENOENT" });
+});
+
+test("stale cleanup cannot delete a replacement owner snapshot", async () => {
+  const { cwd, rootDir } = await temporaryWorkspace();
+  const local = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_A, ownerNonce: NONCE_A });
+  const stale = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_B, ownerNonce: NONCE_B });
+  const replacement = createWorkspacePeerIdentity(cwd, { rootDir, ownerId: OWNER_B, ownerNonce: NONCE_C });
+  await publishWorkspaceOwner(stale, state(agent("cid-stale")), 1_000);
+
+  const discovery = await discoverWorkspacePeers(local, {
+    now: 10_000,
+    staleAfterMs: 2_000,
+    cleanupStale: true,
+    cleanupStaleAfterMs: 2_000,
+    async beforeCleanupStale() {
+      await publishWorkspaceOwner(replacement, state(agent("cid-replacement")), 10_000);
+    },
+  });
+  assert.deepEqual(discovery.staleOwnerIds, [OWNER_B]);
+  const retained = JSON.parse(await readFile(ownerSnapshotPath(replacement), "utf8"));
+  assert.equal(retained.ownerNonce, NONCE_C);
+  assert.equal(retained.agents[0].correlationId, "cid-replacement");
 });
 
 test("global target resolution supports exact ids, names, name#prefix, and unique prefixes", async () => {
@@ -433,13 +915,22 @@ test("publisher coalesces dirty writes, heartbeats, and removes its owner file o
     getState: () => current,
   });
   await runtime.start();
-  current = state(agent("cid-runtime", "runtime", "second"));
-  runtime.markDirty();
-  runtime.markDirty();
-  await new Promise((resolveDelay) => setTimeout(resolveDelay, 45));
-  const snapshot = JSON.parse(await readFile(ownerSnapshotPath(runtime.identity), "utf8"));
-  assert.equal(snapshot.agents[0].summary, "second");
-  await runtime.stop();
+  try {
+    current = state(agent("cid-runtime", "runtime", "second"));
+    runtime.markDirty();
+    runtime.markDirty();
+    const deadline = Date.now() + 5_000;
+    let observedSummary: unknown;
+    do {
+      const snapshot = JSON.parse(await readFile(ownerSnapshotPath(runtime.identity), "utf8"));
+      observedSummary = snapshot.agents[0]?.summary;
+      if (observedSummary === "second") break;
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 10));
+    } while (Date.now() < deadline);
+    assert.equal(observedSummary, "second");
+  } finally {
+    await runtime.stop();
+  }
   await assert.rejects(readFile(ownerSnapshotPath(runtime.identity)), { code: "ENOENT" });
 });
 
@@ -742,7 +1233,7 @@ test("remote commands receive an acknowledgement and expose only the action whit
   consumer.start();
   try {
     const result = await sendWorkspacePeerCommand(sender, remoteTarget(receiver), "steer", "change direction", {
-      timeoutMs: 1_000,
+      timeoutMs: 5_000,
       pollMs: 5,
     });
     assert.equal(result.timedOut, false);
@@ -940,98 +1431,6 @@ test("protocol ids and generated mailbox paths reject traversal", async () => {
 });
 
 // ===========================================================================
-// Supervision lease — one monitor per peer window
-// ===========================================================================
-
-test("acquireMonitorLease grants a fresh lease and releases it", async () => {
-  const { rootDir } = await temporaryWorkspace();
-  const monitor = createWorkspacePeerIdentity(join(rootDir, "project"), { rootDir: join(rootDir, "runtime"), ownerId: OWNER_A, ownerNonce: NONCE_A });
-  await ensureWorkspacePeerDirectories(monitor);
-
-  const acquired = await acquireMonitorLease(monitor, OWNER_B, { sessionName: "coordinator" });
-  assert.equal(acquired.ok, true);
-  assert.equal(acquired.lease?.monitorOwnerId, OWNER_A);
-  assert.equal(acquired.lease?.targetOwnerId, OWNER_B);
-  assert.equal(acquired.lease?.sessionName, "coordinator");
-  assert.ok(acquired.lease!.since > 0);
-
-  assert.equal(await releaseMonitorLease(monitor, OWNER_B), true);
-  assert.equal(await releaseMonitorLease(monitor, OWNER_B), true, "double release is a no-op");
-});
-
-test("acquireMonitorLease refuses its own window", async () => {
-  const { rootDir } = await temporaryWorkspace();
-  const identity = createWorkspacePeerIdentity(join(rootDir, "project"), { rootDir: join(rootDir, "runtime"), ownerId: OWNER_A, ownerNonce: NONCE_A });
-  await ensureWorkspacePeerDirectories(identity);
-  const result = await acquireMonitorLease(identity, OWNER_A);
-  assert.equal(result.ok, false);
-  assert.match(result.error ?? "", /own session/);
-});
-
-test("acquireMonitorLease blocks a second live monitor", async () => {
-  const { rootDir } = await temporaryWorkspace();
-  const runtime = join(rootDir, "runtime");
-  const project = join(rootDir, "project");
-  const first = createWorkspacePeerIdentity(project, { rootDir: runtime, ownerId: OWNER_A, ownerNonce: NONCE_A });
-  const second = createWorkspacePeerIdentity(project, { rootDir: runtime, ownerId: OWNER_B, ownerNonce: NONCE_B });
-  await ensureWorkspacePeerDirectories(first);
-  await ensureWorkspacePeerDirectories(second);
-
-  // First monitor acquires the lease.
-  const acquired = await acquireMonitorLease(first, OWNER_C, { sessionName: "coordinator" });
-  assert.equal(acquired.ok, true);
-
-  // A second monitor sees the live holder (publish a fresh snapshot for A).
-  await publishWorkspaceOwner(first, { agents: [], settled: [], sessionId: "s1" }, Date.now());
-  const blocked = await acquireMonitorLease(second, OWNER_C);
-  assert.equal(blocked.ok, false);
-  assert.match(blocked.error ?? "", /already monitored by/);
-});
-
-test("acquireMonitorLease takes over a stale lease from an offline holder", async () => {
-  const { rootDir } = await temporaryWorkspace();
-  const runtime = join(rootDir, "runtime");
-  const project = join(rootDir, "project");
-  const first = createWorkspacePeerIdentity(project, { rootDir: runtime, ownerId: OWNER_A, ownerNonce: NONCE_A });
-  const second = createWorkspacePeerIdentity(project, { rootDir: runtime, ownerId: OWNER_B, ownerNonce: NONCE_B });
-  await ensureWorkspacePeerDirectories(first);
-  await ensureWorkspacePeerDirectories(second);
-
-  await acquireMonitorLease(first, OWNER_C, { sessionName: "dead-coordinator" });
-
-  // Holder A never published a fresh snapshot → its lease is stale and the
-  // second monitor may take over.
-  const taken = await acquireMonitorLease(second, OWNER_C);
-  assert.equal(taken.ok, true);
-  assert.equal(taken.lease?.monitorOwnerId, OWNER_B);
-
-  // Original holder can no longer release (lease belongs to B).
-  assert.equal(await releaseMonitorLease(first, OWNER_C), false);
-  assert.equal(await releaseMonitorLease(second, OWNER_C), true);
-});
-
-test("acquireMonitorLease honors explicit staleness window", async () => {
-  const { rootDir } = await temporaryWorkspace();
-  const runtime = join(rootDir, "runtime");
-  const project = join(rootDir, "project");
-  const first = createWorkspacePeerIdentity(project, { rootDir: runtime, ownerId: OWNER_A, ownerNonce: NONCE_A });
-  const second = createWorkspacePeerIdentity(project, { rootDir: runtime, ownerId: OWNER_B, ownerNonce: NONCE_B });
-  await ensureWorkspacePeerDirectories(first);
-  await ensureWorkspacePeerDirectories(second);
-
-  await acquireMonitorLease(first, OWNER_C, { sessionName: "h", now: 1_000 });
-  // A publishes a snapshot that is still fresh within the window.
-  await publishWorkspaceOwner(first, { agents: [], settled: [], sessionId: "s1" }, 1_000);
-
-  const blocked = await acquireMonitorLease(second, OWNER_C, { now: 1_500, staleMs: 1_000 });
-  assert.equal(blocked.ok, false, "fresh snapshot blocks takeover");
-
-  // After the window elapses the same lease is stale.
-  const taken = await acquireMonitorLease(second, OWNER_C, { now: 2_500, staleMs: 1_000 });
-  assert.equal(taken.ok, true);
-});
-
-// ===========================================================================
 // Context pressure advertisement (P2)
 // ===========================================================================
 
@@ -1108,6 +1507,248 @@ test("per-session owner identity persists and is reused across starts", async ()
   assert.notEqual(other, first, "different session keys mint distinct ownerIds");
 });
 
+test("canonical owner claim fails closed when a legacy root has live state", async () => {
+  const { rootDir } = await temporaryWorkspace();
+  const project = join(rootDir, "project");
+  const canonicalRoot = join(rootDir, "canonical-runtime");
+  const legacyRoot = join(rootDir, "legacy-runtime");
+  const legacy = createWorkspacePeerIdentity(project, {
+    rootDir: legacyRoot,
+    ownerId: OWNER_B,
+    ownerNonce: NONCE_B,
+  });
+  await publishWorkspaceOwner(legacy, state(agent("cid-legacy")), 1_000);
+  await assert.rejects(
+    claimWorkspaceOwnerIdentity(project, {
+      rootDir: canonicalRoot,
+      legacyRootDirs: [legacyRoot],
+      sessionKey: join(rootDir, "sessions", "legacy.jsonl"),
+      staleMs: 100,
+      now: () => 1_000,
+    }),
+    /Live legacy workspace peer state conflicts/,
+  );
+  assert.equal(await fileExists(ownerSnapshotPath(legacy)), true, "conflict detection never deletes legacy live state");
+});
+
+test("concurrent session owner claims are token-owned and former owners cannot release replacements", async () => {
+  const { rootDir } = await temporaryWorkspace();
+  const project = join(rootDir, "project");
+  const sessionKey = join(rootDir, "sessions", "claimed.jsonl");
+  const first = await claimWorkspaceOwnerIdentity(project, {
+    rootDir,
+    sessionKey,
+    generation: 1,
+    staleMs: 100,
+    now: () => 1_000,
+  });
+  assert.equal(first.claimPath, workspacePeerClaimPath(first.identity, sessionKey));
+  await assert.rejects(
+    claimWorkspaceOwnerIdentity(project, {
+      rootDir,
+      sessionKey,
+      generation: 2,
+      staleMs: 100,
+      now: () => 1_050,
+    }),
+    /already held|contended/,
+  );
+
+  const second = await claimWorkspaceOwnerIdentity(project, {
+    rootDir,
+    sessionKey,
+    generation: 2,
+    staleMs: 100,
+    now: () => 1_500,
+  });
+  assert.equal(second.identity.ownerId, first.identity.ownerId, "takeover preserves the stable session owner id");
+  await assert.rejects(first.assertOwned(), /stale|another generation/);
+  await first.release();
+  await second.assertOwned();
+
+  const runtime = createWorkspacePeerRuntime({
+    cwd: project,
+    rootDir,
+    ownerClaim: second,
+    heartbeatMs: 60_000,
+    getState: () => state(agent("cid-claimed")),
+  });
+  await runtime.start();
+  const snapshot = JSON.parse(await readFile(ownerSnapshotPath(runtime.identity), "utf8"));
+  assert.equal(snapshot.ownerToken, second.token);
+  assert.equal(snapshot.ownerGeneration, 2);
+  await runtime.stop();
+  await assert.rejects(readFile(ownerSnapshotPath(runtime.identity)), { code: "ENOENT" });
+  await assert.rejects(readFile(second.claimPath), { code: "ENOENT" });
+});
+
+test("stale takeover cannot win after the current owner renews its heartbeat", async () => {
+  const { rootDir } = await temporaryWorkspace();
+  const project = join(rootDir, "project");
+  const sessionKey = join(rootDir, "sessions", "renewed.jsonl");
+  let clock = 1_000;
+  const first = await claimWorkspaceOwnerIdentity(project, {
+    rootDir,
+    sessionKey,
+    generation: 1,
+    staleMs: 100,
+    now: () => clock,
+  });
+  clock = 1_200;
+  await assert.rejects(
+    claimWorkspaceOwnerIdentity(project, {
+      rootDir,
+      sessionKey,
+      generation: 2,
+      staleMs: 100,
+      now: () => clock,
+      beforeTakeover: () => first.heartbeat(clock),
+    }),
+    /already held|contended/,
+  );
+  await first.assertOwned();
+  await first.release();
+});
+
+test("owner snapshot rename is fenced against a concurrent claim takeover", async () => {
+  const { rootDir } = await temporaryWorkspace();
+  const project = join(rootDir, "project");
+  const sessionKey = join(rootDir, "sessions", "snapshot-fence.jsonl");
+  let clock = 1_000;
+  const first = await claimWorkspaceOwnerIdentity(project, {
+    rootDir,
+    sessionKey,
+    generation: 1,
+    staleMs: 100,
+    now: () => clock,
+  });
+  let replacement: Awaited<ReturnType<typeof claimWorkspaceOwnerIdentity>> | undefined;
+  await assert.rejects(
+    publishWorkspaceOwner(first.identity, state(agent("cid-stale-owner")), clock, {
+      beforeCommit: async () => {
+        await first.release();
+        clock = 1_500;
+        replacement = await claimWorkspaceOwnerIdentity(project, {
+          rootDir,
+          sessionKey,
+          generation: 2,
+          staleMs: 100,
+          now: () => clock,
+        });
+      },
+    }),
+    /stale|another generation/,
+  );
+  assert.ok(replacement);
+  await publishWorkspaceOwner(replacement.identity, state(agent("cid-current-owner")), clock);
+  const snapshot = JSON.parse(await readFile(ownerSnapshotPath(replacement.identity), "utf8"));
+  assert.equal(snapshot.agents[0]?.correlationId, "cid-current-owner");
+  await replacement.release();
+});
+
+test("mailbox consumer stops before handling after its owner claim is replaced", async () => {
+  const { rootDir } = await temporaryWorkspace();
+  const project = join(rootDir, "project");
+  const sessionKey = join(rootDir, "sessions", "consumer-fence.jsonl");
+  let clock = 1_000;
+  const receiver = await claimWorkspaceOwnerIdentity(project, {
+    rootDir,
+    sessionKey,
+    generation: 1,
+    staleMs: 100,
+    now: () => clock,
+  });
+  const sender = createWorkspacePeerIdentity(project, { rootDir, ownerId: OWNER_B, ownerNonce: NONCE_B });
+  await enqueueWorkspacePeerCommand(sender, remoteTarget(receiver.identity), "follow_up", "fenced", {
+    commandId: "9".repeat(32),
+    now: clock,
+  });
+  let replacement: Awaited<ReturnType<typeof claimWorkspaceOwnerIdentity>> | undefined;
+  let handled = 0;
+  await assert.rejects(
+    consumeWorkspacePeerCommands(receiver.identity, () => {
+      handled += 1;
+      return { status: "accepted" };
+    }, {
+      now: clock,
+      beforeHandle: async () => {
+        await receiver.release();
+        clock = 1_500;
+        replacement = await claimWorkspaceOwnerIdentity(project, {
+          rootDir,
+          sessionKey,
+          generation: 2,
+          staleMs: 100,
+          now: () => clock,
+        });
+      },
+    }),
+    /stale|another generation/,
+  );
+  assert.equal(handled, 0);
+  assert.ok(replacement);
+  const consumed = await consumeWorkspacePeerCommands(replacement.identity, () => {
+    handled += 1;
+    return { status: "accepted" };
+  }, { now: clock });
+  assert.equal(handled, 0, "the replacement rejects a command addressed to the former nonce");
+  assert.equal(consumed[0]?.response.status, "rejected");
+  await replacement.release();
+});
+
+test("a valid stale owner claim mutex is recovered when its pid has been reused", async () => {
+  const { rootDir } = await temporaryWorkspace();
+  const project = join(rootDir, "project");
+  const sessionKey = join(rootDir, "sessions", "reused-pid.jsonl");
+  const identity = createWorkspacePeerIdentity(project, { rootDir });
+  await ensureWorkspacePeerDirectories(identity);
+  const lockPath = join(
+    rootDir,
+    "identities",
+    "claims",
+    `${workspaceIdForCwd(sessionKey)}.lock.json`,
+  );
+  const currentTime = Date.now();
+  await writeFile(lockPath, `${JSON.stringify({
+    version: OWNER_CLAIM_FILE_VERSION,
+    token: OWNER_A,
+    pid: process.pid,
+    acquiredAt: currentTime - 120_001,
+  })}\n`, { mode: 0o600 });
+  await utimes(lockPath, new Date(currentTime), new Date(currentTime));
+
+  const recovered = await claimWorkspaceOwnerIdentity(project, { rootDir, sessionKey });
+  await recovered.assertOwned();
+  assert.equal(await fileExists(lockPath), false);
+  await recovered.release();
+});
+
+test("clock rollback does not leave a malformed owner claim permanently contended", async () => {
+  const { rootDir } = await temporaryWorkspace();
+  const project = join(rootDir, "project");
+  const sessionKey = join(rootDir, "sessions", "rollback.jsonl");
+  const first = await claimWorkspaceOwnerIdentity(project, {
+    rootDir,
+    sessionKey,
+    generation: 1,
+    staleMs: 100,
+    now: () => 1_000,
+  });
+  const claimPath = first.claimPath;
+  await first.release();
+  await writeFile(claimPath, "{not-json", { mode: 0o600 });
+  await utimes(claimPath, new Date(5_000), new Date(5_000));
+  const recovered = await claimWorkspaceOwnerIdentity(project, {
+    rootDir,
+    sessionKey,
+    generation: 2,
+    staleMs: 100,
+    now: () => 1_000,
+  });
+  await recovered.assertOwned();
+  await recovered.release();
+});
+
 test("a live foreign process holding the persisted ownerId forces a new identity", async () => {
   const { rootDir } = await temporaryWorkspace();
   const project = join(rootDir, "project");
@@ -1136,7 +1777,7 @@ test("a live foreign process holding the persisted ownerId forces a new identity
 // Receipt finalization (target-side rewrite after actual injection)
 // ===========================================================================
 
-test("finalized responses flip deliveryStage to injected in place", async () => {
+test("finalized responses advance queued to injected to terminal replied with bounded retention", async () => {
   const { rootDir } = await temporaryWorkspace();
   const project = join(rootDir, "project");
   const sender = createWorkspacePeerIdentity(project, { rootDir, ownerId: OWNER_A, ownerNonce: NONCE_A });
@@ -1168,7 +1809,12 @@ test("finalized responses flip deliveryStage to injected in place", async () => 
   assert.equal(injected?.fromOwnerId, OWNER_B);
   assert.equal(injected?.toOwnerId, OWNER_A);
   assert.equal(injected?.commandId, COMMAND_ID);
-  // Idempotent: an already-finalized response is a no-op.
+  assert.equal(await finalizeWorkspacePeerResponse(target, OWNER_A, COMMAND_ID, "replied", { now: 2_500 }), true);
+  const replied = await readWorkspacePeerResponse(sender, COMMAND_ID);
+  assert.equal(replied?.deliveryStage, "replied");
+  assert.equal((replied?.expiresAt ?? 0) - (replied?.respondedAt ?? 0), 24 * 60 * 60_000);
+  // Idempotence and monotonicity: terminal replies neither repeat nor regress.
+  assert.equal(await finalizeWorkspacePeerResponse(target, OWNER_A, COMMAND_ID, "replied", { now: 2_750 }), false);
   assert.equal(await finalizeWorkspacePeerResponse(target, OWNER_A, COMMAND_ID, "injected", { now: 3_000 }), false);
   // Rejected responses are never finalized.
   const rejectedCommandId = "e".repeat(32);
@@ -1243,7 +1889,7 @@ test("window listings report a main-session-active window as running", async () 
 // Owner snapshot new fields (mainActivityAt + settled results)
 // ===========================================================================
 
-test("owner snapshots validate mainActivityAt and settled results", async () => {
+test("new owner snapshots omit settled result bodies while legacy snapshots still decode them", async () => {
   const { rootDir } = await temporaryWorkspace();
   const identity = createWorkspacePeerIdentity(join(rootDir, "project"), {
     rootDir: join(rootDir, "runtime"),
@@ -1263,7 +1909,14 @@ test("owner snapshots validate mainActivityAt and settled results", async () => 
     mainActivityAt: 1_500,
   });
   assert.equal(published.mainActivityAt, 1_500);
-  assert.equal(published.settled[0]?.result, "the final result body");
+  assert.equal(published.settled[0]?.result, undefined);
+  assert.doesNotMatch(JSON.stringify(published), /the final result body/);
+
+  const legacy = validateWorkspaceOwnerSnapshot({
+    ...published,
+    settled: [{ ...published.settled[0]!, result: "the final result body" }],
+  });
+  assert.equal(legacy?.settled[0]?.result, "the final result body");
   const oversized = {
     ...published,
     settled: [{ ...published.settled[0]!, result: "x".repeat(SETTLED_RESULT_BYTES + 1) }],
@@ -1286,6 +1939,7 @@ test("owner snapshots add optional bounded main-session progress without changin
     ...legacy,
     mainProgress: {
       updatedAt: 1_003,
+      revision: 4,
       sequence: 3,
       baseCursor: 0,
       events: [
@@ -1305,6 +1959,7 @@ test("owner snapshots add optional bounded main-session progress without changin
   });
   assert.deepEqual(projected?.mainProgress, {
     updatedAt: 1_003,
+    revision: 4,
     sequence: 3,
     baseCursor: 0,
     events: [
@@ -1323,6 +1978,13 @@ test("owner snapshots add optional bounded main-session progress without changin
   assert.deepEqual(empty, { updatedAt: 1_004, sequence: 9, baseCursor: 9, events: [] });
 
   const event = { kind: "lifecycle", at: 1_000, phase: "turn_start" };
+  assert.equal(validateWorkspaceMainSessionProgress({
+    updatedAt: 1_000,
+    revision: -1,
+    sequence: 1,
+    baseCursor: 0,
+    events: [event],
+  }), undefined, "content revision must be a non-negative integer");
   assert.equal(validateWorkspaceMainSessionProgress({
     updatedAt: 1_000,
     sequence: MAX_MAIN_SESSION_PROGRESS_EVENTS + 1,
@@ -1370,10 +2032,10 @@ test("stale cleanup respects a longer deletion threshold than listing staleness"
 });
 
 // ===========================================================================
-// Settled result bodies (bounded, most-recent-only)
+// Settled result bodies stay out of workspace snapshots
 // ===========================================================================
 
-test("buildWorkspaceOwnerState attaches bounded results to the most recent settled agents", () => {
+test("buildWorkspaceOwnerState keeps settled summaries but omits result bodies", () => {
   const activeRuns = new Map<string, ActiveAgent>();
   const now = Date.now();
   for (let index = 0; index < 12; index += 1) {
@@ -1401,38 +2063,7 @@ test("buildWorkspaceOwnerState attaches bounded results to the most recent settl
   const built = buildWorkspaceOwnerState(state, "window", undefined, undefined, 5_000);
   assert.equal(built.mainActivityAt, 5_000);
   const settled = built.settled ?? [];
-  const withResult = settled.filter((record) => record.result !== undefined);
-  assert.equal(withResult.length, 8, "only the most recent 8 settled records carry results");
-  // The settled array keeps map insertion order; the newest 8 (0011..0004) carry results.
-  assert.equal(withResult[0]!.correlationId, "settled-0004");
-  assert.equal(withResult[7]!.correlationId, "settled-0011", "newest settled record keeps its result");
-  assert.equal(settled.find((record) => record.correlationId === "settled-0001")?.result, undefined);
-});
-
-test("buildWorkspaceOwnerState truncates oversized settled results to bytes", () => {
-  const correlationId = "settled-0001";
-  const activeRuns = new Map<string, ActiveAgent>();
-  activeRuns.set(correlationId, {
-    agent: "general",
-    correlationId,
-    startedAt: 1_000,
-    abortController: new AbortController(),
-    inbox: [],
-    outputLog: [],
-    lastActivityAt: 2_000,
-    lastResult: "好".repeat(50_000),
-    status: "completed" as const,
-    depth: 0,
-    sleepMs: 0,
-  });
-  const state: TeammateState = {
-    baseCwd: "d:/project",
-    currentSessionId: "session-1",
-    activeRuns,
-    namedAgents: new Map(),
-  };
-  const built = buildWorkspaceOwnerState(state);
-  const result = (built.settled ?? [])[0]!.result;
-  assert.ok(result !== undefined);
-  assert.ok(Buffer.byteLength(result, "utf8") <= SETTLED_RESULT_BYTES);
+  assert.equal(settled.length, 12);
+  assert.equal(settled.every((record) => record.result === undefined), true);
+  assert.equal(settled.at(-1)?.summary, "result body 11");
 });

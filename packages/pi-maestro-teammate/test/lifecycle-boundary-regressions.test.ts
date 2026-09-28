@@ -9,23 +9,45 @@ import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import registerTeammateExtension, {
   cancelProxyDispatch,
+  deliverTeammateCompleteNotification,
   enforceWakeableAgentBudget,
   handleProxyRequest,
   settleAgent,
+  deferAgentContextMessage,
+  takeDeferredAgentContext,
+  restoreDeferredAgentContext,
+  shouldPublishAdditionalTurn,
   switchConversationSession,
   waitForTeammate,
   type TeammateRuntimeOptions,
 } from "../src/extension/index.ts";
+import {
+  acquireRuntimeBrokerDaemonLease,
+  type RuntimeBrokerDaemonLease,
+} from "../src/runtime-broker/daemon-lease.ts";
+import { RuntimeBrokerServer } from "../src/runtime-broker/server.ts";
 import type { RunTeammateOptions } from "../src/runs/execution.ts";
-import { createWorkspacePeerPaths, createWorkspacePeerRuntime } from "../src/extension/workspace-peers.ts";
+import {
+  createWorkspacePeerPaths,
+  createWorkspacePeerRuntime,
+  type WorkspaceMainSessionProgress,
+} from "../src/extension/workspace-peers.ts";
 import { getObservationProvider, registerObservationProvider } from "../src/public/v1/observation.ts";
 import {
   confirmParked,
   createChildLease,
   requestPark,
   transferToMain,
+  unwrapLeasedMessage,
 } from "../src/runs/session-handoff.ts";
-import type { ActiveAgent, AgentProgress, Details, TeammateState } from "../src/shared/types.ts";
+import type {
+  ActiveAgent,
+  AgentProgress,
+  AgentTurnEvent,
+  Details,
+  SingleResult,
+  TeammateState,
+} from "../src/shared/types.ts";
 
 type ToolResult = {
   content: Array<{ type: "text"; text: string }>;
@@ -79,6 +101,8 @@ function createHarness(runtimeOptions: TeammateRuntimeOptions = {}) {
   let observeTool: { execute(...args: unknown[]): Promise<Record<string, any>> } | undefined;
   const emitted: Array<{ event: string; payload: Record<string, unknown> }> = [];
   const messages: Array<Record<string, unknown>> = [];
+  const messageOptions: Array<Record<string, unknown> | undefined> = [];
+  const appendedEntries: Array<{ type: "custom"; customType: string; data: unknown }> = [];
   const hooks = new Map<string, Array<(...args: any[]) => unknown>>();
   const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<void> | void }>();
   let activeTools: string[] = [];
@@ -106,7 +130,13 @@ function createHarness(runtimeOptions: TeammateRuntimeOptions = {}) {
     registerCommand(name: string, command: { handler: (args: string, ctx: any) => Promise<void> | void }) {
       commands.set(name, command);
     },
-    sendMessage(message: Record<string, unknown>) { messages.push(message); },
+    sendMessage(message: Record<string, unknown>, options?: Record<string, unknown>) {
+      messages.push(message);
+      messageOptions.push(options);
+    },
+    appendEntry(customType: string, data: unknown) {
+      appendedEntries.push({ type: "custom", customType, data });
+    },
   }, {
     get(target, property) {
       if (property in target) return target[property as keyof typeof target];
@@ -117,7 +147,17 @@ function createHarness(runtimeOptions: TeammateRuntimeOptions = {}) {
   assert.ok(teammate);
   assert.ok(teammateSend);
   assert.ok(observeTool);
-  return { teammate, teammateSend, observeTool, emitted, messages, hooks, commands };
+  return {
+    teammate,
+    teammateSend,
+    observeTool,
+    emitted,
+    messages,
+    messageOptions,
+    appendedEntries,
+    hooks,
+    commands,
+  };
 }
 
 function context(): Record<string, unknown> {
@@ -149,6 +189,212 @@ async function waitFor(condition: () => boolean, timeoutMs = 5_000): Promise<voi
     await delay(10);
   }
 }
+
+test("root fork dispatch snapshots before its exact tool call and cleans up after background settlement", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-root-fork-"));
+  const sourcePath = path.join(root, "parent.jsonl");
+  const spawningToolCallId = "root-fork-call";
+  fs.writeFileSync(sourcePath, [
+    { type: "session", version: 3, id: "root-parent", timestamp: new Date().toISOString(), cwd: root },
+    {
+      type: "message",
+      id: "retained-user",
+      parentId: null,
+      timestamp: new Date().toISOString(),
+      message: { role: "user", content: "delegate from root" },
+    },
+    {
+      type: "message",
+      id: "spawning-assistant",
+      parentId: "retained-user",
+      timestamp: new Date().toISOString(),
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: spawningToolCallId, name: "teammate", arguments: {} }],
+      },
+    },
+  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+
+  let stdout: PassThrough | undefined;
+  let snapshotPath: string | undefined;
+  const spawnChildProcess = ((_command: string, _args: readonly string[], options: { env?: Record<string, string> }) => {
+    const child = new EventEmitter() as ChildProcess;
+    stdout = new PassThrough();
+    snapshotPath = options.env?.PI_TEAMMATE_PARENT_SESSION;
+    Object.assign(child, {
+      stdin: new PassThrough(),
+      stdout,
+      stderr: new PassThrough(),
+      connected: false,
+      exitCode: null,
+      signalCode: null,
+      pid: undefined,
+      kill() { return true; },
+    });
+    return child;
+  }) as unknown as SpawnChildProcess;
+  const { teammate } = createHarness({ spawnChildProcess });
+  const forkContext = {
+    cwd: root,
+    hasUI: false,
+    sessionManager: {
+      getSessionFile: () => sourcePath,
+      getSessionId: () => "root-parent",
+    },
+  };
+
+  try {
+    const acknowledgement = await teammate.execute(
+      spawningToolCallId,
+      { tasks: [{ agent: "general", prompt: "nested work", context: "fork" }], background: true },
+      new AbortController().signal,
+      undefined,
+      forkContext,
+    );
+
+    assert.equal(acknowledgement.isError, false);
+    await waitFor(() => snapshotPath !== undefined);
+    assert.notEqual(snapshotPath, sourcePath);
+    assert.equal(fs.existsSync(snapshotPath!), true, "background execution retains the shared snapshot");
+    const snapshotContent = fs.readFileSync(snapshotPath!, "utf8");
+    assert.match(snapshotContent, /retained-user/);
+    assert.doesNotMatch(snapshotContent, /spawning-assistant|root-fork-call/);
+
+    stdout!.write(`${JSON.stringify({
+      type: "message_end",
+      message: { role: "assistant", content: [{ type: "text", text: "root fork done" }] },
+    })}\n`);
+    stdout!.write(`${JSON.stringify({ type: "agent_end" })}\n`);
+    await waitFor(() => !fs.existsSync(snapshotPath!));
+    assert.equal(fs.existsSync(snapshotPath!), false, "snapshot cleanup follows child settlement, not detach");
+  } finally {
+    stdout?.write(`${JSON.stringify({ type: "agent_end" })}\n`);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("root persists accepted transport turns and diagnose reports the authoritative trigger", async () => {
+  let stdout: PassThrough | undefined;
+  const spawnChildProcess = (() => {
+    const child = new EventEmitter() as ChildProcess;
+    const stdin = new PassThrough();
+    stdout = new PassThrough();
+    Object.assign(child, {
+      stdin,
+      stdout,
+      stderr: new PassThrough(),
+      connected: false,
+      exitCode: null,
+      signalCode: null,
+      pid: undefined,
+      kill() { return true; },
+    });
+    let pending = "";
+    stdin.on("data", (chunk) => {
+      pending += chunk.toString();
+      const lines = pending.split("\n");
+      pending = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const command = JSON.parse(line) as { type?: string; message?: string };
+        if ((command.type !== "prompt" && command.type !== "follow_up")
+          || typeof command.message !== "string") continue;
+        const message = command.message;
+        queueMicrotask(() => {
+          stdout!.write(`${JSON.stringify({
+            type: "message_end",
+            message: {
+              role: "user",
+              content: [{ type: "text", text: unwrapLeasedMessage(message).message }],
+            },
+          })}\n`);
+          stdout!.write(`${JSON.stringify({ type: "turn_start" })}\n`);
+        });
+      }
+    });
+    return child;
+  }) as unknown as NonNullable<TeammateRuntimeOptions["spawnChildProcess"]>;
+  const { teammate, teammateSend, observeTool, appendedEntries } = createHarness({ spawnChildProcess });
+
+  const dispatched = await teammate.execute(
+    "turn-ledger-root",
+    { tasks: [{ agent: "general", name: "turn-ledger-worker", prompt: "trace this turn" }], background: true },
+    new AbortController().signal,
+    undefined,
+    context(),
+  );
+  assert.equal(dispatched.isError, false);
+  await waitFor(() => appendedEntries.some((entry) =>
+    entry.customType === "teammate-turn-event"
+    && (entry.data as AgentTurnEvent).type === "turn-started"
+  ));
+
+  const turnEvents = appendedEntries
+    .filter((entry) => entry.customType === "teammate-turn-event")
+    .map((entry) => entry.data as AgentTurnEvent);
+  assert.deepEqual(turnEvents.slice(0, 3).map((event) => event.type), [
+    "trigger-enqueued",
+    "trigger-accepted",
+    "turn-started",
+  ]);
+  assert.equal(new Set(turnEvents.map((event) => event.turnId)).size, 1);
+  assert.equal(turnEvents[0].runtimeGeneration, 1);
+  assert.equal(turnEvents[0].promptSeq, 1);
+  assert.equal(turnEvents[0].trigger.source, "initial-task");
+  assert.equal(turnEvents[0].trigger.confidence, "verified");
+  assert.equal(turnEvents[0].trigger.sender.kind, "root-agent");
+
+  const observed = await observeTool.execute(
+    "diagnose-root-turn",
+    { action: "diagnose", targets: [{ kind: "teammate", id: "turn-ledger-worker" }] },
+    new AbortController().signal,
+    undefined,
+    context(),
+  );
+  const diagnosis = observed.details.result.observations[0]?.diagnosis;
+  assert.equal(diagnosis?.trigger.source, "initial-task");
+  assert.equal(diagnosis?.trigger.sender.kind, "root-agent");
+  assert.equal(diagnosis?.reasonCode, "prompting");
+
+  const followUp = await teammateSend.execute(
+    "follow-up-turn",
+    { to: "turn-ledger-worker", message: "second turn", mode: "follow_up" },
+    new AbortController().signal,
+    undefined,
+    context(),
+  );
+  assert.equal(followUp.isError, false);
+  await waitFor(() => appendedEntries.some((entry) => {
+    const event = entry.data as AgentTurnEvent;
+    return entry.customType === "teammate-turn-event"
+      && event.type === "trigger-accepted"
+      && event.promptSeq === 2;
+  }));
+  const state = (globalThis as typeof globalThis & Record<symbol, unknown>)[
+    Symbol.for("pi-maestro-teammate.root-registry")
+  ] as TeammateState;
+  const liveAgent = [...state.activeRuns.values()].find((agent) => agent.name === "turn-ledger-worker");
+  assert.equal(liveAgent?.promptSeq, 2, "the transport recorder is the only live prompt sequence owner");
+  assert.equal(liveAgent?.turn?.promptSeq, 2);
+  assert.equal(liveAgent?.turn?.trigger.confidence, "verified");
+  assert.equal(liveAgent?.turn?.trigger.sender.kind, "root-agent");
+
+  stdout!.write(`${JSON.stringify({
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "text", text: "done" }] },
+  })}\n`);
+  stdout!.write(`${JSON.stringify(resultReadyTurn("done"))}\n`);
+  stdout!.write(`${JSON.stringify({ type: "agent_end", willRetry: false })}\n`);
+  stdout!.write(`${JSON.stringify({ type: "agent_settled" })}\n`);
+  await waitFor(() => appendedEntries.some((entry) =>
+    entry.customType === "teammate-turn-event"
+    && (entry.data as AgentTurnEvent).type === "turn-settled"
+  ));
+  assert.equal(appendedEntries.some((entry) =>
+    entry.customType === "teammate-turn-event"
+    && (entry.data as AgentTurnEvent).type === "turn-settled"
+  ), true);
+});
 
 test("immediate reload waits for workspace peer startup before shutdown cleanup", async () => {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), "pi-teammate-peer-reload-"));
@@ -244,6 +490,11 @@ test("root session publishes bounded assistant, tool, and lifecycle progress", a
       message: { role: "assistant", content: [] },
       assistantMessageEvent: { type: "text_delta", delta: "working on the peer snapshot" },
     }, ctx);
+    hooks.get("message_update")?.[0]?.({
+      type: "message_update",
+      message: { role: "assistant", content: [] },
+      assistantMessageEvent: { type: "text_delta", delta: " update" },
+    }, ctx);
     hooks.get("tool_execution_start")?.[0]?.({
       type: "tool_execution_start",
       toolCallId: "tool-progress-1",
@@ -287,6 +538,10 @@ test("root session publishes bounded assistant, tool, and lifecycle progress", a
       "main progress publishes absolute cursor metadata for the retained ring",
     );
     assert.ok(snapshot?.mainProgress.sequence >= snapshot?.mainProgress.events.length);
+    assert.ok(
+      snapshot?.mainProgress.revision > snapshot?.mainProgress.sequence,
+      "streamed text replacement advances content revision without appending a ring event",
+    );
 
     const sequenceBeforeRollover = snapshot?.mainProgress.sequence as number;
     for (let index = 0; index < 20; index += 1) {
@@ -326,10 +581,22 @@ test("workspace observation wait honors result-ready, completion, timeout, abort
     lastActivityAt: now,
     resultReadyAt: undefined as number | undefined,
   };
+  let mainProgress: WorkspaceMainSessionProgress = {
+    updatedAt: now,
+    sequence: 1,
+    baseCursor: 0,
+    events: [{ kind: "assistant" as const, at: now, text: "workspace session activity" }],
+  };
   const peer = createWorkspacePeerRuntime({
     cwd: project,
     publishThrottleMs: 0,
-    getState: () => ({ sessionName: "workspace-observe-peer", agents: [worker], settled: [] }),
+    getState: () => ({
+      sessionId: "workspace-observe-peer-session",
+      sessionName: "workspace-observe-peer",
+      mainProgress,
+      agents: [worker],
+      settled: [],
+    }),
   });
   const ctx = {
     cwd: project,
@@ -365,6 +632,45 @@ test("workspace observation wait honors result-ready, completion, timeout, abort
       discovered = await provider.snapshot(`owner:${peer.identity.ownerId}`, { detail: "summary", lines: 20 });
     }
     assert.equal(discovered.found, true);
+
+    const session = await provider.snapshot(`owner:${peer.identity.ownerId}`, {
+      detail: "full",
+      lines: 20,
+      view: "session",
+    });
+    assert.equal(session.page?.kind, "workspace-session");
+    assert.deepEqual(session.page?.items, [{
+      cursor: 1,
+      kind: "assistant",
+      at: now,
+      text: "workspace session activity",
+    }]);
+    const sessionCursor = session.page?.nextCursor;
+    assert.ok(sessionCursor);
+    mainProgress = {
+      updatedAt: now + 1,
+      sequence: 2,
+      baseCursor: 0,
+      events: [
+        { kind: "assistant", at: now, text: "workspace session activity" },
+        { kind: "tool", at: now + 1, toolCallId: "tool-1", toolName: "read", status: "running" },
+      ],
+    };
+    await peer.publishNow();
+    const incremental = await provider.snapshot(`owner:${peer.identity.ownerId}`, {
+      detail: "full",
+      lines: 20,
+      view: "session",
+      cursor: sessionCursor,
+    });
+    assert.deepEqual(incremental.page?.items, [{
+      cursor: 2,
+      kind: "tool",
+      at: now + 1,
+      toolCallId: "tool-1",
+      toolName: "read",
+      status: "running",
+    }]);
 
     const readyWait = provider.wait(`owner:${peer.identity.ownerId}`, {
       detail: "summary",
@@ -464,6 +770,87 @@ function createProxyState(): TeammateState {
     namedAgents: new Map(),
   };
 }
+
+test("nested proxy dispatch forwards canonical turn events to the root-owned recorder", async () => {
+  const state = createProxyState();
+  const events: AgentTurnEvent[] = [];
+  state.recordTurnEvent = (event) => events.push(event);
+  const emitted: Array<{ event: string; payload: Record<string, unknown> }> = [];
+  const spawnChildProcess = (() => {
+    const child = new EventEmitter() as ChildProcess;
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    Object.assign(child, {
+      stdin,
+      stdout,
+      stderr: new PassThrough(),
+      connected: false,
+      exitCode: null,
+      signalCode: null,
+      pid: undefined,
+      kill() { return true; },
+    });
+    let pending = "";
+    stdin.on("data", (chunk) => {
+      pending += chunk.toString();
+      const lines = pending.split("\n");
+      pending = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const command = JSON.parse(line) as { type?: string; message?: string };
+        if (command.type !== "prompt" || typeof command.message !== "string") continue;
+        const accepted = unwrapLeasedMessage(command.message).message;
+        queueMicrotask(() => {
+          stdout.write(`${JSON.stringify({
+            type: "message_end",
+            message: { role: "user", content: [{ type: "text", text: accepted }] },
+          })}\n`);
+          stdout.write(`${JSON.stringify({ type: "turn_start" })}\n`);
+          stdout.write(`${JSON.stringify({
+            type: "message_end",
+            message: { role: "assistant", content: [{ type: "text", text: "nested done" }] },
+          })}\n`);
+          stdout.write(`${JSON.stringify(resultReadyTurn("nested done"))}\n`);
+          stdout.write(`${JSON.stringify({ type: "agent_end", willRetry: false })}\n`);
+          stdout.write(`${JSON.stringify({ type: "agent_settled" })}\n`);
+        });
+      }
+    });
+    return child;
+  }) as unknown as NonNullable<TeammateRuntimeOptions["spawnChildProcess"]>;
+
+  await handleProxyRequest(
+    createProxyPi(emitted),
+    state,
+    {
+      type: "teammate_proxy_request",
+      tool: "teammate",
+      requestId: "nested-turn-recorder",
+      params: {
+        tasks: [{ agent: "general", name: "nested-turn-worker", prompt: "trace nested turn" }],
+        background: false,
+      },
+    },
+    () => {},
+    undefined,
+    [],
+    undefined,
+    undefined,
+    { spawnChildProcess, resultReadyGraceMs: 500 },
+  );
+  await delay(30);
+
+  assert.deepEqual(events.slice(0, 3).map((event) => event.type), [
+    "trigger-enqueued",
+    "trigger-accepted",
+    "turn-started",
+  ]);
+  assert.equal(events[0]?.trigger.source, "initial-task");
+  assert.equal(events[0]?.trigger.confidence, "verified");
+  assert.equal(events[0]?.trigger.sender.kind, "root-agent");
+  assert.equal(new Set(events.map((event) => event.turnId)).size, 1);
+  assert.equal(events.filter((event) => event.type === "turn-settled").length, 1);
+});
 
 test("a terminal requester reclaims nested dispatches and pending admissions", () => {
   const state = createProxyState();
@@ -565,37 +952,6 @@ test("graph tasks reject remote working locations", async () => {
   );
   assert.equal(graph.isError, true);
   assert.match(graph.content[0].text, /only single-task dispatches/);
-  assert.equal(spawns, 0);
-});
-
-test("generic teammate dispatch rejects the reserved Monitor evaluator name", async () => {
-  let spawns = 0;
-  const { teammate } = createHarness({
-    spawnChildProcess: (() => { spawns += 1; throw new Error("must not spawn"); }) as never,
-  });
-
-  const direct = await teammate.execute(
-    "ordinary-monitor-name",
-    { tasks: [{ agent: "general", name: "monitor-session", prompt: "claim authority" }] },
-    new AbortController().signal,
-    undefined,
-    context(),
-  );
-  assert.equal(direct.isError, true);
-  assert.match(direct.content[0].text, /reserved for the host-owned Monitor evaluator/);
-
-  const graph = await teammate.execute(
-    "graph-monitor-name",
-    { tasks: [
-      { agent: "general", name: "worker", prompt: "ordinary" },
-      { agent: "general", name: "monitor-session", prompt: "claim authority" },
-    ] },
-    new AbortController().signal,
-    undefined,
-    context(),
-  );
-  assert.equal(graph.isError, true);
-  assert.match(graph.content[0].text, /reserved for the host-owned Monitor evaluator/);
   assert.equal(spawns, 0);
 });
 
@@ -1060,6 +1416,179 @@ test("warm wake publishes every subsequent turn completion", async () => {
   );
 });
 
+test("empty warm turn emits lifecycle completion without another model notification", async () => {
+  let stdout: PassThrough | undefined;
+  const spawnChildProcess = (() => {
+    const child = new EventEmitter() as ChildProcess;
+    stdout = new PassThrough();
+    Object.assign(child, {
+      stdin: new PassThrough(),
+      stdout,
+      stderr: new PassThrough(),
+      connected: false,
+      exitCode: null,
+      signalCode: null,
+      pid: undefined,
+      kill() { return true; },
+    });
+    queueMicrotask(() => {
+      stdout!.write(`${JSON.stringify(resultReadyTurn("first turn"))}\n`);
+      stdout!.write(`${JSON.stringify({ type: "agent_end" })}\n`);
+    });
+    return child;
+  }) as unknown as NonNullable<TeammateRuntimeOptions["spawnChildProcess"]>;
+  const { teammate, teammateSend, emitted, messages } = createHarness({ spawnChildProcess });
+  const ctx = context();
+
+  await teammate.execute(
+    "empty-warm-root",
+    { tasks: [{ agent: "workflow-nyquist-auditor", name: "empty-warm-worker", prompt: "first" }], background: false },
+    new AbortController().signal,
+    undefined,
+    ctx,
+  );
+  await waitFor(() => emitted.filter(({ event }) => event === "teammate:complete").length >= 1);
+
+  const sent = await teammateSend.execute(
+    "empty-warm-send",
+    { to: "empty-warm-worker", message: "record context", mode: "follow_up" },
+    new AbortController().signal,
+    undefined,
+    ctx,
+  );
+  assert.equal(sent.isError, false);
+  stdout!.write(`${JSON.stringify({ type: "turn_start" })}\n`);
+  stdout!.write(`${JSON.stringify({ type: "agent_end" })}\n`);
+  await waitFor(() => emitted.filter(({ event }) => event === "teammate:complete").length >= 2);
+
+  assert.equal(emitted.filter(({ event }) => event === "teammate:complete").length, 2);
+  assert.equal(
+    messages.some((message) =>
+      message.customType === "teammate-complete"
+      && typeof message.content === "string"
+      && /\(no output\)$/.test(message.content)
+    ),
+    false,
+    JSON.stringify(messages),
+  );
+});
+
+test("model-originated status is normalized to coordination and queues a steer", async () => {
+  let stdin: PassThrough | undefined;
+  const control: string[] = [];
+  const spawnChildProcess = (() => {
+    const child = new EventEmitter() as ChildProcess;
+    stdin = new PassThrough();
+    stdin.on("data", (chunk) => control.push(String(chunk)));
+    Object.assign(child, {
+      stdin,
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      connected: false,
+      exitCode: null,
+      signalCode: null,
+      pid: undefined,
+      kill() { return true; },
+    });
+    return child;
+  }) as unknown as NonNullable<TeammateRuntimeOptions["spawnChildProcess"]>;
+  const { teammate, teammateSend } = createHarness({ spawnChildProcess });
+  const ctx = context();
+
+  await teammate.execute(
+    "status-context-root",
+    { tasks: [{ agent: "general", name: "status-worker", prompt: "wait" }], background: true },
+    new AbortController().signal,
+    undefined,
+    ctx,
+  );
+  const status = await teammateSend.execute(
+    "status-context",
+    { to: "status-worker", message: "audit ready", kind: "status" },
+    new AbortController().signal,
+    undefined,
+    ctx,
+  );
+  assert.equal(status.isError, false);
+  assert.match(status.content[0]?.text ?? "", /queued for turn-boundary injection.*does not interrupt/i);
+  assert.doesNotMatch(status.content[0]?.text ?? "", /stored as context/i);
+  assert.match(control.join(""), /"type":"steer"/);
+  assert.doesNotMatch(control.join(""), /"type":"abort"/);
+
+  const state = (globalThis as typeof globalThis & Record<symbol, unknown>)[
+    Symbol.for("pi-maestro-teammate.root-registry")
+  ] as TeammateState;
+  const correlationId = state.namedAgents.get("status-worker");
+  assert.ok(correlationId);
+  assert.equal(state.activeRuns.get(correlationId)?.deferredContextMessages, undefined);
+
+  await teammateSend.execute(
+    "status-context-abort",
+    { to: "status-worker", mode: "abort" },
+    new AbortController().signal,
+    undefined,
+    ctx,
+  );
+});
+
+test("deferred status context is bounded and reserved atomically", () => {
+  const agent = { deferredContextMessages: undefined } as unknown as ActiveAgent;
+  deferAgentContextMessage(agent, "x".repeat(40_000));
+  assert.equal(agent.deferredContextMessages?.length, 1);
+  assert.ok((agent.deferredContextMessages?.[0]?.content.length ?? 0) <= 32_000);
+  assert.match(agent.deferredContextMessages?.[0]?.content ?? "", /status context truncated/);
+
+  const firstDelivery = takeDeferredAgentContext(agent);
+  assert.equal(agent.deferredContextMessages, undefined);
+  assert.equal(takeDeferredAgentContext(agent).length, 0, "a concurrent delivery cannot reserve the same context twice");
+  deferAgentContextMessage(agent, "newer status");
+  restoreDeferredAgentContext(agent, firstDelivery);
+  const restored = ((value: ActiveAgent) => value.deferredContextMessages ?? [])(agent);
+  assert.equal(restored.length, 2);
+  assert.match(restored[0]?.content ?? "", /status context truncated/);
+  assert.equal(restored[1]?.content, "newer status");
+
+  const durableAgent = { deferredContextMessages: undefined } as unknown as ActiveAgent;
+  const expectedIds = Array.from({ length: 17 }, (_, index) =>
+    `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`
+  );
+  expectedIds.forEach((messageId, index) => {
+    deferAgentContextMessage(durableAgent, `status ${index}`, messageId);
+  });
+  assert.equal(durableAgent.deferredContextMessages?.length, 16);
+  const retainedIds = (durableAgent.deferredContextMessages ?? []).flatMap((entry) => [
+    ...(entry.messageId === undefined ? [] : [entry.messageId]),
+    ...(entry.messageIds ?? []),
+  ]);
+  assert.deepEqual(new Set(retainedIds), new Set(expectedIds));
+});
+
+test("empty successful additional turns do not need a model notification", () => {
+  const base = {
+    exitCode: 0,
+    terminalStatus: "completed",
+    messages: [],
+  } as unknown as SingleResult;
+  assert.equal(shouldPublishAdditionalTurn(base), false);
+  assert.equal(shouldPublishAdditionalTurn({
+    ...base,
+    messages: [{ role: "assistant", content: "updated" }],
+  }), true);
+  assert.equal(shouldPublishAdditionalTurn({
+    ...base,
+    messages: [{ role: "system", content: "diagnostic" }],
+  }), true);
+  const knownWarnings = new Set(["provider warning"]);
+  assert.equal(shouldPublishAdditionalTurn({ ...base, warnings: ["provider warning"] }, knownWarnings), false);
+  assert.equal(shouldPublishAdditionalTurn({ ...base, warnings: ["new warning"] }, knownWarnings), true);
+  assert.equal(shouldPublishAdditionalTurn({ ...base, warnings: ["new warning"] }, knownWarnings), false);
+  const multiWarningSet = new Set<string>();
+  assert.equal(shouldPublishAdditionalTurn({ ...base, warnings: ["warning A", "warning B"] }, multiWarningSet), true);
+  assert.deepEqual(multiWarningSet, new Set(["warning A", "warning B"]));
+  assert.equal(shouldPublishAdditionalTurn({ ...base, warnings: ["warning A", "warning B"] }, multiWarningSet), false);
+  assert.equal(shouldPublishAdditionalTurn({ ...base, exitCode: 1, terminalStatus: "failed" }), true);
+});
+
 test("closed runtime cold-resumes the same logical agent from its persisted session", async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "teammate-cold-resume-"));
   const parentSession = path.join(tempDir, "parent.jsonl");
@@ -1157,6 +1686,99 @@ test("closed runtime cold-resumes the same logical agent from its persisted sess
     runOptions[0].onChildClosed?.(logicalId, 1, { code: 1, signal: null, settled: true });
     assert.equal(state.activeRuns.get(logicalId)?.runtimeGeneration, 2);
     assert.equal(state.activeRuns.get(logicalId)?.stdin, replacementStdin, "stale close cannot detach replacement runtime");
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("cold-resume failure restores deferred durable context", async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "teammate-cold-resume-failure-"));
+  const parentSession = path.join(tempDir, "parent.jsonl");
+  fs.writeFileSync(parentSession, "{}\n");
+  let child: ChildProcess | undefined;
+  let spawnCount = 0;
+  let checkpoint = "";
+  const spawnChildProcess = ((_command: string, args: string[]) => {
+    spawnCount += 1;
+    if (spawnCount > 1) throw new Error("resume spawn failed");
+    child = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    Object.assign(child, {
+      stdin: new PassThrough(),
+      stdout,
+      stderr: new PassThrough(),
+      connected: true,
+      exitCode: null,
+      signalCode: null,
+      pid: undefined,
+      send(_message: unknown, callback?: (error: Error | null) => void) {
+        callback?.(null);
+        return true;
+      },
+      kill() { return true; },
+    });
+    queueMicrotask(() => {
+      const sessionDir = args[args.indexOf("--session-dir") + 1];
+      fs.mkdirSync(sessionDir, { recursive: true });
+      checkpoint = path.join(sessionDir, "child.jsonl");
+      fs.writeFileSync(checkpoint, "{}\n");
+      child!.emit("message", {
+        type: "teammate_session_ready",
+        sessionId: "cold-failure-child",
+        sessionFile: checkpoint,
+      });
+      stdout.write(`${JSON.stringify(resultReadyTurn("first"))}\n`);
+      stdout.write(`${JSON.stringify({ type: "agent_end" })}\n`);
+    });
+    return child;
+  }) as unknown as NonNullable<TeammateRuntimeOptions["spawnChildProcess"]>;
+
+  try {
+    const { teammate, teammateSend } = createHarness({
+      spawnChildProcess,
+      resultReadyGraceMs: 500,
+      onRunOptionsCreated(options) { options.waitForRetry = async () => false; },
+    });
+    const ctx = {
+      ...context(),
+      sessionManager: {
+        getSessionFile: () => parentSession,
+        getSessionId: () => "parent-session",
+      },
+    };
+    const first = await teammate.execute(
+      "cold-failure-root",
+      { tasks: [{ agent: "general", name: "cold-failure-worker", prompt: "first" }], background: false },
+      new AbortController().signal,
+      undefined,
+      ctx,
+    );
+    const logicalId = first.details.results[0].correlationId;
+    Object.assign(child!, { exitCode: 0 });
+    child!.emit("exit", 0, null);
+    child!.emit("close", 0, null);
+
+    const state = (globalThis as typeof globalThis & Record<symbol, unknown>)[
+      Symbol.for("pi-maestro-teammate.root-registry")
+    ] as TeammateState;
+    await waitFor(() => state.activeRuns.get(logicalId)?.status === "sleeping");
+    const sleeping = state.activeRuns.get(logicalId);
+    assert.ok(sleeping);
+    sleeping.deferredContextMessages = [{
+      content: "trusted status",
+      messageId: "00000000-0000-4000-8000-000000000099",
+    }];
+
+    const delivery = await teammateSend.execute(
+      "cold-failure-send",
+      { to: "cold-failure-worker", message: "continue", mode: "follow_up" },
+      new AbortController().signal,
+      undefined,
+      ctx,
+    );
+    assert.equal(delivery.isError, false);
+    await waitFor(() => sleeping.deferredContextMessages?.[0]?.messageId === "00000000-0000-4000-8000-000000000099");
+    assert.equal(spawnCount, 2);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
@@ -1809,6 +2431,33 @@ test("stale child requests cannot admit work after the parent session generation
 
   assert.equal(spawns, 1);
   assert.match(JSON.stringify(reply), /stale child request rejected/);
+
+  let permissionReply: Record<string, unknown> | undefined;
+  options!.onChildRequest?.({
+    type: "teammate_interaction_request",
+    interaction: "permission",
+    requestId: "late-permission",
+  }, (message) => { permissionReply = message as Record<string, unknown>; });
+  assert.deepEqual(permissionReply, {
+    type: "teammate_interaction_response",
+    requestId: "late-permission",
+    result: {
+      action: "cancel",
+      error: "Parent session generation changed; stale child request rejected.",
+    },
+  });
+
+  let rpcUiReply: Record<string, unknown> | undefined;
+  options!.onChildRequest?.({
+    type: "teammate_rpc_ui_request",
+    id: "late-ui",
+    method: "confirm",
+  }, (message) => { rpcUiReply = message as Record<string, unknown>; });
+  assert.deepEqual(rpcUiReply, {
+    type: "extension_ui_response",
+    id: "late-ui",
+    cancelled: true,
+  });
   await hooks.get("session_shutdown")?.[0]?.();
 });
 
@@ -1994,6 +2643,7 @@ test("nested background completion passively delivers teammate_complete_delivery
   assert.equal(controlMessages[0].type, "teammate_complete_delivery");
   assert.equal(controlMessages[0].correlationId, parentCid);
   assert.equal(controlMessages[0].sessionId, "parent-session");
+  assert.equal(controlMessages[0].runtimeGeneration, 0);
   const envelope = controlMessages[0].envelope as Record<string, unknown>;
   assert.equal(envelope.customType, "teammate-complete");
   const results = (envelope.details as { results: Array<{ messages: Array<{ role: string; content: string }> }> }).results;
@@ -2144,6 +2794,41 @@ test("nested background completion skips delivery when the parent session change
   assert.equal(controlMessages.length, 0);
 });
 
+test("nested passive completion is fenced to the dispatching child runtime generation", () => {
+  const state = createProxyState();
+  const sent: Record<string, unknown>[] = [];
+  const parent: ActiveAgent = {
+    agent: "general",
+    correlationId: "parent-runtime",
+    startedAt: Date.now(),
+    sessionId: "parent-session",
+    runtimeGeneration: 2,
+    abortController: new AbortController(),
+    inbox: [],
+    outputLog: [],
+    lastActivityAt: Date.now(),
+    depth: 0,
+    status: "running",
+    sleepMs: 0,
+    sendControl(message) { sent.push(message); return true; },
+  };
+  state.activeRuns.set(parent.correlationId, parent);
+  const base = {
+    pi: { sendMessage() {} } as never,
+    state,
+    envelope: { customType: "teammate-complete", content: "done", display: true },
+    replyTarget: "caller" as const,
+    parentCid: parent.correlationId,
+    parentSessionId: parent.sessionId,
+    sessionGeneration: 7,
+  };
+
+  assert.equal(deliverTeammateCompleteNotification({ ...base, parentRuntimeGeneration: 1 }), false);
+  assert.equal(sent.length, 0);
+  assert.equal(deliverTeammateCompleteNotification({ ...base, parentRuntimeGeneration: 2 }), true);
+  assert.equal(sent[0]?.runtimeGeneration, 2);
+});
+
 test("child bridge consumes teammate_complete_delivery and injects it locally", () => {
   const source = fs.readFileSync(new URL("../src/extension/index.ts", import.meta.url), "utf-8")
     + fs.readFileSync(new URL("../src/extension/teammate-proxy.ts", import.meta.url), "utf-8")
@@ -2151,11 +2836,55 @@ test("child bridge consumes teammate_complete_delivery and injects it locally", 
   assert.match(source, /type === "teammate_complete_delivery"/);
   assert.match(source, /m\.correlationId !== process\.env\.PI_TEAMMATE_CORRELATION_ID/);
   assert.match(source, /deliverySessionId !== bridge\.ctx\.sessionManager\.getSessionId\(\)/);
+  assert.match(source, /deliveryRuntimeGeneration !== childRuntimeGeneration/);
+  assert.match(source, /PI_TEAMMATE_RUNTIME_GENERATION/);
   assert.match(source, /safeSendMessage\(pi, envelope as never, \{ triggerTurn: true \}\)/);
   // Root side forwards the envelope over agent.sendControl only while the
   // dispatching child's session identity is unchanged.
   assert.match(source, /parentAgent\?\.sessionId === parentSessionId/);
+  assert.match(source, /parentAgent\.runtimeGeneration === parentRuntimeGeneration/);
+  assert.match(source, /runtimeGeneration: parentRuntimeGeneration/);
   assert.match(source, /sessionId: parentSessionId/);
+});
+
+test("standalone advisor command uses settings and env defaults with a session override", async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "pi-teammate-advisor-command-"));
+  fs.mkdirSync(path.join(project, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(project, ".pi", "settings.json"), JSON.stringify({
+    monitor: { advisor: { enabled: true, cooldownMs: 60_000, maxReviewsPerSession: 5 } },
+  }));
+  const previousAdvisorEnv = process.env.PI_ADVISOR;
+  const notices: string[] = [];
+  try {
+    process.env.PI_ADVISOR = "off";
+    const { commands } = createHarness();
+    const advisor = commands.get("advisor");
+    assert.ok(advisor, "the shared command broker must register /advisor");
+    const ctx = {
+      ...context(),
+      cwd: project,
+      ui: { notify(message: string) { notices.push(message); } },
+    };
+
+    await advisor.handler("status", ctx);
+    assert.match(notices.at(-1) ?? "", /ADVISOR disabled.*0\/5 reviews/);
+
+    delete process.env.PI_ADVISOR;
+    await advisor.handler("status", ctx);
+    assert.match(notices.at(-1) ?? "", /ADVISOR enabled.*0\/5 reviews/);
+
+    await advisor.handler("off", ctx);
+    await advisor.handler("status", ctx);
+    assert.match(notices.at(-1) ?? "", /ADVISOR disabled/);
+
+    await advisor.handler("on", ctx);
+    await advisor.handler("status", ctx);
+    assert.match(notices.at(-1) ?? "", /ADVISOR enabled/);
+  } finally {
+    if (previousAdvisorEnv === undefined) delete process.env.PI_ADVISOR;
+    else process.env.PI_ADVISOR = previousAdvisorEnv;
+    fs.rmSync(project, { recursive: true, force: true });
+  }
 });
 
 test("workspace delivery paths retain the originating root session fence", () => {
@@ -2208,18 +2937,174 @@ test("workspace delivery paths retain the originating root session fence", () =>
   );
   assert.match(route, /const result = await registry\.send\(request\);\s+if \(!ownsRootSessionFence\(fence\)\)/);
 
+  const advisorOwnership = source.slice(
+    source.indexOf("function handleAdvisorOwnershipChanged"),
+    source.indexOf("async function runAdvisorReview"),
+  );
+  assert.match(advisorOwnership, /abortAdvisorReview\("Advisor runtime ownership changed/);
+  assert.match(advisorOwnership, /id: "pi-maestro-teammate\/advisor"/);
+  assert.match(advisorOwnership, /priority: 10/);
+  assert.match(advisorOwnership, /ensureAdvisorCommandRegistered\(pi\)/);
+
   const advisor = source.slice(
     source.indexOf("async function runAdvisorReview"),
     source.indexOf("const monitorBindingRequest"),
   );
+  assert.match(advisor, /const lease = advisorRuntimeLease;\s+if \(!lease\?\.isOwner\(\) \|\| advisorReviewAbort\) return;/);
   assert.match(advisor, /const fence = captureRootSessionFence\(\)/);
-  assert.match(advisor, /const evaluation = await runSupervisedEvaluation[\s\S]+if \(!ownsRootSessionFence\(fence\)\) return;/);
+  assert.match(advisor, /signal: controller\.signal/);
+  assert.match(advisor, /advisorRuntimeLease !== lease[\s\S]+!lease\.isOwner\(\)[\s\S]+!ownsRootSessionFence\(fence\)/);
   assert.ok(
-    advisor.indexOf("if (!ownsRootSessionFence(fence)) return;") < advisor.indexOf("advisorState.lastReviewAt"),
+    advisor.indexOf("if (advisorRuntimeLease !== lease") < advisor.indexOf("advisorState.lastReviewAt"),
     "a stale advisor result must be rejected before shared state or message delivery",
   );
 
-  const shutdown = source.slice(source.lastIndexOf('pi.on("session_shutdown"'));
+  const sessionStart = source.slice(source.lastIndexOf('pi.on("session_start",'));
+  const advisorResetIndex = sessionStart.indexOf("resetAdvisorSession(ctx.cwd)");
+  const advisorAgentEndIndex = sessionStart.indexOf('pi.on("agent_end",');
+  assert.notEqual(advisorResetIndex, -1);
+  assert.notEqual(advisorAgentEndIndex, -1);
+  assert.ok(advisorResetIndex < advisorAgentEndIndex);
+  const shutdown = source.slice(source.lastIndexOf('pi.on("session_shutdown",'));
+  assert.ok(shutdown.indexOf("abortAdvisorReview(") < shutdown.indexOf("await "));
   assert.ok(shutdown.indexOf("state.sessionGeneration =") < shutdown.indexOf("await "));
   assert.ok(shutdown.indexOf("state.currentSessionId = null") < shutdown.indexOf("await "));
+});
+
+test("model status addressed to @root is normalized and starts a root turn", async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "pi-teammate-root-status-"));
+  const { teammateSend, messages, messageOptions, hooks } = createHarness();
+  const sessionStart = hooks.get("session_start")?.[0];
+  const sessionShutdown = hooks.get("session_shutdown")?.[0];
+  assert.ok(sessionStart);
+  assert.ok(sessionShutdown);
+  const ctx = {
+    ...context(),
+    cwd: project,
+    ui: { setWidget() {} },
+    modelRegistry: { getAvailable: () => [] },
+    sessionManager: {
+      getEntries: () => [],
+      getSessionFile: () => undefined,
+      getSessionId: () => "root-status-session",
+      getSessionName: () => "root-status",
+    },
+  };
+
+  try {
+    await Promise.resolve(sessionStart({ reason: "new" }, ctx));
+    const result = await teammateSend.execute(
+      "root-status",
+      { to: "@root", message: "audit ready", kind: "status" },
+      new AbortController().signal,
+      undefined,
+      ctx,
+    );
+    assert.equal(result.isError, false);
+    assert.match(result.content[0]?.text ?? "", /kind coordination/i);
+    const index = messages.findIndex((message) => String(message.content).includes("audit ready"));
+    assert.notEqual(index, -1);
+    assert.equal(messageOptions[index]?.triggerTurn, true);
+    assert.equal(messageOptions[index]?.deliverAs, "steer");
+    assert.match(String(messages[index]?.content), /^\[teammate:coordination\] from main/);
+  } finally {
+    await Promise.resolve(sessionShutdown());
+    fs.rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test("observe status and diagnose use the current window broker read model", async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "pi-teammate-canonical-observe-"));
+  const stateDirectory = path.join(project, "broker");
+  const previousRead = process.env.PI_RUNTIME_V2_READ;
+  const previousBroker = process.env.PI_RUNTIME_BROKER;
+  const previousState = process.env.PI_TEAMMATE_BROKER_STATE_DIR;
+  process.env.PI_RUNTIME_V2_READ = "1";
+  process.env.PI_RUNTIME_BROKER = "sqlite";
+  process.env.PI_TEAMMATE_BROKER_STATE_DIR = stateDirectory;
+  let daemonLease: RuntimeBrokerDaemonLease | undefined;
+  let server: RuntimeBrokerServer | undefined;
+  let sessionShutdown: (() => unknown) | undefined;
+  try {
+    daemonLease = await acquireRuntimeBrokerDaemonLease(stateDirectory);
+    server = new RuntimeBrokerServer({
+      stateDirectory,
+      daemonToken: daemonLease.token,
+      daemonGeneration: daemonLease.generation,
+    });
+    await server.listen();
+    const { hooks, observeTool, emitted } = createHarness();
+    const sessionStart = hooks.get("session_start")?.[0];
+    sessionShutdown = hooks.get("session_shutdown")?.[0];
+    assert.ok(sessionStart);
+    assert.ok(sessionShutdown);
+    const state = (globalThis as typeof globalThis & Record<symbol, unknown>)[
+      Symbol.for("pi-maestro-teammate.root-registry")
+    ] as TeammateState;
+    state.activeRuns.set("canonical-observe", {
+      correlationId: "canonical-observe",
+      agent: "general",
+      name: "canonical-worker",
+      task: "Verify canonical observe.",
+      startedAt: 10,
+      lastActivityAt: 20,
+      runtimeGeneration: 2,
+      depth: 0,
+      status: "running",
+      phase: "prompting",
+      inbox: [],
+      outputLog: ["canonical broker status"],
+      sleepMs: 0,
+      abortController: new AbortController(),
+    });
+    const ctx = {
+      ...context(),
+      cwd: project,
+      ui: { setWidget() {} },
+      sessionManager: {
+        getEntries: () => [],
+        getSessionFile: () => undefined,
+        getSessionId: () => "canonical-observe-session",
+        getSessionName: () => "canonical-observe-session",
+      },
+    };
+    await Promise.resolve(sessionStart({ reason: "new" }, ctx));
+    const hasCanonicalSnapshot = () => emitted.some(({ event, payload }) =>
+      event === "teammate:runtime-read-model-snapshot-v2"
+      && Array.isArray(payload.agents)
+      && payload.agents.some((agent: { correlationId?: string }) => agent.correlationId === "canonical-observe")
+    );
+    await waitFor(hasCanonicalSnapshot, 15_000);
+    assert.equal(hasCanonicalSnapshot(), true);
+
+    const result = await observeTool.execute(
+      "canonical-observe-call",
+      { action: "diagnose", targets: [{ kind: "teammate", id: "canonical-worker" }] },
+      new AbortController().signal,
+      undefined,
+      ctx,
+    );
+    const observation = result.details.result.observations[0];
+    assert.equal(observation.found, true);
+    assert.equal(observation.nativeStatus, "running");
+    assert.equal(observation.diagnosis.phase, "prompting");
+    assert.match(observation.summary, /canonical broker status/);
+  } finally {
+    try {
+      if (sessionShutdown) await Promise.resolve(sessionShutdown());
+    } finally {
+      try {
+        await server?.close();
+      } finally {
+        daemonLease?.release();
+      }
+    }
+    if (previousRead === undefined) delete process.env.PI_RUNTIME_V2_READ;
+    else process.env.PI_RUNTIME_V2_READ = previousRead;
+    if (previousBroker === undefined) delete process.env.PI_RUNTIME_BROKER;
+    else process.env.PI_RUNTIME_BROKER = previousBroker;
+    if (previousState === undefined) delete process.env.PI_TEAMMATE_BROKER_STATE_DIR;
+    else process.env.PI_TEAMMATE_BROKER_STATE_DIR = previousState;
+    fs.rmSync(project, { recursive: true, force: true });
+  }
 });

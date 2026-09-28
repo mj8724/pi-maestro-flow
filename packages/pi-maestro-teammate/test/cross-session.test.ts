@@ -4,16 +4,15 @@ import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { handleProxyRequest } from "../src/extension/index.ts";
-import type { SessionMessageResult } from "../src/sessions/session-core.ts";
+import type { SessionMessageRequest, SessionMessageResult } from "../src/sessions/session-core.ts";
 import {
   formatWorkspacePeerWindowListings,
   type WorkspacePeerWindowListing,
 } from "../src/extension/workspace-peers.ts";
-import { SessionSendOverlay, type SessionSendOverlayResult } from "../src/tui/session-send-overlay.ts";
-import type { MonitorSessionRow } from "../src/tui/monitor-overlay.ts";
-import type { TeammateState } from "../src/shared/types.ts";
+import { SessionSendOverlay, type SessionSelectionRow, type SessionSendOverlayResult } from "../src/tui/session-send-overlay.ts";
+import type { ActiveAgent, TeammateState } from "../src/shared/types.ts";
 
-function row(overrides: Partial<MonitorSessionRow> = {}): MonitorSessionRow {
+function row(overrides: Partial<SessionSelectionRow> = {}): SessionSelectionRow {
   return {
     correlationId: "owner:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     displayName: "remote-window",
@@ -21,7 +20,6 @@ function row(overrides: Partial<MonitorSessionRow> = {}): MonitorSessionRow {
     status: "running",
     idleSeconds: 0,
     source: "remote:aaaaaa",
-    bound: false,
     kind: "window",
     ownerId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     bindable: true,
@@ -43,6 +41,10 @@ test("session send overlay selects a peer window and submits the message", () =>
   // Non-bindable local rows are removed from the picker. Select the peer,
   // enter the message, and submit it.
   overlay.handleInput(" ");
+  const preview = overlay.render(120).join("\n");
+  assert.match(preview, /remote-window.*id=aaaaaaaa/);
+  assert.match(preview, /ID: owner:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/);
+
   overlay.handleInput("\t");
   overlay.handleInput("check the deployment");
   overlay.handleInput("\r");
@@ -51,6 +53,29 @@ test("session send overlay selects a peer window and submits the message", () =>
     target: "owner:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     message: "check the deployment",
   });
+});
+
+test("session send overlay submits a canonical remote agent target", () => {
+  let result: SessionSendOverlayResult | null | undefined;
+  const target = "owner:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:agent-correlation-id";
+  const overlay = new SessionSendOverlay({
+    getSessions: () => [row({
+      correlationId: target,
+      displayName: "audit-agent",
+      agentRole: "reviewer",
+      kind: "agent",
+    })],
+    close: (value) => { result = value; },
+  });
+  overlay.setRequestRender(() => {});
+
+  overlay.handleInput(" ");
+  assert.match(overlay.render(120).join("\n"), /ID: owner:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:agent-correlation-id/);
+  overlay.handleInput("\t");
+  overlay.handleInput("review the change");
+  overlay.handleInput("\r");
+
+  assert.deepEqual(result, { target, message: "review the change" });
 });
 
 test("session send overlay refuses an empty message and accepts portable Escape encodings", () => {
@@ -143,8 +168,9 @@ async function proxyWorkspace(
   params: Record<string, unknown>,
   send?: (target: string, message: string, mode: "steer" | "follow_up") => Promise<boolean>,
   stateValue: TeammateState = proxyState(),
-  sessionSend?: (request: { selector: string; message: string; mode: "steer" | "follow_up" | "abort" }) => Promise<SessionMessageResult>,
+  sessionSend?: (request: SessionMessageRequest) => Promise<SessionMessageResult>,
   allowCrossSession = true,
+  spawnedBy?: string,
 ): Promise<Record<string, unknown>> {
   let response: Record<string, unknown> | undefined;
   await handleProxyRequest(
@@ -152,7 +178,7 @@ async function proxyWorkspace(
     stateValue,
     { tool, requestId: `${tool}-workspace-request`, params },
     (message) => { response = message as Record<string, unknown>; },
-    undefined,
+    spawnedBy,
     [],
     undefined,
     undefined,
@@ -208,6 +234,108 @@ test("regular child proxy rejects cross-window list and observe but allows send"
   assert.equal((deniedObserve.result as { isError?: boolean }).isError, true);
 });
 
+test("child proxy normalizes legacy status to coordination when routing to @root", async () => {
+  let captured: SessionMessageRequest | undefined;
+  const routed = await proxyWorkspace(
+    "teammate-send",
+    { to: "@root", message: "audit ready", kind: "status" },
+    undefined,
+    proxyState(),
+    async (request) => {
+      captured = request;
+      return {
+        delivered: true,
+        transport: "local-root",
+        receipt: {
+          requestedMode: "steer",
+          effectiveMode: "steer",
+          deliveryStage: "injected",
+        },
+      };
+    },
+  );
+
+  assert.equal(captured?.selector, "@root");
+  assert.equal(captured?.messageKind, "coordination");
+  assert.equal(captured?.mode, "steer");
+  const result = routed.result as { isError?: boolean; content?: Array<{ text?: string }> };
+  assert.equal(result.isError, false);
+  assert.match(result.content?.[0]?.text ?? "", /injected.*root session/i);
+});
+
+test("child proxy blocks routine root coordination unless the dispatch explicitly authorizes it", async () => {
+  const correlationId = "child-root-policy";
+  const state = proxyState();
+  const child = {
+    agent: "explorer",
+    correlationId,
+    task: "Inspect the code and return one final result.",
+    startedAt: 1,
+    lastActivityAt: 1,
+    status: "running",
+    inbox: [],
+    outputLog: [],
+    abortController: new AbortController(),
+    sleepMs: 0,
+    depth: 0,
+  } as ActiveAgent;
+  state.activeRuns.set(correlationId, child);
+
+  let deliveries = 0;
+  const sessionSend = async (): Promise<SessionMessageResult> => {
+    deliveries += 1;
+    return { delivered: true, transport: "local-root" };
+  };
+  const denied = await proxyWorkspace(
+    "teammate-send",
+    { to: "@root", message: "incremental finding" },
+    undefined,
+    state,
+    sessionSend,
+    true,
+    correlationId,
+  );
+  const deniedResult = denied.result as { isError?: boolean; content?: Array<{ text?: string }> };
+  assert.equal(deniedResult.isError, true);
+  assert.match(deniedResult.content?.[0]?.text ?? "", /Return findings in the final result/);
+  assert.equal(deliveries, 0);
+
+  child.task = "Report the consolidated answer with teammate-send to @root.";
+  const authorized = await proxyWorkspace(
+    "teammate-send",
+    { to: "@root", message: "consolidated result" },
+    undefined,
+    state,
+    sessionSend,
+    true,
+    correlationId,
+  );
+  assert.equal((authorized.result as { isError?: boolean }).isError, false);
+  assert.equal(deliveries, 1);
+
+  child.task = "Inspect the code and return one final result.";
+  const blocker = await proxyWorkspace(
+    "teammate-send",
+    { to: "@root", message: "Need a user decision", kind: "request" },
+    undefined,
+    state,
+    sessionSend,
+    true,
+    correlationId,
+  );
+  assert.equal((blocker.result as { isError?: boolean }).isError, false);
+  assert.equal(deliveries, 2);
+});
+
+test("nested proxy dispatch preserves root session routing at deeper levels", async () => {
+  const source = await readFile(new URL("../src/extension/teammate-proxy.ts", import.meta.url), "utf8");
+  assert.match(
+    source,
+    /workspacePeerSend,\s*workspacePeerList,\s*sessionSend,\s*\);/,
+    "recursive handleProxyRequest must forward sessionSend so depth-3 children retain @root routing",
+  );
+});
+
 test("root and child proxy window views share bounded contextual formatting", async () => {
   const listed = await proxyWorkspace("teammate-list", { view: "windows" });
   const listResult = listed.result as { isError?: boolean; content?: Array<{ text?: string }> };
@@ -225,6 +353,8 @@ test("root and child proxy window views share bounded contextual formatting", as
   ]);
   assert.match(rootSource, /formatWorkspacePeerWindowListings\(entries\)/);
   assert.match(proxySource, /formatWorkspacePeerWindowListings\(entries\)/);
+  assert.match(rootSource, /triggerTurn: sessionMessageTriggersTurn\(effectiveMessageKind\)/);
+  assert.match(rootSource, /messageKind: effectiveMessageKind,\s*preparedDelivery:/);
 });
 
 test("child proxy preserves queued delivery receipts and timeout ambiguity", async () => {
@@ -235,12 +365,13 @@ test("child proxy preserves queued delivery receipts and timeout ambiguity", asy
     undefined,
     proxyState(),
     async (request) => {
-      assert.equal(request.mode, "follow_up");
+      assert.equal(request.mode, "steer");
+      assert.equal(request.messageKind, "coordination");
       return {
         delivered: true,
         receipt: {
-          requestedMode: "follow_up",
-          effectiveMode: "follow_up",
+          requestedMode: "steer",
+          effectiveMode: "steer",
           deliveryStage: "queued",
           publicationStage: "accepted",
           messageId: "queued-message",
@@ -254,7 +385,7 @@ test("child proxy preserves queued delivery receipts and timeout ambiguity", asy
     details?: { receipt?: { messageId?: string } };
   };
   assert.equal(queuedResult.isError, false);
-  assert.match(queuedResult.content?.[0]?.text ?? "", /requested steer, effective follow_up/);
+  assert.match(queuedResult.content?.[0]?.text ?? "", /requested steer, effective steer/);
   assert.match(queuedResult.content?.[0]?.text ?? "", /may not yet be consumed; do not resend/);
   assert.equal(queuedResult.details?.receipt?.messageId, "queued-message");
 
@@ -315,7 +446,7 @@ test("child proxy prefers a local owner-prefixed agent name", async () => {
     outputLog: [],
     lastActivityAt: now,
     depth: 0,
-    status: "running",
+    status: "completed",
     sleepMs: 0,
   } as never);
 
@@ -332,7 +463,9 @@ test("child proxy prefers a local owner-prefixed agent name", async () => {
   const result = envelope.result as { isError?: boolean; content?: Array<{ text?: string }> };
   assert.equal(remoteCalled, false);
   assert.equal(result.isError, true);
-  assert.match(result.content?.[0]?.text ?? "", /no restorable runtime/);
+  assert.match(result.content?.[0]?.text ?? "", /has completed and has no restorable runtime/);
+  assert.match(result.content?.[0]?.text ?? "", /Dispatch a new teammate/);
+  assert.match(result.content?.[0]?.text ?? "", /tasks\[\]\.briefing/);
 });
 
 test("child proxy rejects cross-session abort", async () => {
@@ -363,7 +496,7 @@ test("child proxy routes local teammate-send through the session host callback",
     status: "running",
     sleepMs: 0,
   } as never);
-  const routed: Array<{ selector: string; message: string; mode: string }> = [];
+  const routed: unknown[] = [];
 
   const envelope = await proxyWorkspace(
     "teammate-send",
@@ -385,5 +518,18 @@ test("child proxy routes local teammate-send through the session host callback",
     message: "use the registry",
     mode: "follow_up",
     messageKind: "coordination",
+    provenance: {
+      version: 1,
+      messageId: "teammate-send-workspace-request",
+      source: "session-router",
+      messageKind: "coordination",
+      deliveryMode: "follow_up",
+      confidence: "verified",
+      sender: {
+        kind: "root-agent",
+        ownerId: `process-${process.pid}`,
+        label: "main",
+      },
+    },
   }]);
 });

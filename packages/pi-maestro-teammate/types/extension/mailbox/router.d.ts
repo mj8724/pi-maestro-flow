@@ -2,6 +2,7 @@
  * Mailbox router: route validation, authority revalidation, quota admission,
  * and fenced-queue semantics.
  */
+import { type MessageProvenanceV1 } from "../../shared/types.ts";
 import { MailboxFileStore } from "./file-store.ts";
 import { QuotaAdmission } from "./gc.ts";
 import { type MailboxDeliveryMode, type MailboxEnvelope, type MailboxEnqueueResult, type MailboxMessageKind } from "./types.ts";
@@ -26,6 +27,8 @@ export interface MailboxAuthority {
     managesRecipient(recipientCorrelationId: string): boolean;
 }
 export interface MailboxEnqueueRequest {
+    /** Stable caller-selected UUID for retry/receipt reconciliation. */
+    messageId?: string;
     workspaceId: string;
     teamId: string;
     senderId: string;
@@ -33,7 +36,10 @@ export interface MailboxEnqueueRequest {
     recipientCorrelationId: string;
     kind: MailboxMessageKind;
     mode: MailboxDeliveryMode;
+    /** Route capabilities frozen into the immutable envelope. Defaults to [mode]. */
+    capabilities?: readonly string[];
     payload: string;
+    provenance?: MessageProvenanceV1;
     requestId?: string;
     correlationId?: string;
 }
@@ -66,3 +72,5 @@ export declare class MailboxRouter {
         reason?: string;
     }>;
 }
+/** Hash only caller-controlled logical request data, never generated timestamps/messageIds. */
+export declare function computeMailboxRequestHash(request: MailboxEnqueueRequest): string;

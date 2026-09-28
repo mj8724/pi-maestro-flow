@@ -39,6 +39,7 @@ flowchart LR
     "reserveTokens": 16384,
     "keepRecentTokens": 20000,
     "model": "provider/compaction-model",
+    "newContext": { "enabled": true },
     "soft": {
       "enabled": true,
       "nudgeRatio": 0.7,
@@ -52,6 +53,8 @@ flowchart LR
   }
 }
 ```
+
+`compaction.newContext.enabled` 默认开启；项目级字段覆盖用户级字段。显式关闭时，`new_context` 不存在于模型工具面，`session_history` 仍可用于普通历史读取，但 `timeline` / `read_checkpoint` 会 fail closed；开启时 `new_context` 在 Session 启动或下一 Agent turn 前出现，并启用这两个 checkpoint 恢复动作。Cockpit 统一设置面板会在未配置覆盖时显示 effective value，并允许用 `Space` 切换当前 scope、`Ctrl+S` 保存。该开关不改变 automatic compact 的 token 阈值。
 
 ## 各插件的设置面
 
@@ -89,4 +92,5 @@ flowchart LR
 
 - [API Provider 与模型故障转移](/guides/api-provider-config) — 模型与熔断配置
 - [Compaction 容量管理](/guides/compaction-config) — 压缩阈值配置
+- [New Context 确定性上下文重置](/guides/new-context) — 显式 reset、恢复 capsule 与配置边界
 - [Vision 多模态委托](/guides/vision-config) — 图片委托配置

@@ -10,10 +10,12 @@
  * mailbox; steer/abort keep the legacy direct path. Disk errors are surfaced,
  * never silently falling back to direct stdin.
  */
+import type { MailboxDispatchDisposition } from "./consumer.ts";
 import { MailboxService } from "./service.ts";
 import { MailboxRollout, type RolloutMode } from "./rollout.ts";
 import type { MailboxAuthority } from "./router.ts";
-import type { TeammateState } from "../../shared/types.ts";
+import type { MailboxEnvelope } from "./types.ts";
+import type { MessageProvenanceV1, TeammateState } from "../../shared/types.ts";
 export declare function mailboxModeFromEnv(env?: NodeJS.ProcessEnv): RolloutMode;
 export declare const MAILBOX_ENV_VAR = "PI_TEAMMATE_MAILBOX";
 export interface MailboxHostContext {
@@ -36,14 +38,24 @@ export interface MailboxHostOptions {
     rootCorrelationId?: string;
     ownerId: string;
     workspaceId: string;
+    /** Read-only pre-canonical workspace aliases. New enqueues always use workspaceId. */
+    legacyWorkspaceIds?: readonly string[];
     teamId: string;
+    /** Persist the authoritative mailbox applied effect. */
+    commitApplied?: (envelope: MailboxEnvelope) => Promise<void>;
+    /** Release the optional broker transaction owner after consumption stops. */
+    closeDispatchAuthority?: () => Promise<void>;
     /** Convert a mailbox envelope back into an actual stdin injection. */
     inject: (envelope: {
+        messageId?: string;
         senderId: string;
         recipientCorrelationId: string;
         payload: string;
+        provenance?: MessageProvenanceV1;
         mode: string;
-    }) => Promise<void>;
+        capabilities?: readonly string[];
+        kind: "lifecycle" | "result" | "steer" | "follow_up" | "interrupt" | "task" | "control";
+    }) => Promise<MailboxDispatchDisposition | void>;
     mode?: RolloutMode;
     pollMs?: number;
     /** GC sweep interval (default 10 minutes). */

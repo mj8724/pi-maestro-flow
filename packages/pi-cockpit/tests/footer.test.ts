@@ -121,7 +121,7 @@ test("getUsageTotals refreshes when the latest entry usage changes in place", ()
 	assert.equal(second.cost, 0.9);
 });
 
-test("renderFooter never exceeds width across many widths", () => {
+test("renderFooter reserves the terminal's final column across widths", () => {
 	for (let width = 1; width <= 120; width++) {
 		const lines = renderFooter(parts({
 			width,
@@ -131,7 +131,8 @@ test("renderFooter never exceeds width across many widths", () => {
 			],
 		}));
 		assert.ok(lines.length === 1 || lines.length === 2);
-		for (const l of lines) assert.ok(utils.measure(l) <= width, `width ${width}: line too long (${utils.measure(l)}): ${l}`);
+		const liveWidth = Math.max(1, width - 1);
+		for (const l of lines) assert.ok(utils.measure(l) <= liveWidth, `width ${width}: line used the final column (${utils.measure(l)}): ${l}`);
 	}
 });
 
@@ -213,7 +214,7 @@ test("narrow footer simplifies the resource group before dropping identity", () 
 	}));
 	assert.equal(lines.length, 1);
 	assert.match(lines[0], /^YOLO · ⚡ stream-70b/);
-	assert.equal(lines[0].length, 80);
+	assert.equal(lines[0].length, 79);
 	assert.match(lines[0], /↑12k · ↓3\.4k · \$0\.52$/);
 });
 
@@ -228,7 +229,7 @@ test("auto compact stays hidden while approval remains at the start of line one"
 	assert.equal(lines.length, 1);
 	assert.match(lines[0], /^APPROVAL default · ⚡ stream-70b/);
 	assert.doesNotMatch(lines.join("\n"), /AUTO COMPACT|AUTO ON/);
-	assert.equal(lines[0].length, 100);
+	assert.equal(lines[0].length, 99);
 	assert.match(lines[0], /↑12k · ↓3\.4k · \$0\.52$/);
 });
 
@@ -338,6 +339,20 @@ test("ambient MCP and auto compact statuses stay out of the footer", () => {
 	assert.match(line, /PLAN/);
 });
 
+test("disabled self-evolve status stays out of the footer", () => {
+	const disabled = renderFooter(parts({
+		extensionStatuses: [{ key: "self-evolve", text: "EVOL off" }],
+	}));
+	assert.equal(disabled.length, 1);
+	assert.doesNotMatch(disabled[0], /EVOL/);
+
+	const enabled = renderFooter(parts({
+		extensionStatuses: [{ key: "self-evolve", text: "EVOL ● 2·1·0" }],
+	}));
+	assert.equal(enabled.length, 2);
+	assert.match(enabled[1], /EVOL ● 2·1·0/);
+});
+
 test("Plan mode leads line one while duplicate thinking is omitted", () => {
 	const lines = renderFooter(parts({
 		thinking: "high",
@@ -381,6 +396,43 @@ test("workflow status renders after the mode-bearing first line", () => {
 	assert.match(lines[0], /^PLAN/);
 	assert.match(lines[1], /^BG/);
 	assert.match(lines[2], /^⚑ session/);
+});
+
+test("maestro workflow snapshot renders a dedicated session/run line", () => {
+	const lines = renderFooter(parts({
+		width: 120,
+		maestroWorkflow: {
+			session: { id: "s1", label: "auth-m1", status: "paused" },
+			run: { id: "003", command: "plan", status: "blocked" },
+			chain: { completed: 2, running: 0, pending: 1, total: 3 },
+			gates: { passed: 2, total: 3 },
+			next: "Resume from gate",
+		},
+	}));
+	const workflowLine = lines.find((line) => line.includes("⚑"));
+	assert.ok(workflowLine, "expected a maestro workflow line");
+	assert.match(workflowLine, /^⚑ auth-m1/);
+	assert.match(workflowLine, /» Resume from gate/);
+	assert.match(workflowLine, /! blocked/);
+	assert.match(workflowLine, /003\/plan/);
+	assert.match(workflowLine, /✓2 ▶0 ○1/);
+	assert.match(workflowLine, /gate 2\/3/);
+});
+
+test("maestro workflow line stays within the footer width", () => {
+	const lines = renderFooter(parts({
+		width: 40,
+		maestroWorkflow: {
+			session: { id: "s1", label: "20260724-companion-goal-final-fixes", status: "running" },
+			run: { id: "003", command: "execute", status: "running" },
+			chain: { completed: 1, running: 1, pending: 1, total: 3 },
+			gates: { passed: 0, total: 0 },
+			next: "Resume from gate",
+		},
+	}));
+	const workflowLine = lines.find((line) => line.includes("⚑"));
+	assert.ok(workflowLine);
+	assert.ok(utils.measure(workflowLine) <= 40);
 });
 
 test("fmtTokens formats k and m", () => {

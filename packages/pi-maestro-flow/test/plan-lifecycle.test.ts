@@ -8,13 +8,17 @@ import { CompactionArbiter } from "../src/compaction/compaction-arbiter.ts";
 import {
   consumePlanCleanContextCompaction,
   getMode,
+  getPlanArtifactSummary,
   getPlanHandoffStatus,
   getPlanText,
+  hasPendingPlanCompactHandoff,
   initPlan,
   isPlanCleanContextCompactionInstructions,
   onAgentEndPlan,
   onBeforeAgentStartPlan,
   onContextPlan,
+  onCompactPlan,
+  onAgentSettledPlan,
   onSessionShutdownPlan,
   onSessionStartPlan,
   onToolCallPlan,
@@ -22,6 +26,7 @@ import {
   registerPlanTools,
   setPlanModeChangeListener,
   PLAN_CLEAN_CONTEXT_COMPACTION_MARKER,
+  type PlanNewContextScheduleInput,
   type PlanWorkflowPublicationResult,
 } from "../src/tools/plan.ts";
 import {
@@ -43,6 +48,7 @@ import {
 interface ToolLike {
   description?: string;
   parameters?: unknown;
+  executionMode?: "parallel" | "sequential";
   execute(id: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: undefined, ctx: ExtensionContext): Promise<any>;
 }
 
@@ -52,6 +58,14 @@ interface CommandLike {
 
 const COMPACT_EXECUTION_INPUTS = ["\x1b[B", "\x1b[C", "\x1b[13;5u"];
 const WORKFLOW_CURRENT_EXECUTION_INPUTS = ["\x1b[C", "\x1b[13;5u"];
+const WORKFLOW_NEW_COMPACT_EXECUTION_INPUTS = [
+  "\x1b[C",
+  "\x1b[B",
+  "\x1b[C",
+  "\x1b[B",
+  "\x1b[C",
+  "\x1b[13;5u",
+];
 
 test("clean-context compaction marker is recognized only as a leading instruction token", () => {
   assert.equal(isPlanCleanContextCompactionInstructions(PLAN_CLEAN_CONTEXT_COMPACTION_MARKER), true);
@@ -81,7 +95,14 @@ function createHarness(
     discussionInput?: string;
     idle?: boolean;
     arbiter?: CompactionArbiter;
+    compactionHandoffTimeoutMs?: number;
     deferCompactionComplete?: boolean;
+    onCompactionRequested?: () => void;
+    sendUserMessageError?: string;
+    confirmationResult?: unknown;
+    scheduleNewContext?: (input: PlanNewContextScheduleInput) => { requestId: number; coalesced: boolean };
+    restoreActModel?: (ctx: ExtensionContext) => Promise<boolean>;
+    describeModelTransition?: (ctx: ExtensionContext) => { current: string; act?: string } | undefined;
     workflowConfirmation?: () => {
       current?: { sessionId: string; intent: string; available: boolean; reason?: string };
       allowNew: boolean;
@@ -100,7 +121,10 @@ function createHarness(
   const tools = new Map<string, ToolLike>();
   const commands = new Map<string, CommandLike>();
   const messages: string[] = [];
+  const messageOptions: Array<{ deliverAs?: string } | undefined> = [];
   const notifications: string[] = [];
+  const inputSignals: Array<AbortSignal | undefined> = [];
+  const attentionRequests: Array<{ id: string; kind: string; subject?: string }> = [];
   const statuses: Array<string | undefined> = [];
   const compactions: Array<{
     customInstructions?: string;
@@ -118,8 +142,14 @@ function createHarness(
   const ui = {
     setStatus(_key: string, value: string | undefined) { statuses.push(value); },
     notify(message: string) { notifications.push(message); },
-    async input() { return runtime.discussionInput; },
+    async input(_title: string, _placeholder: string, options?: { signal?: AbortSignal }) {
+      inputSignals.push(options?.signal);
+      return runtime.discussionInput;
+    },
     async custom(factory: Function) {
+      if (Object.prototype.hasOwnProperty.call(runtime, "confirmationResult")) {
+        return runtime.confirmationResult;
+      }
       return new Promise((resolve) => {
         const component = factory(tui, theme, {}, resolve);
         if (confirmationInputs) {
@@ -142,7 +172,11 @@ function createHarness(
     registerCommand(name: string, command: CommandLike) { commands.set(name, command); },
     getActiveTools() { return [...active]; },
     setActiveTools(names: string[]) { active = [...names]; },
-    sendUserMessage(message: string) { messages.push(message); },
+    sendUserMessage(message: string, options?: { deliverAs?: string }) {
+      if (runtime.sendUserMessageError) throw new Error(runtime.sendUserMessageError);
+      messages.push(message);
+      messageOptions.push(options);
+    },
   } as unknown as ExtensionAPI;
   const ctx = {
     cwd: join(root, "workspace"),
@@ -156,6 +190,7 @@ function createHarness(
       onError?: (error: Error) => void;
     }) {
       compactions.push(options);
+      runtime.onCompactionRequested?.();
       if (!runtime.deferCompactionComplete) setImmediate(() => options.onComplete?.({}));
     },
     sessionManager: {
@@ -228,6 +263,18 @@ function createHarness(
     }),
     hasExecutableTodo: (handoffKey) => handoff.todoKeys.includes(handoffKey),
     compactionArbiter: runtime.arbiter,
+    ...(runtime.compactionHandoffTimeoutMs !== undefined
+      ? { compactionHandoffTimeoutMs: runtime.compactionHandoffTimeoutMs }
+      : {}),
+    ...(runtime.scheduleNewContext
+      ? { scheduleNewContext: (_ctx, input) => runtime.scheduleNewContext!(input) }
+      : {}),
+    ...(runtime.restoreActModel
+      ? { restoreActModel: (ctx) => runtime.restoreActModel!(ctx as ExtensionContext) }
+      : {}),
+    ...(runtime.describeModelTransition
+      ? { describeModelTransition: (ctx) => runtime.describeModelTransition!(ctx as ExtensionContext) }
+      : {}),
     ...(runtime.workflowConfirmation
       ? { workflowConfirmation: () => runtime.workflowConfirmation!() }
       : {}),
@@ -235,7 +282,9 @@ function createHarness(
       ? { publishWorkflowPlan: (_ctx, approved, execution) => runtime.publishWorkflowPlan!(approved, execution) }
       : {}),
   });
-  registerPlanTools(pi);
+  registerPlanTools(pi, {
+    onUserAttention(request) { attentionRequests.push(request); },
+  });
   registerPlanCommand(pi);
   return {
     pi,
@@ -243,7 +292,10 @@ function createHarness(
     tools,
     commands,
     messages,
+    messageOptions,
     notifications,
+    inputSignals,
+    attentionRequests,
     statuses,
     compactions,
     get aborts() { return aborts; },
@@ -275,9 +327,99 @@ test("Plan tool descriptions match the prompt-only mode lifecycle", async () => 
     assert.doesNotMatch(harness.tools.get("plan-exit")?.description ?? "", /restore the exact prior active tool set/);
     assert.match(harness.tools.get("plan-status")?.description ?? "", /while Plan mode is active/);
     assert.match(harness.tools.get("plan-review")?.description ?? "", /interactive UI/);
+    assert.equal(harness.tools.get("plan-review")?.executionMode, "sequential");
+    assert.equal(harness.tools.get("plan-confirm")?.executionMode, "sequential");
+    assert.match(harness.tools.get("plan-decompose")?.description ?? "", /main-flow decomposition prompt/);
+    assert.match(harness.tools.get("plan-decompose")?.description ?? "", /exact approved handoff key/);
+    assert.match(harness.tools.get("plan-decompose")?.description ?? "", /creates no files, Todos, messages, or agents/);
     const updateParams = harness.tools.get("plan-update")?.parameters as { properties?: Record<string, { description?: string }> };
     assert.match(updateParams?.properties?.expectedRevision?.description ?? "", /optimistic concurrency/);
     assert.match(updateParams?.properties?.expectedRevision?.description ?? "", /currently loaded revision/);
+  } finally {
+    onSessionShutdownPlan(harness.ctx);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("plan-decompose requires Act plus exact approval and returns a side-effect-free main-flow prompt", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-decompose-contract-"));
+  const harness = createHarness(root, true);
+  try {
+    await onSessionStartPlan(harness.ctx);
+    const beforeApproval = await execute(harness, "plan-decompose", {
+      planHandoffKey: "not-approved",
+    });
+    assert.equal(beforeApproval.details.error, "E_PLAN_APPROVAL_REQUIRED");
+
+    await execute(harness, "plan-enter");
+    const whilePlanning = await execute(harness, "plan-decompose", {
+      planHandoffKey: "not-approved",
+    });
+    assert.equal(whilePlanning.details.error, "E_PLAN_ACT_MODE_REQUIRED");
+
+    await execute(harness, "plan-update", { markdown: "# Approved decomposition\n\nTwo ordered steps" });
+    const confirmed = await execute(harness, "plan-confirm");
+    const handoffKey = confirmed.details.handoffKey as string;
+    assert.ok(handoffKey);
+    assert.equal(getMode(), "act");
+
+    const wrongKey = await execute(harness, "plan-decompose", {
+      planHandoffKey: `${handoffKey}-wrong`,
+    });
+    assert.equal(wrongKey.details.error, "E_PLAN_HANDOFF_KEY_MISMATCH");
+
+    const activeBefore = [...harness.active];
+    const statusesBefore = [...harness.statuses];
+    const decomposed = await execute(harness, "plan-decompose", {
+      planHandoffKey: handoffKey,
+    });
+    const text = decomposed.content[0]?.text ?? "";
+    assert.equal(decomposed.details.error, undefined);
+    assert.equal(decomposed.details.mode, "act");
+    assert.equal(decomposed.details.status, "approved");
+    assert.equal(decomposed.details.handoffKey, handoffKey);
+    assert.match(text, /converts it into the execution plan/);
+    assert.match(text, /Approved Plan source:/);
+    assert.match(text, /Approved checksum:/);
+    assert.match(text, new RegExp(handoffKey));
+    assert.match(text, /this batch IS the execution plan and the authoritative persisted record/);
+    assert.match(text, /executing agent's independent work document/);
+    assert.match(text, /do not delegate the decomposition step to a planner, decomposer, teammate/);
+    assert.match(text, /has not created files, Todos, messages, or agents/);
+    assert.deepEqual(harness.messages, []);
+    assert.deepEqual(harness.active, activeBefore);
+    assert.deepEqual(harness.statuses, statusesBefore);
+    assert.equal(getPlanHandoffStatus(), "todo-required");
+  } finally {
+    onSessionShutdownPlan(harness.ctx);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("plan-decompose fences a contract superseded by a newer Plan operation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-decompose-fence-"));
+  const harness = createHarness(root, true);
+  try {
+    await onSessionStartPlan(harness.ctx);
+    await execute(harness, "plan-enter");
+    await execute(harness, "plan-update", { markdown: "# Approved decomposition" });
+    const confirmed = await execute(harness, "plan-confirm");
+    const handoffKey = confirmed.details.handoffKey as string;
+
+    let reads = 0;
+    let supersedingOperation: Promise<unknown> | undefined;
+    const stale = await execute(harness, "plan-decompose", {
+      get planHandoffKey() {
+        reads++;
+        if (reads === 2) supersedingOperation = execute(harness, "plan-enter");
+        return handoffKey;
+      },
+    });
+    await supersedingOperation;
+
+    assert.equal(stale.details.error, "E_PLAN_OPERATION_SUPERSEDED");
+    assert.equal(getMode(), "plan");
+    assert.deepEqual(harness.messages, []);
   } finally {
     onSessionShutdownPlan(harness.ctx);
     await rm(root, { recursive: true, force: true });
@@ -290,10 +432,11 @@ test("Plan lifecycle leaves the tool surface untouched across every transition",
   try {
     await onSessionStartPlan(harness.ctx);
     assert.equal(harness.statuses.at(-1), "ACT");
+    assert.equal(getPlanArtifactSummary().available, false);
     const actSnapshot = [...harness.active];
     // Session start is the one point that touches the surface, and it only tops
-    // up the Plan tools so all six stay callable in both modes.
-    for (const tool of ["plan-enter", "plan-update", "plan-review", "plan-confirm", "plan-exit", "plan-status"]) {
+    // up the Plan tools so all seven stay callable on the stable surface.
+    for (const tool of ["plan-enter", "plan-update", "plan-review", "plan-confirm", "plan-decompose", "plan-exit", "plan-status"]) {
       assert.ok(actSnapshot.includes(tool), `expected ${tool} on the Act surface`);
     }
     assert.ok(actSnapshot.includes("Write"));
@@ -309,6 +452,7 @@ test("Plan lifecycle leaves the tool surface untouched across every transition",
     const updated = await execute(harness, "plan-update", { markdown: "# Durable plan" });
     assert.equal(updated.details.revision, 1);
     assert.equal(harness.statuses.at(-1), "READY");
+    assert.deepEqual(getPlanArtifactSummary(), { available: true, revision: 1, status: "draft" });
     assert.equal(await readFile(updated.details.path, "utf8"), "# Durable plan");
 
     await execute(harness, "plan-exit");
@@ -321,6 +465,7 @@ test("Plan lifecycle leaves the tool surface untouched across every transition",
     assert.deepEqual(harness.active, actSnapshot);
     await onSessionStartPlan(harness.ctx);
     assert.deepEqual(harness.active, actSnapshot);
+    assert.equal(getPlanArtifactSummary().available, true);
   } finally {
     onSessionShutdownPlan(harness.ctx);
     await rm(root, { recursive: true, force: true });
@@ -368,13 +513,20 @@ test("Plan confirmation archives the exact draft before restoring Act and inject
     await execute(harness, "plan-enter");
     await execute(harness, "plan-update", { markdown: "# Approved\n\nImplement safely" });
     const confirmed = await execute(harness, "plan-confirm");
+    assert.equal(harness.attentionRequests.length, 1);
+    assert.equal(harness.attentionRequests[0]?.kind, "plan-confirm");
+    assert.match(harness.attentionRequests[0]?.id ?? "", /plan-confirm:session-main/);
     assert.equal(confirmed.details.approved, true);
     assert.equal(confirmed.details.handoffStatus, "todo-required");
     assert.equal(getMode(), "act");
     assert.equal(harness.statuses.at(-1), "ACT");
     assert.deepEqual(harness.active, actSnapshot);
     assert.equal(harness.messages.length, 0);
+    assert.deepEqual(harness.messageOptions, []);
     const toolText = confirmed.content[0]?.text ?? "";
+    assert.doesNotMatch(toolText, /Execution handoff queued/);
+    assert.match(toolText, /selected Execute/);
+    assert.match(toolText, /without another user prompt|Do not ask the user/);
     assert.match(toolText, /Prefer the teammate tool/);
     assert.doesNotMatch(toolText, /# Approved/);
     assert.match(toolText, /already in the current context/);
@@ -382,8 +534,12 @@ test("Plan confirmation archives the exact draft before restoring Act and inject
     assert.match(toolText, /maestro search/);
     assert.match(toolText, /maestro load/);
     assert.match(toolText, /Todo dependency graph/);
-    assert.match(toolText, /quality gate/);
-    assert.match(toolText, /acceptance criteria/);
+    assert.match(toolText, /Goal creation is optional/);
+    assert.match(toolText, /Do not create a Goal solely because the Plan was approved/);
+    assert.match(toolText, /A Todo without a Goal completes through its own acceptance criteria/);
+    assert.match(toolText, /After implementation and verification, assess the task execution for reusable knowledge/);
+    assert.match(toolText, /explicitly report zero knowledge candidates/);
+    assert.match(toolText, /Never fabricate a candidate/);
 
     const store = new PlanStore(harness.ctx.cwd, {
       rootDir: join(root, "global"),
@@ -403,6 +559,82 @@ test("Plan confirmation archives the exact draft before restoring Act and inject
     assert.equal(getPlanHandoffStatus(), "todo-required");
     harness.handoff.todoKeys.push(loaded.manifest.handoffKey!);
     assert.equal(getPlanHandoffStatus(), "ready");
+  } finally {
+    onSessionShutdownPlan(harness.ctx);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("plan-confirm waits for Act-model restoration before returning current-context execution", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-confirm-model-restore-"));
+  let restoreCalls = 0;
+  const harness = createHarness(
+    root,
+    true,
+    false,
+    false,
+    false,
+    "session-main",
+    undefined,
+    false,
+    { todoKeys: [] },
+    undefined,
+    {
+      async restoreActModel() {
+        await Promise.resolve();
+        restoreCalls += 1;
+        return true;
+      },
+    },
+  );
+  try {
+    await onSessionStartPlan(harness.ctx);
+    await execute(harness, "plan-enter");
+    await execute(harness, "plan-update", { markdown: "# Restore Act Model" });
+
+    const confirmed = await execute(harness, "plan-confirm");
+
+    assert.equal(confirmed.details.approved, true);
+    assert.equal(getMode(), "act");
+    assert.equal(restoreCalls, 1);
+  } finally {
+    onSessionShutdownPlan(harness.ctx);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("plan-confirm Exit Plan waits for Act-model restoration", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-exit-model-restore-"));
+  let restoreCalls = 0;
+  const harness = createHarness(
+    root,
+    false,
+    false,
+    false,
+    false,
+    "session-main",
+    undefined,
+    false,
+    { todoKeys: [] },
+    undefined,
+    {
+      confirmationResult: { action: "exit-plan" },
+      async restoreActModel() {
+        restoreCalls += 1;
+        return true;
+      },
+    },
+  );
+  try {
+    await onSessionStartPlan(harness.ctx);
+    await execute(harness, "plan-enter");
+    await execute(harness, "plan-update", { markdown: "# Exit Plan" });
+
+    const confirmed = await execute(harness, "plan-confirm");
+
+    assert.equal(confirmed.details.approved, false);
+    assert.equal(getMode(), "act");
+    assert.equal(restoreCalls, 1);
   } finally {
     onSessionShutdownPlan(harness.ctx);
     await rm(root, { recursive: true, force: true });
@@ -537,31 +769,59 @@ test("/plan approve compacts with an explicit approved-Plan link before executio
   }
 });
 
-test("plan-confirm tool compacts the current Pi session without replacing it", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-plan-confirm-tool-compact-"));
+test("plan-confirm defers New Context until settlement and passes the execution contract through the checkpoint", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-confirm-tool-new-context-"));
+  let scheduled: PlanNewContextScheduleInput | undefined;
   const harness = createHarness(
     root,
     false,
     false,
     false,
     false,
-    "compact-tool-chat",
+    "new-context-tool-chat",
     COMPACT_EXECUTION_INPUTS,
+    false,
+    { todoKeys: [] },
+    undefined,
+    {
+      scheduleNewContext(input) {
+        scheduled = input;
+        return { requestId: 17, coalesced: false };
+      },
+    },
   );
   harness.ctx.isIdle = () => false;
   try {
     await onSessionStartPlan(harness.ctx);
     await execute(harness, "plan-enter");
-    await execute(harness, "plan-update", { markdown: "# Compact Tool Plan" });
+    await execute(harness, "plan-update", { markdown: "# New Context Tool Plan" });
     const confirmed = await execute(harness, "plan-confirm");
+    const toolText = confirmed.content[0]?.text ?? "";
     assert.equal(confirmed.details.approved, true);
-    assert.equal(harness.compactions.length, 1);
-    assert.match(harness.compactions[0]?.customInstructions ?? "", /authoritative execution contract/);
-    assert.doesNotMatch(harness.compactions[0]?.customInstructions ?? "", /maestro-plan-clean-context/);
-    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(confirmed.terminate, true);
+    assert.equal(scheduled, undefined, "the active plan-confirm tool must return before New Context is scheduled");
+    assert.equal(harness.messages.length, 0);
+    assert.match(toolText, /saved as a checkpoint after this turn settles/);
+    assert.match(toolText, /resumes automatically/);
+
+    harness.ctx.isIdle = () => true;
+    onAgentSettledPlan(harness.ctx);
+    assert.ok(scheduled);
+    assert.match(scheduled.executionMessage, /selected Execute/);
+    assert.match(scheduled.executionMessage, /Knowledge Gate/);
+    assert.match(scheduled.executionMessage, /approvals[\\/].*\.md/);
+    assert.match(scheduled.executionMessage, /after a deterministic reset, reload it/);
+    assert.equal(scheduled.plan.status, "approved");
+    assert.match(scheduled.plan.path, /approvals[\\/].*\.md/);
+    assert.match(scheduled.plan.markdown, /New Context Tool Plan/);
+    assert.ok(scheduled.plan.handoffKey);
+    assert.ok(scheduled.plan.checksum);
+    assert.equal(harness.compactions.length, 0, "Plan delegates deterministic reset ownership to New Context");
+    assert.equal(scheduled.continueAfterReset(), true);
     assert.equal(harness.messages.length, 1);
+    assert.equal(harness.messages[0], scheduled.executionMessage);
     assert.equal(getMode(), "act");
-    assert.equal(harness.aborts, 0);
+    assert.equal(harness.aborts, 1, "New Context approval aborts the remaining mixed tool batch");
   } finally {
     onSessionShutdownPlan(harness.ctx);
     await rm(root, { recursive: true, force: true });
@@ -645,7 +905,78 @@ test("Workflow-backed approval persists a bound result before delivering the Run
     assert.equal(confirmed.details.workflowBinding?.deliveryStatus, "delivered");
     assert.match(text, /WORKFLOW RUN BRIEF/);
     assert.match(text, /workflow/);
-    assert.equal(harness.messages.length, 0, "tool-result delivery must not enqueue a duplicate implementation prompt");
+    assert.match(text, /selected Execute/);
+    assert.equal(harness.messages.length, 0);
+    assert.deepEqual(harness.messageOptions, []);
+  } finally {
+    onSessionShutdownPlan(harness.ctx);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Workflow new-session compact returns before settlement and resumes after compaction", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-workflow-new-compact-"));
+  let signalCompactionStarted: (() => void) | undefined;
+  const compactionStarted = new Promise<void>((resolve) => { signalCompactionStarted = resolve; });
+  const harness = createHarness(
+    root,
+    false,
+    false,
+    false,
+    false,
+    "workflow-new-compact-chat",
+    WORKFLOW_NEW_COMPACT_EXECUTION_INPUTS,
+    false,
+    { todoKeys: [] },
+    undefined,
+    {
+      arbiter: new CompactionArbiter(),
+      deferCompactionComplete: true,
+      onCompactionRequested: () => signalCompactionStarted?.(),
+      workflowConfirmation: () => ({
+        current: { sessionId: "workflow-current", intent: "Current work", available: true },
+        allowNew: true,
+      }),
+      async publishWorkflowPlan(approved, execution) {
+        assert.deepEqual(execution, { backend: "workflow", context: "compact", workflowTarget: "new" });
+        return {
+          binding: {
+            status: "bound",
+            handoffKey: approved.manifest.handoffKey!,
+            sourceChecksum: approved.manifest.approvedChecksum!,
+            workflowSessionId: "workflow-new",
+            workflowSessionGeneration: "canonical:valid:workflow-new:1",
+            artifactId: "ART-001-001",
+            producerRunId: "run-plan-publish",
+            executionRunId: "run-execute",
+            requestId: "req-plan-new-compact",
+            updatedAt: "2026-08-27T12:00:00.000Z",
+          },
+          executionMessage: "WORKFLOW NEW SESSION RUN BRIEF",
+        };
+      },
+    },
+  );
+  try {
+    await onSessionStartPlan(harness.ctx);
+    await execute(harness, "plan-enter");
+    await execute(harness, "plan-update", { markdown: "# Workflow New Compact Plan" });
+    const confirmed = await execute(harness, "plan-confirm");
+
+    assert.equal(confirmed.details.approved, true);
+    assert.equal(confirmed.terminate, true);
+    assert.equal(confirmed.details.workflowBinding?.workflowSessionId, "workflow-new");
+    assert.equal(confirmed.details.workflowBinding?.deliveryStatus, "pending");
+    assert.equal(harness.compactions.length, 0);
+    assert.equal(harness.messages.length, 0);
+
+    onAgentSettledPlan(harness.ctx);
+    await compactionStarted;
+    assert.equal(harness.compactions.length, 1);
+    harness.compactions[0]?.onComplete?.({});
+    assert.equal(harness.messages.length, 1);
+    assert.match(harness.messages[0] ?? "", /WORKFLOW NEW SESSION RUN BRIEF/);
+    assert.match(harness.messages[0] ?? "", /selected Execute/);
   } finally {
     onSessionShutdownPlan(harness.ctx);
     await rm(root, { recursive: true, force: true });
@@ -740,8 +1071,21 @@ test("plan handoff yields to an in-flight native or mid-turn compaction", async 
     await execute(harness, "plan-update", { markdown: "# Arbitrated Plan" });
     await executeCommand(harness, "plan", "approve");
     assert.equal(harness.compactions.length, 0);
-    assert.equal(harness.messages.length, 1);
+    assert.equal(harness.messages.length, 0);
+    assert.equal(hasPendingPlanCompactHandoff(harness.ctx), true, "the handoff remains owned while compaction is active");
     assert.ok(harness.notifications.some((message) => /already in progress/.test(message)));
+
+    // The arbiter settlement is authoritative, but the host compaction event
+    // still runs before its controller is cleared. onCompactPlan defers the
+    // void sendUserMessage call to the next host turn boundary.
+    native.releaseIfNative();
+    onCompactPlan(harness.ctx);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(harness.messages.length, 1);
+    assert.equal(hasPendingPlanCompactHandoff(harness.ctx), false);
+    onCompactPlan(harness.ctx);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(harness.messages.length, 1, "a second compaction settlement cannot duplicate execution");
   } finally {
     native.releaseIfNative();
     onSessionShutdownPlan(harness.ctx);
@@ -758,7 +1102,7 @@ test("Plan confirmation exits intentionally and injects the Act transition once 
     false,
     false,
     "exit-chat",
-    ["4"],
+    ["5"],
     false,
     { todoKeys: [] },
     undefined,
@@ -802,7 +1146,7 @@ test("Plan confirmation exits intentionally and injects the Act transition once 
   }
 });
 
-test("Continue discussion opens text input, queues the response, and interrupts the turn", async () => {
+test("Continue discussion returns feedback through the tool result without injection", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-plan-confirm-discuss-"));
   const harness = createHarness(
     root,
@@ -811,7 +1155,7 @@ test("Continue discussion opens text input, queues the response, and interrupts 
     false,
     false,
     "discuss-chat",
-    ["3"],
+    ["4"],
     false,
     { todoKeys: [] },
     undefined,
@@ -821,11 +1165,60 @@ test("Continue discussion opens text input, queues the response, and interrupts 
     await onSessionStartPlan(harness.ctx);
     await execute(harness, "plan-enter");
     await execute(harness, "plan-update", { markdown: "# Discuss Plan" });
-    const confirmed = await execute(harness, "plan-confirm");
+    const controller = new AbortController();
+    const confirmTool = harness.tools.get("plan-confirm");
+    assert.ok(confirmTool);
+    const confirmed = await confirmTool.execute(
+      "plan-confirm",
+      {},
+      controller.signal,
+      undefined,
+      harness.ctx,
+    );
+    assert.equal(harness.inputSignals.at(-1), controller.signal);
     assert.equal(confirmed.details.approved, false);
     assert.equal(getMode(), "plan");
-    assert.deepEqual(harness.messages, ["Keep the API compatible"]);
+    assert.deepEqual(harness.messages, []);
+    assert.equal(harness.aborts, 0);
+    assert.match(confirmed.content[0]?.text ?? "", /Plan feedback returned/);
+    assert.match(confirmed.content[0]?.text ?? "", /Keep the API compatible/);
+  } finally {
+    onSessionShutdownPlan(harness.ctx);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("malformed confirmation UI results cannot approve a Plan", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-confirm-malformed-"));
+  const harness = createHarness(
+    root,
+    false,
+    false,
+    false,
+    false,
+    "malformed-confirmation",
+    undefined,
+    false,
+    { todoKeys: [] },
+    undefined,
+    { confirmationResult: {} },
+  );
+  try {
+    await onSessionStartPlan(harness.ctx);
+    await execute(harness, "plan-enter");
+    await execute(harness, "plan-update", { markdown: "# Unapproved Plan" });
+    const confirmed = await execute(harness, "plan-confirm");
+
+    assert.equal(confirmed.details.approved, false);
+    assert.equal(getMode(), "plan");
     assert.equal(harness.aborts, 1);
+    const store = new PlanStore(harness.ctx.cwd, {
+      rootDir: join(root, "global"),
+      session: { id: harness.ctx.sessionManager.getSessionId() },
+    });
+    const loaded = await store.load();
+    assert.equal(loaded.manifest.status, "draft");
+    assert.deepEqual(loaded.manifest.approvals, []);
   } finally {
     onSessionShutdownPlan(harness.ctx);
     await rm(root, { recursive: true, force: true });
@@ -881,6 +1274,11 @@ test("Plan hooks preserve read-only discovery and block mutations before approva
     assert.match(planPrompt, /unless the cross-module escalation below applies, dispatch one `planner`/);
     assert.match(planPrompt, /exact `agent:\/\/` publication ID as an immutable briefing reference/);
     assert.match(planPrompt, /correlation ID only when latest-turn semantics are intentional/);
+    assert.match(planPrompt, /Never use plan-exit to bypass Plan-mode boundaries/);
+    assert.match(planPrompt, /moves to background or a bounded\s+wait times out/);
+    assert.match(planPrompt, /do not begin final synthesis or call plan-update \/ plan-confirm/);
+    assert.match(planPrompt, /until every required result is result-ready/);
+    assert.match(planPrompt, /each result's content is present in the current context/);
     assert.match(planPrompt, /Lightweight flow \(small, well-understood task\): skip agent exploration entirely/);
     assert.match(planPrompt, /at most ONE nested read-only agent/);
     assert.match(planPrompt, /revising its own draft/);
@@ -900,136 +1298,37 @@ test("Plan hooks preserve read-only discovery and block mutations before approva
     assert.match(planPrompt, /Root performs one contract spot-check/);
     assert.match(planPrompt, /without starting\s+another review chain/);
     assert.match(planPrompt, /scope, boundaries, non-goals/);
-    assert.match(planPrompt, /quality gates to key Todos/);
-    for (const toolName of ["Read", "ffgrep", "fffind", "smart_search"]) {
+    assert.match(planPrompt, /end-of-execution knowledge outcome/);
+    assert.match(planPrompt, /explicit zero-candidate result/);
+    assert.match(planPrompt, /Actual knowledge writes happen after approval in Act\/Run mode/);
+    assert.match(planPrompt, /Goal creation is optional/);
+    assert.match(planPrompt, /never create one solely because the Plan was approved/);
+    assert.match(planPrompt, /most\s+Todos should complete without one/);
+    for (const toolName of ["Read", "ffgrep", "fffind", "smart_search", "session_history"]) {
       assert.equal(onToolCallPlan({ toolName, input: {} }), undefined, toolName);
     }
-    assert.match(onToolCallPlan({ toolName: "custom-tool", input: {} })?.reason ?? "", /blocked/);
+    // Unknown tools are no longer blocked: the hook guards only file edits.
+    assert.equal(onToolCallPlan({ toolName: "custom-tool", input: {} }), undefined);
     for (const toolName of ["Write", "Edit", "NotebookEdit"]) {
       assert.match(onToolCallPlan({ toolName, input: {} })?.reason ?? "", /read-only before approval/);
     }
-    // Bash is default-allow in Plan mode: read-only discovery stays available...
-    for (const command of [
-      "rg -n Plan src",
-      "rg -ln persistAgentOutput packages",
-      "diff -u a.txt b.txt",
-      "find . -name '*.ts'",
-      "du -sh .",
-      "ls -la | head -20",
-      "ls -la && git status --short",
-      "git log --oneline -5",
-      "git -C src status",
-      "git --no-pager diff HEAD~1",
-      "git grep -n foo src",
-      "git branch -a",
-      "git rev-parse HEAD",
-      "node --version",
-      "npm ls --depth=0",
-      "curl -sI https://example.com",
-      "sed -n '1,5p' file.txt",
-      "grep -rn \"rm -rf\" docs",
-      "cat file > /dev/null",
-      "cd /tmp && ls -la",
-      "maestro search \"plan mode\" --json",
-      "maestro knowledge review --json",
-      "maestro run status --json",
-      "$(date)",
+    // The hook blocks only the built-in file-editing tools; every other tool —
+    // bash, run-control, todo, teammate, MCP, unknown tools — stays available.
+    for (const call of [
+      { toolName: "bash", input: { command: "rm -rf src" } },
+      { toolName: "bash", input: { command: "git push origin main" } },
+      { toolName: "bash", input: { command: "npm install lodash" } },
+      { toolName: "run-control", input: { action: "next" } },
+      { toolName: "run-control", input: { argv: ["run", "done", "run-1"] } },
+      { toolName: "todo", input: { action: "create" } },
+      { toolName: "goal", input: { action: "create" } },
+      { toolName: "mcp", input: { tool: "web_search", args: "{}" } },
+      { toolName: "computer_use", input: { action: "guide" } },
+      { toolName: "teammate", input: { tasks: [{ prompt: "implement", agent: "general" }] } },
+      { toolName: "teammate-send", input: { to: "planner-1", mode: "abort" } },
     ]) {
-      assert.equal(
-        onToolCallPlan({ toolName: "bash", input: { command } }),
-        undefined,
-        command,
-      );
+      assert.equal(onToolCallPlan(call), undefined, call.toolName);
     }
-    // ... only clearly mutating commands are blocked.
-    for (const command of [
-      "rm -rf src",
-      "xargs rm -f",
-      "; rm -rf src",
-      "(rm src) || true",
-      "mv a b",
-      "sed -i 's/a/b/' src/app.ts",
-      "git diff --output=review.patch",
-      "git show --ext-diff HEAD",
-      "rg --pre 'touch modified.txt' Plan src",
-      "echo hi > f.txt",
-      "git add .",
-      "git commit -m x",
-      "git push origin main",
-      "git branch -d old",
-      "git config user.name me",
-      "npm install lodash",
-      "npm run build",
-      "bash -c \"rm -rf src\"",
-      "find . -name '*.tmp' -delete",
-      "tee out.txt",
-      "curl -o f https://x",
-      "wget https://x",
-      "mkdir -p dist",
-      "maestro knowledge stage spec x",
-      "maestro run next",
-    ]) {
-      assert.match(onToolCallPlan({ toolName: "bash", input: { command } })?.reason ?? "", /blocked/, command);
-    }
-    assert.equal(onToolCallPlan({ toolName: "run-control", input: { action: "status" } }), undefined);
-    assert.equal(onToolCallPlan({ toolName: "run-control", input: { action: "brief" } }), undefined);
-    for (const action of ["next", "done", "edit"]) {
-      assert.match(onToolCallPlan({ toolName: "run-control", input: { action } })?.reason ?? "", /blocked/, action);
-    }
-    assert.equal(onToolCallPlan({ toolName: "run-control", input: { argv: ["session", "status"] } }), undefined);
-    assert.equal(onToolCallPlan({ toolName: "run-control", input: { argv: ["run", "brief", "run-1"] } }), undefined);
-    for (const argv of [
-      ["session", "next"],
-      ["run", "done", "run-1"],
-      ["run", "edit", "verify"],
-      ["session", "create", "topic"],
-    ]) {
-      assert.match(onToolCallPlan({ toolName: "run-control", input: { argv } })?.reason ?? "", /blocked/, argv.join(" "));
-    }
-    assert.equal(onToolCallPlan({ toolName: "todo", input: { action: "list" } }), undefined);
-    assert.match(onToolCallPlan({ toolName: "todo", input: { action: "create" } })?.reason ?? "", /blocked/);
-    // Plan mode dispatch allowlist: explorer and planner pass; other roles are blocked at root.
-    assert.equal(onToolCallPlan({
-      toolName: "teammate",
-      input: { tasks: [{ prompt: "find entry points", agent: "explorer" }] },
-    }), undefined);
-    assert.equal(onToolCallPlan({
-      toolName: "teammate",
-      input: { tasks: [{ prompt: "author the Plan", agent: "planner" }] },
-    }), undefined);
-    for (const role of ["analyst", "research", "general"]) {
-      assert.match(onToolCallPlan({
-        toolName: "teammate",
-        input: { tasks: [{ prompt: "work", agent: role }] },
-      })?.reason ?? "", /blocked/, role);
-    }
-    // Plan mode allows targeted revision of a read-only planner/explorer via teammate-send
-    // (steer/follow_up are message injections), but blocks abort (terminates the agent).
-    assert.equal(onToolCallPlan({
-      toolName: "teammate-send",
-      input: { to: "planner-1", message: "revise section 3", mode: "follow_up" },
-    }), undefined);
-    assert.equal(onToolCallPlan({
-      toolName: "teammate-send",
-      input: { to: "planner-1", message: "stop and rewrite", mode: "steer" },
-    }), undefined);
-    assert.match(onToolCallPlan({
-      toolName: "teammate-send",
-      input: { to: "planner-1", mode: "abort" },
-    })?.reason ?? "", /blocked/);
-    // Default mode (omitted) is follow_up — allowed.
-    assert.equal(onToolCallPlan({
-      toolName: "teammate-send",
-      input: { to: "planner-1", message: "revise section 3" },
-    }), undefined);
-    assert.match(onToolCallPlan({ toolName: "computer_use", input: { action: "guide" } })?.reason ?? "", /blocked/);
-    assert.match(onToolCallPlan({ toolName: "computer_use", input: { action: "capabilities" } })?.reason ?? "", /blocked/);
-    assert.equal(onToolCallPlan({ toolName: "goal", input: { action: "get" } }), undefined);
-    assert.match(onToolCallPlan({ toolName: "goal", input: { action: "create" } })?.reason ?? "", /blocked/);
-    assert.match(onToolCallPlan({
-      toolName: "teammate",
-      input: { tasks: [{ prompt: "write", mode: "write" }] },
-    })?.reason ?? "", /blocked/);
 
     await onAgentEndPlan({
       messages: [{ role: "assistant", content: "<proposed_plan>\n# Legacy plan\n</proposed_plan>" }],
@@ -1635,12 +1934,18 @@ test("reverse-order Workflow publication cannot bind or deliver after a newer Pl
   }
 });
 
-test("newer Plan operation fences a delayed compact delivery callback", async () => {
+test("newer Plan operation fences a deferred compact delivery callback", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-plan-reverse-delivery-"));
+  let signalCompactionStarted: (() => void) | undefined;
+  const compactionStarted = new Promise<void>((resolve) => { signalCompactionStarted = resolve; });
   const harness = createHarness(
     root, false, false, false, false, "reverse-delivery-chat", COMPACT_EXECUTION_INPUTS,
     false, { todoKeys: [] }, undefined,
-    { arbiter: new CompactionArbiter(), deferCompactionComplete: true },
+    {
+      arbiter: new CompactionArbiter(),
+      deferCompactionComplete: true,
+      onCompactionRequested: () => signalCompactionStarted?.(),
+    },
   );
 
   try {
@@ -1649,6 +1954,11 @@ test("newer Plan operation fences a delayed compact delivery callback", async ()
     await execute(harness, "plan-update", { markdown: "# Compact delivery candidate" });
     const approved = await execute(harness, "plan-confirm");
     assert.equal(approved.details.approved, true);
+    assert.equal(approved.terminate, true);
+    assert.equal(harness.compactions.length, 0);
+
+    onAgentSettledPlan(harness.ctx);
+    await compactionStarted;
     assert.equal(harness.compactions.length, 1);
 
     await execute(harness, "plan-enter");
@@ -1680,7 +1990,7 @@ test("Session restart stays in Act and resumes the persisted draft only after pl
     // A restart tops the Plan tools up onto whatever surface the host declares; it
     // never removes anything, so Write survives here exactly as it does in Plan mode.
     assert.ok(second.active.includes("Write"));
-    for (const tool of ["plan-enter", "plan-update", "plan-review", "plan-confirm", "plan-exit", "plan-status"]) {
+    for (const tool of ["plan-enter", "plan-update", "plan-review", "plan-confirm", "plan-decompose", "plan-exit", "plan-status"]) {
       assert.ok(second.active.includes(tool), `expected ${tool} after restart`);
     }
     await execute(second, "plan-enter");
@@ -1764,6 +2074,8 @@ test("Reinitializing Plan restores a leaked tool snapshot and resets module stat
 
 test("Plan compact execution keeps the current Pi session and creates no clean-context replacement", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-plan-compact-current-session-"));
+  let signalCompactionStarted: (() => void) | undefined;
+  const compactionStarted = new Promise<void>((resolve) => { signalCompactionStarted = resolve; });
   const harness = createHarness(
     root,
     false,
@@ -1775,7 +2087,11 @@ test("Plan compact execution keeps the current Pi session and creates no clean-c
     true,
     { todoKeys: [] },
     undefined,
-    { arbiter: new CompactionArbiter(), deferCompactionComplete: true },
+    {
+      arbiter: new CompactionArbiter(),
+      deferCompactionComplete: true,
+      onCompactionRequested: () => signalCompactionStarted?.(),
+    },
   );
   try {
     await onSessionStartPlan(harness.ctx);
@@ -1784,7 +2100,12 @@ test("Plan compact execution keeps the current Pi session and creates no clean-c
     const confirmed = await execute(harness, "plan-confirm");
 
     assert.equal(confirmed.details.approved, true);
+    assert.equal(confirmed.terminate, true);
     assert.equal(harness.newSessions, 0);
+    assert.equal(harness.compactions.length, 0);
+    onAgentSettledPlan(harness.ctx);
+    await compactionStarted;
+
     assert.equal(harness.compactions.length, 1);
     assert.match(harness.compactions[0]?.customInstructions ?? "", /maestro-compaction-owner:plan-handoff/);
     assert.match(harness.compactions[0]?.customInstructions ?? "", /authoritative execution contract/);
@@ -1792,15 +2113,17 @@ test("Plan compact execution keeps the current Pi session and creates no clean-c
 
     harness.compactions[0]?.onComplete?.({});
     assert.equal(harness.messages.length, 1);
-    assert.match(harness.messages[0] ?? "", /approved Plan/i);
+    assert.match(harness.messages[0] ?? "", /selected Execute/);
   } finally {
     onSessionShutdownPlan(harness.ctx);
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test("Nothing to compact falls back to execution in the current Pi context", async () => {
+test("Nothing to compact resumes execution after the settled Plan handoff", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-plan-small-context-"));
+  let signalCompactionStarted: (() => void) | undefined;
+  const compactionStarted = new Promise<void>((resolve) => { signalCompactionStarted = resolve; });
   const harness = createHarness(
     root,
     false,
@@ -1812,19 +2135,148 @@ test("Nothing to compact falls back to execution in the current Pi context", asy
     false,
     { todoKeys: [] },
     undefined,
-    { arbiter: new CompactionArbiter(), deferCompactionComplete: true },
+    {
+      arbiter: new CompactionArbiter(),
+      deferCompactionComplete: true,
+      onCompactionRequested: () => signalCompactionStarted?.(),
+    },
   );
   try {
     await onSessionStartPlan(harness.ctx);
     await execute(harness, "plan-enter");
     await execute(harness, "plan-update", { markdown: "# Small Session Plan" });
-    await execute(harness, "plan-confirm");
+    const confirmed = await execute(harness, "plan-confirm");
+    assert.equal(confirmed.terminate, true);
+    assert.equal(harness.compactions.length, 0);
+
+    onAgentSettledPlan(harness.ctx);
+    await compactionStarted;
     harness.compactions[0]?.onError?.(new Error("Nothing to compact (session too small)"));
 
     assert.equal(harness.messages.length, 1);
+    assert.match(harness.messages[0] ?? "", /selected Execute/);
     assert.match(harness.notifications.join("\n"), /executing with the current context/);
     assert.equal(onContextPlan([{ role: "user", content: "old", timestamp: 1 }] as never), undefined);
     assert.equal(consumePlanCleanContextCompaction(), undefined);
+  } finally {
+    onSessionShutdownPlan(harness.ctx);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a stale settlement context cannot consume the current Plan compact handoff", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-stale-settlement-"));
+  const harness = createHarness(
+    root,
+    false,
+    false,
+    false,
+    false,
+    "current-settlement-chat",
+    COMPACT_EXECUTION_INPUTS,
+    false,
+    { todoKeys: [] },
+    undefined,
+    { arbiter: new CompactionArbiter(), deferCompactionComplete: true },
+  );
+  try {
+    await onSessionStartPlan(harness.ctx);
+    await execute(harness, "plan-enter");
+    await execute(harness, "plan-update", { markdown: "# Current Settlement Plan" });
+    await execute(harness, "plan-confirm");
+
+    const staleCtx = {
+      ...harness.ctx,
+      sessionManager: {
+        getSessionId: () => "stale-settlement-chat",
+        getSessionFile: () => join(root, "stale-settlement-chat.jsonl"),
+        getSessionName: () => "stale-settlement-chat",
+      },
+    } as ExtensionContext;
+    onAgentSettledPlan(staleCtx);
+    assert.equal(harness.compactions.length, 0);
+
+    onAgentSettledPlan(harness.ctx);
+    assert.equal(harness.compactions.length, 1);
+    harness.compactions[0]?.onComplete?.({});
+    assert.equal(harness.messages.length, 1);
+  } finally {
+    onSessionShutdownPlan(harness.ctx);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a hung Plan compaction waits for settlement and ignores duplicate callbacks", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-compact-watchdog-"));
+  const harness = createHarness(
+    root,
+    false,
+    false,
+    false,
+    false,
+    "compact-watchdog-chat",
+    COMPACT_EXECUTION_INPUTS,
+    false,
+    { todoKeys: [] },
+    undefined,
+    {
+      arbiter: new CompactionArbiter(),
+      compactionHandoffTimeoutMs: 10,
+      deferCompactionComplete: true,
+    },
+  );
+  try {
+    await onSessionStartPlan(harness.ctx);
+    await execute(harness, "plan-enter");
+    await execute(harness, "plan-update", { markdown: "# Compact Watchdog Plan" });
+    await execute(harness, "plan-confirm");
+    onAgentSettledPlan(harness.ctx);
+    assert.equal(harness.compactions.length, 1);
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(harness.messages.length, 0, "the watchdog cannot submit while host compaction may still be active");
+    assert.equal(hasPendingPlanCompactHandoff(harness.ctx), true, "the handoff survives watchdog expiry");
+    assert.match(harness.notifications.join("\n"), /waiting for the host to settle/);
+    harness.compactions[0]?.onComplete?.({});
+    assert.equal(harness.messages.length, 1);
+    assert.equal(hasPendingPlanCompactHandoff(harness.ctx), false);
+    harness.compactions[0]?.onComplete?.({});
+    assert.equal(harness.messages.length, 1, "a late compaction callback cannot duplicate execution");
+  } finally {
+    onSessionShutdownPlan(harness.ctx);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a synchronous Plan execution enqueue failure is reported without escaping the callback", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-plan-compact-send-failure-"));
+  const harness = createHarness(
+    root,
+    false,
+    false,
+    false,
+    false,
+    "compact-send-failure-chat",
+    COMPACT_EXECUTION_INPUTS,
+    false,
+    { todoKeys: [] },
+    undefined,
+    {
+      arbiter: new CompactionArbiter(),
+      deferCompactionComplete: true,
+      sendUserMessageError: "enqueue unavailable",
+    },
+  );
+  try {
+    await onSessionStartPlan(harness.ctx);
+    await execute(harness, "plan-enter");
+    await execute(harness, "plan-update", { markdown: "# Compact Send Failure Plan" });
+    await execute(harness, "plan-confirm");
+    onAgentSettledPlan(harness.ctx);
+    harness.compactions[0]?.onComplete?.({});
+
+    assert.equal(harness.messages.length, 0);
+    assert.match(harness.notifications.join("\n"), /could not be queued: enqueue unavailable/);
   } finally {
     onSessionShutdownPlan(harness.ctx);
     await rm(root, { recursive: true, force: true });

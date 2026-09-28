@@ -1,5 +1,7 @@
 import type { RemoteConnection, RemoteConnectionFactory } from "./driver.ts";
-import type { ResolvedRemoteTarget } from "./types.ts";
+import { type RemoteWindowBridgeNegotiation } from "./protocol.ts";
+import { type ResolvedRemoteTarget, type ResolvedRemoteWorkspace } from "./types.ts";
+/** @deprecated Import TEAMMATE_REMOTE_GATEWAY_COMMAND from the dependency-light v1/ssh-hosts subpath. */
 export declare const REMOTE_GATEWAY_COMMAND: "pi-teammate-remote connect --stdio";
 export declare const SSH_DEFAULT_CONNECT_TIMEOUT_MS = 10000;
 export declare const SSH_DEFAULT_HANDSHAKE_TIMEOUT_MS = 15000;
@@ -18,6 +20,11 @@ export declare class RemoteRpcResponseError extends Error {
     readonly data?: unknown;
     constructor(code: number, message: string, data?: unknown);
 }
+export type RemoteWindowBridgeFailure = Exclude<RemoteWindowBridgeNegotiation, {
+    status: "supported";
+}>;
+/** Maps transport/setup failures without exposing remote stderr, argv, host, or path data. */
+export declare function diagnoseRemoteWindowBridgeError(error: unknown): RemoteWindowBridgeFailure;
 export interface SshClientConnectConfig {
     host: string;
     port: number;
@@ -35,6 +42,8 @@ export interface SshClientConnectConfig {
 }
 export interface SshChannelLike extends NodeJS.ReadWriteStream {
     readonly stderr: NodeJS.ReadableStream;
+    readonly destroyed?: boolean;
+    readonly closed?: boolean;
     destroy(error?: Error): this;
 }
 export interface SshClientLike {
@@ -70,5 +79,7 @@ export declare class SshRemoteConnectionFactory implements RemoteConnectionFacto
     #private;
     constructor(options?: SshRemoteConnectionFactoryOptions);
     connect(target: ResolvedRemoteTarget, signal?: AbortSignal): Promise<RemoteConnection>;
+    /** Opens the same pinned, pooled gateway for an explicitly configured workspace. */
+    connectWorkspace(workspace: ResolvedRemoteWorkspace, signal?: AbortSignal): Promise<RemoteConnection>;
     close(): Promise<void>;
 }

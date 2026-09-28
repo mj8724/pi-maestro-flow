@@ -99,7 +99,12 @@ test("renderSessionDetail: active tool line shows the redacted args preview", ()
 
 test("renderSessionDetail: stalled agent without tail reports the silence instead of working", () => {
 	const lines = renderSessionDetail(
-		[agent({ status: "running", tail: "", lastActivityAt: Date.now() - 45_000 })],
+		[agent({
+			status: "running",
+			tail: "",
+			lastActivityAt: Date.now() - 45_000,
+			runtime: { health: "stalled" } as AgentRow["runtime"],
+		})],
 		"c1",
 		80,
 		theme as Theme,
@@ -131,6 +136,36 @@ test("renderSessionDetail: explicit session view keeps content and actionable st
 	assert.match(lines[0], new RegExp(`${altRe("R")} preview`));
 	assert.match(lines[0], new RegExp(`${altRe("E")} hide`));
 	assert.equal(sessionDetailBodyLength(rows, "c1", 120), 3);
+});
+
+test("renderSessionDetail: work detail includes task, conversation, model and recent tools", () => {
+	const rows = [agent({
+		status: "running",
+		task: "Inspect the observe pipeline",
+		conversation: [
+			{ role: "user", text: "Preserve multiline output." },
+			{ role: "assistant", text: "Tracing snapshots\nand transcript rows." },
+		],
+		resolvedModel: "provider/model",
+		phase: "tool-execution",
+		recentTools: [
+			{ name: "read", status: "completed", argsPreview: "src/observe.ts" },
+			{ name: "edit", status: "running", argsPreview: "src/observe.ts" },
+		],
+		activeTool: "edit",
+		activeToolArgs: "src/observe.ts",
+	})];
+	const lines = renderSessionDetail(rows, "c1", 120, theme as Theme, 20);
+	const text = lines.join("\n");
+	assert.match(lines[0], /tool-execution/);
+	assert.match(lines[0], /provider\/model/);
+	assert.match(text, /Inspect the observe pipeline/);
+	assert.match(text, /Preserve multiline output/);
+	assert.match(text, /Tracing snapshots/);
+	assert.match(text, /and transcript rows/);
+	assert.match(text, /✓ read src\/observe\.ts/);
+	assert.match(text, /edit/);
+	assert.equal(sessionDetailBodyLength(rows, "c1", 120), 6);
 });
 
 test("renderSessionDetail: active tool and error lines render", () => {
@@ -202,9 +237,11 @@ test("makeSessionDetailWidget: reads live state on every render", () => {
 		getVisible: () => visible,
 	})({} as never, theme as Theme);
 	assert.deepEqual(widget.render(80), []);
-	rows = [agent()];
+	rows = [agent({ tail: "changing session output ".repeat(20) })];
 	viewingId = "c1";
-	assert.deepEqual(widget.render(80), renderSessionDetail(rows, viewingId, 80, theme as Theme, 6));
+	const rendered = widget.render(80);
+	assert.deepEqual(rendered, renderSessionDetail(rows, viewingId, 79, theme as Theme, 6));
+	assert.ok(rendered.every((line) => visibleWidth(line) <= 79), "live session detail must reserve the final column");
 	visible = false;
 	assert.deepEqual(widget.render(80), []);
 });

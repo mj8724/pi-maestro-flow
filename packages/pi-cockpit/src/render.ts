@@ -1,6 +1,6 @@
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import { altKey } from "pi-maestro-settings-core/v1";
-import { effectiveAgentStatus, isExpertLeader, type AgentDisplayStatus } from "./agents-store.ts";
+import { effectiveAgentStatus, isCliAgent, isExpertLeader, type AgentDisplayStatus } from "./agents-store.ts";
 import type { AgentRow, TodoItem, ViewMode } from "./types.ts";
 import type { IconGlyphs } from "./icons.ts";
 import { composeByPriority, fitLineByPriority, type PriorityGroup, type PrioritizedSegment, type WidthUtils } from "./layout.ts";
@@ -63,6 +63,8 @@ export interface RenderOpts {
 	 * owner overrides this with the always-available `/cockpit todo`.
 	 */
 	toggleHint?: string;
+	/** How the user opens the full Todo overlay. Cockpit registers this shortcut itself. */
+	detailsHint?: string;
 	/**
 	 * Compact agent mode prints its own roster count. When the widget already
 	 * renders an "Agents N running" header, that would be the same sentence twice
@@ -80,6 +82,7 @@ export interface RenderOpts {
 }
 
 export const DEFAULT_TOGGLE_HINT = altKey("T");
+export const DEFAULT_TODO_DETAILS_HINT = altKey("Shift+T");
 
 // One cell per task stops scaling once the plan outgrows the terminal, so beyond
 // that the bar switches to a proportional summary instead of eating the whole line.
@@ -238,9 +241,14 @@ export function renderAgents(
 			+ (stalled ? theme.fg("error", `${g.separator}${tuiT("common.stalled", { count: stalled })}`) : "");
 		const tails = rows
 			.filter((r) => r.tail)
-			.map((r) => isExpertLeader(r)
-				? `${theme.fg("accent", tuiT("widget.agent.expert"))}${theme.fg("dim", ":")} ${theme.fg("dim", r.tail)}`
-				: `${theme.fg(roleColor(r.role), r.role)}${theme.fg("dim", ":")} ${theme.fg("dim", r.tail)}`);
+			.map((r) => {
+				const badge = isExpertLeader(r)
+					? theme.fg("accent", tuiT("widget.agent.expert"))
+					: isCliAgent(r)
+						? theme.fg("accent", tuiT("widget.agent.cli"))
+						: theme.fg(roleColor(r.role), r.role);
+				return `${badge}${theme.fg("dim", ":")} ${theme.fg("dim", r.tail)}`;
+			});
 		const parts = opts.withHead === false ? tails : [head, ...tails];
 		if (parts.length === 0) return [];
 		return [utils.clip(parts.join(theme.fg("dim", g.separator)), width, ell)];
@@ -299,6 +307,9 @@ export function renderAgents(
 		// tree/dependency presentation as parallel and DAG dispatches.
 		if (isExpertLeader(r)) {
 			segs.push({ text: theme.fg("accent", tuiT("widget.agent.expert")), priority: 93, clippable: false });
+		}
+		if (isCliAgent(r)) {
+			segs.push({ text: theme.fg("accent", tuiT("widget.agent.cli")), priority: 93, clippable: false });
 		}
 		if (r.phase && !(r.phase === "tool-execution" && r.activeTool)) {
 			segs.push({ text: theme.fg("dim", r.phase), priority: 92, minWidth: 6 });
@@ -461,6 +472,7 @@ export function renderTodos(
 	const ell = theme.fg("dim", g.ellipsis);
 	const expanded = opts.expanded !== false;
 	const toggleHint = opts.toggleHint ?? DEFAULT_TOGGLE_HINT;
+	const detailsHint = opts.detailsHint ?? DEFAULT_TODO_DETAILS_HINT;
 
 	if (mode === "compact") {
 		const total = items.length;
@@ -513,6 +525,13 @@ export function renderTodos(
 		const nactor = todoActor(next, items, g.transferArrow);
 		const ntext = `${g.arrow} ${theme.fg(np.glyphColor, np.glyph)}${nactor ? ` ${theme.fg("mdLink", nactor)}` : ""} ${todoSubject(np, next.subject, theme)}`;
 		summarySegs.push({ text: ntext, priority: 20, clippable: false });
+	}
+	if (expanded) {
+		summarySegs.push({
+			text: theme.fg("dim", tuiT("widget.todo.details", { shortcut: detailsHint })),
+			priority: 35,
+			clippable: false,
+		});
 	}
 	summarySegs.push({
 		text: theme.fg("dim", `(${toggleHint} ${tuiT(expanded ? "widget.todo.collapse" : "widget.todo.expandAction")})`),

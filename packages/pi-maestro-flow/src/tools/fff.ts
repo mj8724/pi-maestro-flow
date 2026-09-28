@@ -3,15 +3,21 @@ import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { Text } from "@earendil-works/pi-tui";
 import { homedir } from "node:os";
 import { parse, resolve } from "node:path";
-import { toolCallLine, toolResultLine, resultSummary } from "../quiet-render.ts";
+import { toolCallLine, toolResultLine, resultSummary } from "pi-cockpit/src/quiet-tools.ts";
 import { FileFinder, type FileFinderApi } from "@ff-labs/fff-node";
 import { Type } from "typebox";
+import { resolveSearchScopePath } from "./search-scope-guard.ts";
 
 const SCAN_TIMEOUT_MS = 15_000;
 // Keep at most this many indexed workspaces alive. Each finder owns a native
 // file watcher plus an in-memory index, so unbounded caching would trade one
 // scan storm for another.
 const MAX_CACHED_FINDERS = 4;
+
+export interface RegisterFffOptions {
+  createFinder?: typeof FileFinder.create;
+  scanTimeoutMs?: number;
+}
 
 /**
  * Returns a human-readable reason when `dir` is a filesystem root or the user's
@@ -37,12 +43,14 @@ function evictOldestFinder(finders: Map<string, FileFinderApi>): void {
 
 const FffGrepParams = Type.Object({
   pattern: Type.String({ minLength: 1, description: "Literal text to search for" }),
+  path: Type.Optional(Type.String({ description: "Directory to search relative to the workspace (default: workspace root)" })),
   context: Type.Optional(Type.Integer({ minimum: 0, maximum: 20, description: "Lines of context before and after each match (default: 0)" })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, description: "Maximum number of matches to return (default: 20)" })),
 });
 
 const FffFindParams = Type.Object({
   pattern: Type.String({ minLength: 1, description: "Fuzzy file-path query" }),
+  path: Type.Optional(Type.String({ description: "Directory to search relative to the workspace (default: workspace root)" })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, description: "Maximum number of files to return (default: 30)" })),
 });
 
@@ -50,13 +58,18 @@ const FffFindParams = Type.Object({
  * Adds FFF's native index only to the root Pi session. The tools stay separate
  * from Pi's built-ins, so existing grep/find calls remain backward compatible.
  */
-export function registerFff(pi: ExtensionAPI): void {
+export function registerFff(pi: ExtensionAPI, options: RegisterFffOptions = {}): void {
   const finders = new Map<string, FileFinderApi>();
+  const initializingFinders = new Map<string, FileFinderApi>();
   const failedCwds = new Set<string>();
   const initializing = new Map<string, Promise<FileFinderApi>>();
+  const createFinder = options.createFinder ?? FileFinder.create;
+  const scanTimeoutMs = options.scanTimeoutMs ?? SCAN_TIMEOUT_MS;
+  let lifecycleGeneration = 0;
 
   const ensureFinder = async (cwd: string): Promise<FileFinderApi> => {
     const key = resolve(cwd);
+    const generation = lifecycleGeneration;
     const denied = unsafeBasePathReason(key);
     if (denied) {
       throw new Error(`FFF does not index ${denied}; start Pi from a specific project directory or use the built-in find/grep tools`);
@@ -68,33 +81,51 @@ export function registerFff(pi: ExtensionAPI): void {
     if (cached && !cached.isDestroyed) return cached;
     const pending = initializing.get(key);
     if (pending) return pending;
-    const task = (async (): Promise<FileFinderApi> => {
-      const created = FileFinder.create({ basePath: key, aiMode: true });
+    let ownedFinder: FileFinderApi | undefined;
+    let task!: Promise<FileFinderApi>;
+    task = (async (): Promise<FileFinderApi> => {
+      const created = createFinder({ basePath: key, aiMode: true });
       if (!created.ok) {
         failedCwds.add(key);
         throw new Error(`FFF initialization failed: ${created.error}`);
       }
       const finder = created.value;
-      const scanned = await finder.waitForScan(SCAN_TIMEOUT_MS);
+      ownedFinder = finder;
+      initializingFinders.set(key, finder);
+      const scanned = await finder.waitForScan(scanTimeoutMs);
+      if (generation !== lifecycleGeneration || finder.isDestroyed) {
+        finder.destroy();
+        throw new Error("FFF initialization was cancelled because the session ended.");
+      }
       // waitForScan returns { ok: true, value: false } on timeout; destroying
       // the finder here stops the runaway background index of large trees.
       if (!scanned.ok || !scanned.value) {
         const reason = scanned.ok
-          ? `FFF initial scan timed out after ${SCAN_TIMEOUT_MS}ms`
+          ? `FFF initial scan timed out after ${scanTimeoutMs}ms`
           : `FFF initial scan failed: ${scanned.error}`;
         finder.destroy();
         failedCwds.add(key);
         throw new Error(reason);
       }
+      if (initializingFinders.get(key) === finder) initializingFinders.delete(key);
       finders.set(key, finder);
       evictOldestFinder(finders);
       return finder;
-    })().finally(() => { initializing.delete(key); });
+    })().finally(() => {
+      if (initializing.get(key) === task) initializing.delete(key);
+      if (ownedFinder && initializingFinders.get(key) === ownedFinder) {
+        initializingFinders.delete(key);
+      }
+    });
     initializing.set(key, task);
     return task;
   };
 
   pi.on("session_shutdown", () => {
+    lifecycleGeneration += 1;
+    for (const finder of initializingFinders.values()) finder.destroy();
+    initializingFinders.clear();
+    initializing.clear();
     for (const finder of finders.values()) finder.destroy();
     finders.clear();
     failedCwds.clear();
@@ -103,12 +134,12 @@ export function registerFff(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "ffgrep",
     label: "FFF Grep",
-    description: "Fast FFF-backed literal content search in the current workspace.",
+    description: "Fast FFF-backed literal content search in the current workspace or a selected subdirectory.",
     promptSnippet: "Search workspace file contents with FFF.",
     parameters: FffGrepParams,
     async execute(_id, params, signal, _onUpdate, ctx): Promise<AgentToolResult<unknown>> {
       if (signal?.aborted) throw abortError();
-      const activeFinder = await ensureFinder(ctx.cwd);
+      const activeFinder = await ensureFinder(resolveSearchScopePath(params.path, ctx.cwd));
       if (signal?.aborted) throw abortError();
       const result = activeFinder.grep(params.pattern, {
         mode: "plain",
@@ -144,12 +175,12 @@ export function registerFff(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "fffind",
     label: "FFF Find",
-    description: "Fast FFF-backed fuzzy file-path search in the current workspace.",
+    description: "Fast FFF-backed fuzzy file-path search in the current workspace or a selected subdirectory.",
     promptSnippet: "Find workspace files by fuzzy path with FFF.",
     parameters: FffFindParams,
     async execute(_id, params, signal, _onUpdate, ctx): Promise<AgentToolResult<unknown>> {
       if (signal?.aborted) throw abortError();
-      const activeFinder = await ensureFinder(ctx.cwd);
+      const activeFinder = await ensureFinder(resolveSearchScopePath(params.path, ctx.cwd));
       if (signal?.aborted) throw abortError();
       const result = activeFinder.fileSearch(params.pattern, { pageSize: params.limit ?? 30 });
       if (!result.ok) throw new Error(`FFF file search failed: ${result.error}`);

@@ -30,6 +30,39 @@ function tick(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 5));
 }
 
+test("animation timer runs only while an animated agent surface is visible", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const agent = fakeAgent();
+  const overlay = new AttachOverlay(agent, () => {}, () => new Map([[agent.correlationId, agent]]));
+  let renders = 0;
+  overlay.setRequestRender(() => {
+    renders += 1;
+  });
+
+  try {
+    t.mock.timers.tick(1_000);
+    assert.equal(renders, 0, "construction alone must not start the animation timer");
+
+    overlay.render(80, 24);
+    overlay.applyProgressEvent(agent.correlationId, {
+      activeTools: [{ name: "grep", status: "running", startedAt: Date.now() }],
+    });
+    const afterProgress = renders;
+    t.mock.timers.tick(499);
+    assert.equal(renders, afterProgress, "animation cadence stays below the 500ms frame boundary");
+    t.mock.timers.tick(1);
+    assert.equal(renders, afterProgress + 1, "visible running work advances one frame at 500ms");
+
+    overlay.handleInput("\x1b[D");
+    overlay.render(80, 24);
+    const afterHide = renders;
+    t.mock.timers.tick(1_000);
+    assert.equal(renders, afterHide, "switching to the non-animated main tab stops the timer");
+  } finally {
+    overlay.dispose();
+  }
+});
+
 test("t toggles transcript view; rows render with kind prefixes", async () => {
   const agent = fakeAgent();
   const runs = new Map([[agent.correlationId, agent]]);
@@ -156,6 +189,54 @@ test("initialTranscript opens straight into the transcript view", async () => {
     await tick();
     assert.match(overlay.render(80, 24).join("\n"), /history content/);
     assert.match(overlay.render(80, 24).join("\n"), /t activity/);
+  } finally {
+    overlay.dispose();
+  }
+});
+
+test("permission confirmations stay hidden from activity without hiding tool details", () => {
+  const agent = fakeAgent();
+  const runs = new Map([[agent.correlationId, agent]]);
+  const overlay = new AttachOverlay(agent, () => {}, () => runs);
+  try {
+    overlay.appendLog(agent.correlationId, "[06:12:22] ? permission request", "tool");
+    overlay.appendLog(agent.correlationId, "[06:12:22] ◀ permission allow_once", "system");
+    overlay.appendLog(agent.correlationId, "[06:12:23] ✓ plugin.search query=overlay", "tool");
+    overlay.appendLog(agent.correlationId, "matched 4 files", "output");
+
+    const lines = overlay.render(80, 24).join("\n");
+    assert.doesNotMatch(lines, /permission request|permission allow_once/);
+    assert.match(lines, /plugin\.search query=overlay/);
+    assert.match(lines, /matched 4 files/);
+  } finally {
+    overlay.dispose();
+  }
+});
+
+test("initial transcript shows plugin tool calls and results but hides permission confirmations", async () => {
+  const agent = fakeAgent();
+  const runs = new Map([[agent.correlationId, agent]]);
+  const overlay = new AttachOverlay(
+    agent,
+    () => {},
+    () => runs,
+    undefined,
+    () => Promise.resolve(transcript([
+      { kind: "system", role: "system", text: "[06:12:22] ? permission request", timestamp: 1 },
+      { kind: "system", role: "system", text: "[06:12:22] ◀ permission allow_once", timestamp: 2 },
+      { kind: "tool", role: "assistant", text: '{"query":"overlay"}', toolName: "plugin.search", timestamp: 3 },
+      { kind: "tool_result", role: "toolResult", text: "matched file A\nmatched file B", toolName: "plugin.search", timestamp: 4 },
+    ])),
+    true,
+  );
+  try {
+    await tick();
+    const lines = overlay.render(80, 24).join("\n");
+    assert.doesNotMatch(lines, /permission request|permission allow_once/);
+    assert.match(lines, /plugin\.search/);
+    assert.match(lines, /\{"query":"overlay"\}/);
+    assert.match(lines, /matched file A/);
+    assert.match(lines, /matched file B/);
   } finally {
     overlay.dispose();
   }

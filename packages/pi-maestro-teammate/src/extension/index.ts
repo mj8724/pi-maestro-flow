@@ -6,9 +6,8 @@
  * Mode: RPC subprocess — stdin open for steer/follow_up/abort
  */
 
-import { randomUUID } from "node:crypto";
-import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, lstatSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import type { ChildProcess } from "node:child_process";
 import crossSpawn from "cross-spawn";
 import { homedir } from "node:os";
@@ -19,15 +18,20 @@ import type {
   ExtensionContext,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { VERSION as PI_VERSION } from "@earendil-works/pi-coding-agent";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { Check } from "typebox/value";
 import { isGuiTeammateToolAllowed, registerGuiTool, unregisterGuiTool } from "../shared/gui-registry.ts";
 import { Key, Text, decodeKittyPrintable, isKeyRelease, isKeyRepeat, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { makeOverlayFrame, resolveGlyphs, supportsCustomOverlay, type IconGlyphs } from "pi-maestro-settings-core/ui";
+
+const ATTACH_GLYPHS: IconGlyphs = resolveGlyphs("nerd");
 import { loadTranscript, scanWorkspaceSessionDirs, groupTranscriptTurns, type WorkspaceSessionScan } from "../transcript/session-transcript.ts";
 import type { TranscriptRow } from "../shared/transcript.ts";
 import {
   LocalObserveParams,
   LocalTeammateListParams,
+  MonitorQueryParams,
   ObserveParams,
   RemoteWorkerParams,
   TeammateListParams,
@@ -38,6 +42,7 @@ import {
   TeammateWatchParams,
   WorkspaceWindowParams,
 } from "./schemas.ts";
+import { installReturnedToolErrorBridge } from "./tool-error-signal.ts";
 import {
   formatObserveResult,
   observeTargets,
@@ -53,6 +58,10 @@ import {
 import {
   activePromptLoopIdsFromPayload,
   applyMonitorModeContext,
+  formatMonitorQueryResult,
+  observeMonitorRemoteWindowsForRevalidation,
+  revalidateMonitorRemoteWindowCaptures,
+  runMonitorQuery,
   formatCompact,
   formatVerbose,
   formatHeader,
@@ -61,47 +70,46 @@ import {
   MONITOR_STATUS_KEY,
   MONITOR_DEFAULT_TIMEOUT_MS,
   MONITOR_DEFAULT_LINES,
-  createEngineState,
-  DEFAULT_MONITOR_CONFIG,
-  normalizeMonitorConfig,
-  flushPendingMonitorLedger,
-  deriveMonitorMetrics,
-  formatMonitorMetrics,
-  type EngineAgentInfo,
-  type MonitorEngineConfig,
   type MonitorTargetSnapshot,
   type MonitorParams,
-  type MonitorSupervisionMode,
+  type MonitorQueryAuthorityFence,
+  type MonitorQuerySnapshot,
+  type MonitorQueryTimelineGroup,
 } from "./monitor.ts";
-import { MonitorController, type MonitorControllerBindingRequest } from "./monitor-controller.ts";
+import {
+  createBackgroundStatusHeartbeatForHost,
+  supportsNativeCacheWarming,
+} from "./background-status-heartbeat.ts";
 import {
   MonitorToolExposureController,
   type MonitorCommunicationCapture,
 } from "./monitor-tool-exposure.ts";
-import { MonitorLeaseAdapter } from "./monitor-lease.ts";
 import {
-  MONITOR_SESSION_ENV_VAR,
-  MONITOR_SESSION_NAME,
-  MONITOR_SESSION_RELATIVE_DIR,
-  MonitorSessionEvaluator,
-  type MonitorEvaluationRequest,
-  type MonitorSessionHost,
-  type MonitorSessionInvocation,
-  type MonitorSessionTurnResult,
-} from "./monitor-session.ts";
+  MonitorWindowLifecycleService,
+  type MonitorWindowCreateRequest,
+  type MonitorWindowStopAuthorization,
+  type MonitorWindowStopResult,
+} from "./monitor-window-lifecycle.ts";
 import {
-  appendMonitorLedgerRecord,
-  deriveMonitorLedgerState,
-  loadMonitorLedger,
-  reconcileMonitorLedger,
-  type MonitorLedgerRecord,
-  type MonitorLedgerState,
-} from "./monitor-ledger.ts";
+  HerdrRollbackError,
+  closeHerdrWindowExact,
+  createHerdrWindow,
+  type HerdrWindowCapture,
+} from "./herdr-window-provider.ts";
 import {
-  appendPeerGoalObjection,
-  buildGoalContextBlock,
-  loadPeerGoalContext,
-} from "./monitor-goals.ts";
+  reduceMonitorWindowStateV1,
+  type MonitorManagedWindowEvidenceV1,
+  type MonitorWindowReductionItemV1,
+  type MonitorWindowThreadEvidenceV1,
+} from "./monitor-window-state.ts";
+import {
+  MONITOR_WINDOW_FACET_READ_TIMEOUT_MS,
+  MONITOR_WINDOW_STATE_VERSION,
+  readMonitorWindowFacets,
+  type MonitorWindowCompletionEvidenceV1,
+  type MonitorWindowFacetTargetV1,
+  type MonitorWindowIdentityV1,
+} from "../public/v1/monitor-window-state.ts";
 import {
   buildDelegatedWorkerBootstrap,
   buildDelegationDelivery,
@@ -136,11 +144,21 @@ import {
   type AdvisorVerdict,
 } from "./advisor.ts";
 import { runSupervisedEvaluation } from "../supervision/evaluator.ts";
+import {
+  ensureAdvisorCommandRegistered,
+  registerAdvisorRuntime,
+  type AdvisorRuntimeLease,
+} from "../supervision/advisor-runtime.ts";
 import { SUPERVISION_EVENT, createSupervisionEvent } from "../supervision/types.ts";
 import {
+  claimWorkspaceOwnerIdentity,
   createWorkspacePeerCommandConsumer,
   createWorkspacePeerRuntime,
+  createWorkspaceWindowTerminalResult,
+  decodeWorkspaceWindowTerminalResult,
+  deriveWorkspaceWindowTerminalResult,
   discoverWorkspacePeers,
+  encodeWorkspaceWindowTerminalResult,
   enqueueWorkspacePeerCommand,
   finalizeWorkspacePeerResponse,
   formatWorkspacePeerWindowListings,
@@ -148,13 +166,17 @@ import {
   projectWorkspacePeerWindow,
   readWorkspacePeerResponse,
   resolveWorkspaceOwnerByName,
-  resolveWorkspaceOwnerIdentity,
   resolveWorkspaceTarget,
   shouldReplayWorkspaceRootQueue,
   activeWorkspaceBackgroundJobsFromPayload,
   waitForWorkspacePeerCommandResponse,
   workspaceMainSessionDeliveryDecision,
+  workspaceProtocolCommandId,
+  workspaceWindowCompletionHandle,
   workspaceWindowLifecycle,
+  workspaceWindowTerminalPublicationId,
+  workspaceWindowTerminalReservationId,
+  workspaceWindowTerminalResultMessageId,
   WORKSPACE_MAIN_SESSION_MARKER,
   MAIN_SESSION_PROGRESS_TEXT_BYTES,
   MAX_MAIN_SESSION_PROGRESS_EVENTS,
@@ -162,14 +184,35 @@ import {
   type WorkspaceBackgroundJobSnapshot,
   type WorkspaceMainSessionProgress,
   type WorkspaceMainSessionProgressEvent,
+  type WorkspaceMainSettle,
   type WorkspaceOwnerSnapshot,
   type WorkspaceOwnerState,
+  type WorkspacePeerCommand,
+  type WorkspacePeerCommandAction,
   type WorkspacePeerCommandConsumer,
   type WorkspacePeerPublisher,
   type WorkspacePeerWindowListing,
   type WorkspaceResolvedTarget,
   type WorkspaceSettledSnapshot,
+  type WorkspaceWindowCompletionHandle,
+  type WorkspaceWindowTerminalResult,
+  type WorkspaceWindowTerminalResultDraft,
 } from "./workspace-peers.ts";
+import {
+  createWindowSupervisorRuntimeActor,
+  type WindowSupervisorRuntimeActor,
+} from "./runtime-actor-host.ts";
+import {
+  registerWorkspaceProjectionDirtyListener,
+} from "../public/v1/workspace-projections.ts";
+import {
+  getFabricRouteResolverProviderBinding,
+} from "../public/v1/fabric-runtime.ts";
+import {
+  workspaceSessionObservationSnapshot,
+  workspaceTodosObservationSnapshot,
+} from "./workspace-session-observation.ts";
+import { workspaceTurnsSnapshot as workspaceTurnsSnapshotFn } from "./workspace-turns-observation.ts";
 import {
   runSingleTeammate,
   runGraph,
@@ -177,8 +220,10 @@ import {
   normalizeTeammateParams,
   inferGraphMode,
   taskDependencyNames,
+  hasRpcTurnSidecar,
   sendRpcMessage,
   truncateUtf8Tail,
+  truncateUtf8Head,
   checkDepthGuard,
   getTeammateDepth,
   getTeammateMaxDispatchDepth,
@@ -217,15 +262,24 @@ import type {
   RpcMessageMode,
   NormalizedTask,
 } from "../runs/execution.ts";
+import { createForkSnapshot } from "../runs/fork-snapshot.ts";
 import {
   auxToolCallFallback,
   auxToolResultFallback,
   renderCompletionOutboxMessage,
+  renderMonitorResult,
+  renderTeammateCompletionFallbackMessage,
+  renderTeammateCompletionMessage,
+  renderTeammateStalledMessage,
+  renderObserveCall,
+  renderObserveResult,
   renderQuietTeammateAux,
   renderTeammateCall,
   renderTeammateListCall,
   renderTeammateListResult,
   renderTeammateResult,
+  renderTeammateSendCall,
+  renderTeammateSendResult,
 } from "../tui/render.ts";
 import { AttachOverlay } from "../tui/attach-overlay.ts";
 import {
@@ -234,19 +288,25 @@ import {
   sanitizeSingleLineInput,
   type DecodedInputToken,
 } from "../tui/input-text.ts";
-import { showModelMappingOverlay } from "../tui/model-mapping-overlay.ts";
+import {
+  showModelMappingOverlay,
+  type ControlCenterTab,
+} from "../tui/model-mapping-overlay.ts";
 import { showModelAskOverlay } from "../tui/model-ask-overlay.ts";
 import { sharedModelCircuitBreaker } from "../public/v1/retry.ts";
 import { normalizePiRetryErrorMessage } from "../runs/retry.ts";
 import {
+  buildManagedWindowPiArgs,
   createChildTerminationController,
   getInteractiveTerminalLaunchSpec,
   getPiSpawnCommand,
+  managedWindowSpawnEnv,
   singleRunParamsOf,
   terminateProcessTreeByPid,
   type ChildTerminationController,
 } from "../runs/execution-infra.ts";
-import { showMonitorOverlay, type MonitorSessionRow } from "../tui/monitor-overlay.ts";
+import { isManagedWorkerWindow } from "../runs/child-extensions.ts";
+import type { SessionSelectionRow } from "../tui/session-send-overlay.ts";
 import { loadRemoteConfig, loadRemoteConfigState } from "../remote/config.ts";
 import { SshRemoteConnectionFactory } from "../remote/ssh.ts";
 import { RemoteWorkerManager } from "../remote/worker-manager.ts";
@@ -261,7 +321,19 @@ import {
   type RemoteMonitorRunListing,
   type RemoteMonitorTargetListing,
 } from "./remote-monitor.ts";
-import { REMOTE_HISTORY_ENTRY_TYPE } from "../sessions/remote-history.ts";
+import {
+  RemoteWindowMonitor,
+  type RemoteWindowMonitorListing,
+} from "./remote-window-monitor.ts";
+import {
+  remoteWindowIncomingThreadEntry,
+  remoteWindowReceiptThreadStatus,
+} from "./remote-window-session.ts";
+import {
+  type RemoteWindowCapture,
+  type RemoteWindowNotification,
+} from "../remote/protocol.ts";
+import { REMOTE_HISTORY_ENTRY_TYPE, type RemoteHistoryMode } from "../sessions/remote-history.ts";
 import { showSessionSendOverlay } from "../tui/session-send-overlay.ts";
 import {
   SETTINGS_LOCALE_EVENT,
@@ -272,6 +344,7 @@ import {
 import { createTeammateSettingsProvider, registerTeammateSettingsProvider } from "../settings/teammate-settings-provider.ts";
 import type {
   Details,
+  DeferredContextMessage,
   TeammateState,
   AgentProgress,
   AgentProgressSnapshot,
@@ -279,10 +352,16 @@ import type {
   ActiveAgent,
   AgentStatus,
   AgentTerminalStatus,
+  AgentTurnEvent,
+  AgentTurnTriggerContextV1,
   MessageEnvelope,
+  MessageProvenanceV1,
+  MessageSenderIdentityV1,
+  SessionProjectionIdentity,
   SettledAgentRecord,
   SingleResult,
   TeammateInteractionRecord,
+  VerifiedMessageProvenanceV1,
 } from "../shared/types.ts";
 
 type TeammateToolResult<T> = AgentToolResult<T> & { isError?: boolean };
@@ -295,10 +374,54 @@ function isTeammateToolResult(value: unknown): value is TeammateToolResult<unkno
     && (record.isError === undefined || typeof record.isError === "boolean");
 }
 
+type VerifiedProvenanceInput = Omit<
+  VerifiedMessageProvenanceV1,
+  "version" | "confidence" | "messageId"
+> & { messageId?: string };
+
+function createVerifiedProvenance(input: VerifiedProvenanceInput): VerifiedMessageProvenanceV1 {
+  return {
+    version: MESSAGE_PROVENANCE_VERSION,
+    messageId: input.messageId ?? randomUUID(),
+    source: input.source,
+    messageKind: input.messageKind,
+    deliveryMode: input.deliveryMode,
+    confidence: "verified",
+    sender: input.sender,
+  };
+}
+
+function provenanceWithDeliveryMode(
+  provenance: MessageProvenanceV1,
+  deliveryMode: VerifiedMessageProvenanceV1["deliveryMode"],
+): MessageProvenanceV1 {
+  return provenance.confidence === "verified"
+    ? { ...provenance, deliveryMode }
+    : unknownMessageProvenanceV1({
+        from: provenance.legacyLabel,
+        messageId: provenance.messageId,
+        messageKind: provenance.messageKind,
+        deliveryMode,
+      });
+}
+
+function sameMessageSender(left: MessageSenderIdentityV1, right: MessageSenderIdentityV1): boolean {
+  if (left.kind !== right.kind) return false;
+  if (left.kind === "unknown" || right.kind === "unknown") return left.kind === right.kind;
+  return ("ownerId" in left ? left.ownerId : undefined) === ("ownerId" in right ? right.ownerId : undefined)
+    && ("correlationId" in left ? left.correlationId : undefined) === ("correlationId" in right ? right.correlationId : undefined)
+    && left.label === right.label;
+}
+
 import {
   TEAMMATE_COMPLETE_EVENT,
   TEAMMATE_STARTED_EVENT,
   TEAMMATE_MESSAGE_EVENT,
+  TEAMMATE_OPEN_AGENT_EVENT,
+  AGENT_TURN_VERSION,
+  MESSAGE_PROVENANCE_VERSION,
+  normalizeMessageProvenanceV1,
+  unknownMessageProvenanceV1,
 } from "../shared/types.ts";
 import {
   appendAgentCatalog,
@@ -322,6 +445,7 @@ import {
   TEAMMATE_MODEL_SESSION_QUERY_EVENT,
   type TeammateModelSessionEventV1,
   type TeammateModelSessionQueryEventV1,
+  type TeammateProgressMessageEvent,
 } from "../public/v1/events.ts";
 import {
   modelRegistryPairSync,
@@ -332,9 +456,13 @@ import {
   toCliToolModelEntries,
 } from "../cli-tools/cli-tools-config.ts";
 import {
+  activateModelRoutingProfile,
   applyModelRouting,
+  appendSmartModelSelectionContext,
   appendTaskTypeRoutingContext,
   formatModelRoutingConfig,
+  getGlobalBackgroundStatusHeartbeatMs,
+  listModelRoutingProfiles,
   loadModelRoutingState,
   parseTeammateTaskType,
   refreshModelRegistry,
@@ -346,9 +474,33 @@ import {
   getTeammatePermissionBroker,
   registerTeammateChildProxyCaller,
 } from "../runs/child-extensions.ts";
-import { setQuietMode } from "../quiet-state.ts";
-import { aggregateAgentRunPhase } from "../shared/agent-status.ts";
-import { formatLocalAgentMessage } from "../shared/routing.ts";
+import { setQuietMode } from "pi-maestro-settings-core/ui";
+import {
+  aggregateAgentRunPhase,
+  diagnoseAgentRuntime,
+  projectAgentRuntime,
+} from "../shared/agent-status.ts";
+import {
+  AGENT_TURN_EVENT_CUSTOM_TYPE,
+  agentTurnLedgerAgent,
+  applyAgentTurnEvent,
+  createAgentTurnLedger,
+  rebuildAgentTurnLedger,
+  type AgentTurnLedger,
+} from "../shared/turn-ledger.ts";
+import {
+  RUNTIME_READ_MODEL_DELTA_EVENT,
+  RUNTIME_READ_MODEL_QUERY_EVENT,
+  RUNTIME_READ_MODEL_SNAPSHOT_EVENT,
+  RUNTIME_READ_MODEL_UNAVAILABLE_EVENT,
+  RuntimeReadModelProjectionV2,
+  createRuntimeReadModelDeltaV2,
+  runtimeV2ReadEnabled,
+  type RuntimeAgentReadEntityV2,
+  type RuntimeReadModelSnapshotV2,
+} from "../runtime-v2/read-model.ts";
+import { RuntimeReadModelBrokerBridge } from "../runtime-v2/broker-read-model.ts";
+import { formatLocalAgentMessage, formatNoRestorableRuntimeError } from "../shared/routing.ts";
 export * from "./teammate-core.ts";
 import {
   appendTeammateDepthContext,
@@ -408,6 +560,11 @@ import {
   toStructuredResults,
   emitTeammateResultPublished,
   setAgentStructuredOutput,
+  deferAgentContextMessage,
+  takeDeferredAgentContext,
+  restoreDeferredAgentContext,
+  messageWithDeferredAgentContext,
+  shouldPublishAdditionalTurn,
   foregroundWaitWindowMs,
   concurrencyWaitWindowMs,
   createForegroundDeadline,
@@ -420,17 +577,28 @@ import {
   switchConversationSession,
   restoreMainOwnershipIfHandbackPending,
   AGENT_WIDGET_IDLE_HIDE_MS,
+  agentWidgetRows,
   renderAgentStatusWidget,
   COCKPIT_UI_OWNERSHIP_EVENT,
 } from "./teammate-core.ts";
 import {
   COCKPIT_PREEMPT_RESIZE_EVENT,
   COCKPIT_SESSION_LIST_EVENT,
+  COCKPIT_UI_OWNERSHIP_QUERY_EVENT,
   TEAMMATE_AGENT_COMMAND_EVENT,
 } from "../shared/cockpit-events.ts";
+import { logDiagnosticError, logDiagnosticWarn } from "../shared/diagnostic-log.ts";
+import { bindDiagnosticUi, registerDiagnosticCommand } from "./diagnostic-status.ts";
 import type { TeammateRuntimeOptions, ProgressFlushGate, AgentWidgetTheme, AgentWidgetRow, AgentSelectorRow, PendingChildProxyRequest, ChildProxyPendingRequests, IpcSender } from "./teammate-core.ts";
 import { buildHistoryRows, historyRowKey } from "./teammate-core.ts";
 import { MailboxHost, mailboxModeFromEnv } from "./mailbox/host.ts";
+import { RuntimeBrokerMailboxCommitter } from "../runtime-broker/mailbox-commit.ts";
+import {
+  getRuntimeBrokerStateDirectory,
+  getRuntimeWorkspaceIdentity,
+  type RuntimeWorkspaceIdentity,
+} from "../runtime-broker/private-state.ts";
+import { runtimeBrokerModeFromEnv } from "../runtime-broker/rollout.ts";
 import { createDirectAgentHostRegistry, createMailboxHostRegistry, MAILBOX_REGISTRY_KEY } from "../public/v1/mailbox.ts";
 import {
   SessionHostRegistry,
@@ -438,10 +606,15 @@ import {
   createLocalAgentMailboxTransportAdapter,
   createLocalRootTransportAdapter,
   createWorkspacePeerV1TransportAdapter,
+  createRemoteWorkspaceRpcV1TransportAdapter,
   getSessionHostRegistry,
+  publishSessionHostDirectoryRefresh,
   publishSessionHostRegistry,
   sessionRootEndpointId,
+  normalizeSessionMessageKind,
+  sessionMessageTriggersTurn,
   windowThreadReplayReceipt,
+  SESSION_ENDPOINT_VERSION,
   SESSION_HOST_REGISTRY_EVENT,
   WINDOW_THREAD_ENTRY_TYPE,
   WINDOW_THREAD_EVENT,
@@ -462,7 +635,12 @@ import {
   resolveWindowInboxAnchor,
   type WindowInboxQuery,
 } from "../sessions/window-inbox.ts";
-import { projectTeammateSessionEndpoints } from "./session-endpoints.ts";
+import {
+  localRootSessionCapabilities,
+  projectTeammateSessionEndpoints,
+  sameMonitorRootSessionClaim,
+  selectMonitorVisibleRootEndpoints,
+} from "./session-endpoints.ts";
 import {
   CompletionDeliveryCoordinator,
   type CompletionDeliveryEnvelope,
@@ -476,8 +654,19 @@ import type {
 export { MAILBOX_REGISTRY_KEY } from "../public/v1/mailbox.ts";
 
 
+function completionWorkspaceIdentity(cwd: string): RuntimeWorkspaceIdentity {
+  return cwd
+    ? getRuntimeWorkspaceIdentity(cwd)
+    : { canonicalPath: "", workspaceId: "0".repeat(64), legacyWorkspaceIds: [] };
+}
+
 function completionWorkspaceId(cwd: string): string {
-  return createHash("sha256").update(cwd, "utf8").digest("hex");
+  return completionWorkspaceIdentity(cwd).workspaceId;
+}
+
+function workspaceIdentityMatchesCwd(workspaceId: string, cwd: string): boolean {
+  const identity = completionWorkspaceIdentity(cwd);
+  return workspaceId === identity.workspaceId || identity.legacyWorkspaceIds.includes(workspaceId);
 }
 
 function resolvedRunLocation(requested: string | undefined, base: string): string {
@@ -495,6 +684,8 @@ export default function registerTeammateExtension(
   pi: ExtensionAPI,
   runtimeOptions: TeammateRuntimeOptions = {},
 ): void {
+  installReturnedToolErrorBridge(pi);
+
   pi.registerMessageRenderer(
     "teammate-started",
     (message, _options, theme) => {
@@ -526,20 +717,39 @@ export default function registerTeammateExtension(
       } else if (rawDetails && "result" in rawDetails && rawDetails.result) {
         details = { mode: "single", results: [rawDetails.result] };
       }
-      if (!details) return undefined;
+      if (!details) {
+        return renderTeammateCompletionFallbackMessage(
+          contentText,
+          options.expanded,
+          theme as ExtensionContext["ui"]["theme"],
+        );
+      }
 
-      const content = typeof message.content === "string"
-        ? [{ type: "text" as const, text: message.content }]
-        : message.content;
-      return renderTeammateResult({
-        content,
+      return renderTeammateCompletionMessage(
+        contentText,
         details,
-      }, options, theme as ExtensionContext["ui"]["theme"]);
+        options.expanded,
+        theme as ExtensionContext["ui"]["theme"],
+      );
+    },
+  );
+
+  pi.registerMessageRenderer(
+    "teammate-stalled",
+    (message, options, theme) => {
+      const content = typeof message.content === "string"
+        ? message.content
+        : message.content.map((entry) => entry.type === "text" ? entry.text : "").filter(Boolean).join("\n");
+      return renderTeammateStalledMessage(
+        content,
+        message.details as Parameters<typeof renderTeammateStalledMessage>[1],
+        options.expanded,
+        theme as ExtensionContext["ui"]["theme"],
+      );
     },
   );
 
   const isChild = process.env.PI_TEAMMATE_CHILD === "1";
-  const isMonitorChild = isChild && process.env[MONITOR_SESSION_ENV_VAR] === "1";
   const currentDepth = isChild ? getTeammateDepth() : 0;
   // Child env depth is record depth + 1; the child may dispatch iff its record
   // depth stays under its budget, i.e. envDepth <= maxDispatchDepth. A budget
@@ -576,7 +786,6 @@ export default function registerTeammateExtension(
   }
   let modelCatalog: ModelCatalogSnapshot = createModelCatalogSnapshot([]);
   let monitorInteractionModeActive = false;
-  let monitorInteractionExitInProgress = false;
   let monitorToolExposure: MonitorToolExposureController | undefined;
 
   const captureMonitorCommunication = (): MonitorCommunicationCapture | undefined =>
@@ -645,7 +854,13 @@ export default function registerTeammateExtension(
     const withTaskType = canDispatchNestedTeammate
       ? appendTaskTypeRoutingContext(withAgents, ctx.cwd, discoverAgents(ctx.cwd), undefined, refreshModelCatalog(ctx).modelIds)
       : withAgents;
-    const withDepth = appendTeammateDepthContext(withTaskType, currentDepth, currentMaxDispatchDepth);
+    const smartState = isChild ? undefined : loadModelRoutingState(ctx.cwd);
+    const withSmartSelection = appendSmartModelSelectionContext(
+      withTaskType,
+      smartState?.smartMode ?? "off",
+      smartState?.askBeforeDispatch === true,
+    );
+    const withDepth = appendTeammateDepthContext(withSmartSelection, currentDepth, currentMaxDispatchDepth);
     if (!monitorInteractionModeActive) monitorToolExposure?.syncInactive();
     return { systemPrompt: applyMonitorModeContext(withDepth, monitorInteractionModeActive) };
   };
@@ -719,7 +934,8 @@ export default function registerTeammateExtension(
       const childSessionId = ctx.sessionManager.getSessionId();
       // Fence deliveries to the exact workspace + session identity captured at
       // bind time; compaction may keep the session id while changing cwd.
-      const childWorkspaceId = completionWorkspaceId(ctx.cwd);
+      const childWorkspaceIdentity = completionWorkspaceIdentity(ctx.cwd);
+      const childWorkspaceId = childWorkspaceIdentity.workspaceId;
       const childSessionFile = ctx.sessionManager.getSessionFile?.();
       void childCompletionCoordinator.bindSession({
         target: {
@@ -729,6 +945,7 @@ export default function registerTeammateExtension(
             ? { correlationId: process.env.PI_TEAMMATE_CORRELATION_ID }
             : {}),
         },
+        legacyWorkspaceIds: childWorkspaceIdentity.legacyWorkspaceIds,
         entries: ctx.sessionManager.getEntries?.() ?? [],
         send(envelope: CompletionDeliveryEnvelope) {
           return bridge.ctx?.sessionManager.getSessionId() === childSessionId
@@ -742,7 +959,7 @@ export default function registerTeammateExtension(
             && safeSendMessage(pi, envelope, { triggerTurn: true, deliverAs: "steer" });
         },
       }).catch((error) => {
-        console.warn("[pi-maestro-teammate] child completion replay bind failed:", error);
+        logDiagnosticWarn("[pi-maestro-teammate] child completion replay bind failed:", error);
       });
       void refreshModelCatalogSources(ctx);
       // Nested-context (proxy) tool: trimmed variant without the per-cwd routing
@@ -761,7 +978,7 @@ export default function registerTeammateExtension(
           ? { correlationId: process.env.PI_TEAMMATE_CORRELATION_ID }
           : {}),
       }).catch((error) => {
-        console.warn("[pi-maestro-teammate] child completion message_end reconciliation failed:", error);
+        logDiagnosticWarn("[pi-maestro-teammate] child completion message_end reconciliation failed:", error);
       });
       if (event.message.role !== "assistant" || event.message.stopReason !== "error") return;
       const errorMessage = normalizePiRetryErrorMessage(event.message.errorMessage);
@@ -773,9 +990,13 @@ export default function registerTeammateExtension(
       bridge.completedPromptSeq = bridge.acceptedPromptSeq;
       bridge.idleStableTicks = 0;
     });
-    pi.on("session_shutdown", () => {
+    pi.on("session_shutdown", async () => {
       childCompletionCoordinator.unbindSession();
-      void childCompletionCoordinator.drain().finally(() => childCompletionCoordinator.dispose());
+      try {
+        await childCompletionCoordinator.drain();
+      } finally {
+        childCompletionCoordinator.dispose();
+      }
       disposeChildProxyCaller();
       if (bridge.pollTimer) clearInterval(bridge.pollTimer);
       bridge.pollTimer = undefined;
@@ -842,6 +1063,11 @@ export default function registerTeammateExtension(
           if (m.correlationId !== process.env.PI_TEAMMATE_CORRELATION_ID) return;
           const deliverySessionId = typeof m.sessionId === "string" ? m.sessionId : undefined;
           if (!deliverySessionId || deliverySessionId !== bridge.ctx.sessionManager.getSessionId()) return;
+          const deliveryRuntimeGeneration = Number(m.runtimeGeneration);
+          const childRuntimeGeneration = Number(process.env.PI_TEAMMATE_RUNTIME_GENERATION);
+          if (!Number.isSafeInteger(deliveryRuntimeGeneration)
+            || !Number.isSafeInteger(childRuntimeGeneration)
+            || deliveryRuntimeGeneration !== childRuntimeGeneration) return;
           const envelope = m.envelope as Record<string, unknown> | undefined;
           if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)
             || typeof envelope.customType !== "string") return;
@@ -906,6 +1132,7 @@ export default function registerTeammateExtension(
       tool: string,
       params: unknown,
       signal?: AbortSignal,
+      spawningToolCallId?: string,
     ): Promise<TeammateToolResult<T>> {
       const send = createIpcSender();
       if (!send) {
@@ -921,6 +1148,7 @@ export default function registerTeammateExtension(
           requestId,
           params,
           correlationId: process.env.PI_TEAMMATE_CORRELATION_ID,
+          ...(spawningToolCallId ? { spawningToolCallId } : {}),
         },
         send,
         CHILD_PROXY_TIMEOUT_MS,
@@ -947,7 +1175,7 @@ export default function registerTeammateExtension(
     installChildProxyCaller();
 
     const proxyTeammateObservation = async (
-      action: "status" | "wait",
+      action: "status" | "diagnose" | "wait",
       id: string,
       options: ObservationReadOptions & { deadline?: number },
       signal?: AbortSignal,
@@ -971,40 +1199,9 @@ export default function registerTeammateExtension(
     registerObservationProvider({
       kind: "teammate",
       capabilities: { inspect: true, wait: true, cancel: true, message: true, supervise: true },
-      snapshot: (id, options) => proxyTeammateObservation("status", id, options),
+      snapshot: (id, options) => proxyTeammateObservation(options.diagnose ? "diagnose" : "status", id, options),
       wait: (id, options) => proxyTeammateObservation("wait", id, options, options.signal),
     });
-
-    if (isMonitorChild) {
-      const proxyWorkspaceObservation = async (
-        action: "status" | "wait",
-        id: string,
-        options: ObservationReadOptions & { deadline?: number },
-        signal?: AbortSignal,
-      ): Promise<ObservationSnapshot> => {
-        const response = await proxyCall<{ output: string[]; result: ObserveResult }>("observe", {
-          action,
-          targets: [{ kind: "workspace", id }],
-          detail: options.detail,
-          lines: options.lines,
-          ...(options.view ? { view: options.view } : {}),
-          ...(options.turn !== undefined ? { turn: options.turn } : {}),
-          ...(action === "wait" ? {
-            waitMode: "all",
-            timeoutMs: Math.max(1, (options.deadline ?? Date.now() + MONITOR_DEFAULT_TIMEOUT_MS) - Date.now()),
-          } : {}),
-        }, signal);
-        const observation = response.details?.result.observations[0];
-        if (!observation) throw new Error(`Parent observe returned no workspace observation for "${id}".`);
-        return observation;
-      };
-      registerObservationProvider({
-        kind: "workspace",
-        capabilities: { inspect: true, wait: true, cancel: true, message: true, supervise: true },
-        snapshot: (id, options) => proxyWorkspaceObservation("status", id, options),
-        wait: (id, options) => proxyWorkspaceObservation("wait", id, options, options.signal),
-      });
-    }
 
     const proxyTeammateTool: ToolDefinition<typeof TeammateParams, Details> = {
       name: "teammate",
@@ -1016,8 +1213,8 @@ export default function registerTeammateExtension(
       promptSnippet: TEAMMATE_PROMPT_SNIPPET,
       promptGuidelines: TEAMMATE_PROMPT_GUIDELINES,
       parameters: TeammateParams,
-      async execute(_id: string, params: RunTeammateParams, signal: AbortSignal) {
-        return proxyCall<Details>("teammate", params, signal);
+      async execute(id: string, params: RunTeammateParams, signal: AbortSignal) {
+        return proxyCall<Details>("teammate", params, signal, id);
       },
       renderCall(args, theme, context) {
         return renderTeammateCall(args, theme, context);
@@ -1043,24 +1240,30 @@ export default function registerTeammateExtension(
       async execute(_id: string, params: { to: string; message?: string; mode?: RpcMessageMode; kind?: SessionMessageKind }, signal: AbortSignal) {
         return proxyCall<{ delivered: boolean }>("teammate-send", params, signal);
       },
+      renderCall(args, theme, context) {
+        return renderTeammateSendCall(args, theme, context);
+      },
+      renderResult(result, options, theme, context) {
+        return renderTeammateSendResult(result, options, theme, context.args, context.isError);
+      },
     });
 
     pi.registerTool({
       name: "teammate-list",
       label: "Teammate List",
       renderShell: "self",
-      description: isMonitorChild ? TEAMMATE_LIST_DESCRIPTION : LOCAL_TEAMMATE_LIST_DESCRIPTION,
-      promptSnippet: isMonitorChild ? TEAMMATE_LIST_SNIPPET : LOCAL_TEAMMATE_LIST_SNIPPET,
-      promptGuidelines: isMonitorChild ? TEAMMATE_LIST_GUIDELINES : LOCAL_TEAMMATE_LIST_GUIDELINES,
-      parameters: isMonitorChild ? TeammateListParams : LocalTeammateListParams,
+      description: LOCAL_TEAMMATE_LIST_DESCRIPTION,
+      promptSnippet: LOCAL_TEAMMATE_LIST_SNIPPET,
+      promptGuidelines: LOCAL_TEAMMATE_LIST_GUIDELINES,
+      parameters: LocalTeammateListParams,
       async execute(_id: string, params: WindowInboxQuery & { view?: TeammateListView }, signal: AbortSignal) {
         return proxyCall<{ agents: unknown[] }>("teammate-list", params, signal);
       },
       renderCall(args, theme, context) {
         return renderTeammateListCall(args, theme, context);
       },
-      renderResult(result, options, theme) {
-        return renderTeammateListResult(result, options, theme);
+      renderResult(result, options, theme, context) {
+        return renderTeammateListResult(result, options, theme, context.args, context.isError);
       },
     });
 
@@ -1096,12 +1299,12 @@ export default function registerTeammateExtension(
       name: "observe",
       label: "Observe",
       renderShell: "self",
-      description: isMonitorChild ? OBSERVE_DESCRIPTION : LOCAL_OBSERVE_DESCRIPTION,
-      promptSnippet: isMonitorChild ? OBSERVE_SNIPPET : LOCAL_OBSERVE_SNIPPET,
-      promptGuidelines: isMonitorChild ? OBSERVE_GUIDELINES : LOCAL_OBSERVE_GUIDELINES,
-      parameters: isMonitorChild ? ObserveParams : LocalObserveParams,
+      description: LOCAL_OBSERVE_DESCRIPTION,
+      promptSnippet: LOCAL_OBSERVE_SNIPPET,
+      promptGuidelines: LOCAL_OBSERVE_GUIDELINES,
+      parameters: LocalObserveParams,
       async execute(_id: string, params: UnifiedObserveParams, signal: AbortSignal) {
-        if (!isMonitorChild && params.targets.some((target) => target.kind !== "teammate" && target.kind !== "bash_bg")) {
+        if (params.targets.some((target) => target.kind !== "teammate" && target.kind !== "bash_bg")) {
           const message = "Non-Monitor observe accepts only local teammate and bash_bg targets.";
           const denied: ObserveResult = {
             action: params.action,
@@ -1125,6 +1328,12 @@ export default function registerTeammateExtension(
           isError: failed,
           details: { output, result },
         };
+      },
+      renderCall(args, theme, context) {
+        return renderObserveCall(args, theme, context);
+      },
+      renderResult(result, options, theme, context) {
+        return renderObserveResult(result, options, theme, context.isError);
       },
     });
 
@@ -1162,28 +1371,332 @@ export default function registerTeammateExtension(
   rootGlobals[registryKey] = state;
   const completionCoordinator = new CompletionDeliveryCoordinator();
 
-  type RootSessionFence = Readonly<{ generation: number; sessionId: string | null }>;
+  type RootSessionFence = Readonly<{
+    generation: number;
+    sessionId: string | null;
+    workspaceId: string | undefined;
+    sourceId: string | undefined;
+  }>;
   const captureRootSessionFence = (): RootSessionFence => Object.freeze({
     generation: state.sessionGeneration ?? 0,
     sessionId: state.currentSessionId,
+    workspaceId: state.currentWorkspaceId,
+    sourceId: state.currentSourceId,
   });
   const ownsRootSessionFence = (fence: RootSessionFence): boolean =>
     (state.sessionGeneration ?? 0) === fence.generation
-    && state.currentSessionId === fence.sessionId;
+    && state.currentSessionId === fence.sessionId
+    && state.currentWorkspaceId === fence.workspaceId
+    && state.currentSourceId === fence.sourceId;
+  const projectionForRootFence = (fence: RootSessionFence): SessionProjectionIdentity | undefined =>
+    fence.sessionId && fence.workspaceId && fence.sourceId && fence.generation > 0
+      ? {
+        workspaceId: fence.workspaceId,
+        sessionId: fence.sessionId,
+        sourceId: fence.sourceId,
+        generation: fence.generation,
+      }
+      : undefined;
   const staleRootSessionResult = (): SessionMessageResult => ({
     delivered: false,
     error: "The originating Pi session changed before delivery completed.",
   });
+  const emitCurrentTeammateStarted = (
+    agent: ActiveAgent,
+    extra: Record<string, unknown> = {},
+  ): void => {
+    const projection = projectionForRootFence(captureRootSessionFence());
+    emitTeammateStarted(pi, agent, {
+      ...extra,
+      ...(projection ? { projection } : {}),
+    });
+  };
+
+  let agentTurnLedger: AgentTurnLedger = createAgentTurnLedger();
+
+  const refreshAgentRuntimeProjection = (agent: ActiveAgent, now = Date.now()): void => {
+    const folded = agentTurnLedgerAgent(agentTurnLedger, agent.correlationId);
+    if (folded) {
+      agent.turn = folded.current;
+      agent.promptSeq = folded.current.promptSeq;
+      agent.loopSeq = folded.current.loopSeq;
+      agent.phase = folded.current.phase ?? agent.phase;
+    }
+    agent.runtime = projectAgentRuntime({
+      status: agent.status,
+      phase: agent.phase,
+      resultReadyAt: agent.resultReadyAt,
+      lastActivityAt: agent.lastActivityAt,
+      pendingInteractions: agent.pendingInteractions?.size,
+      turn: agent.turn,
+    }, now);
+  };
+
+  let runtimeReadProjection = new RuntimeReadModelProjectionV2();
+  let runtimeReadReady = false;
+  let runtimeReadToken = 0;
+  interface RuntimeReadHandle {
+    readonly token: number;
+    readonly fence: RootSessionFence;
+    readonly cwd: string;
+    readonly projection: SessionProjectionIdentity;
+    bridge?: RuntimeReadModelBrokerBridge;
+    refreshTimer?: ReturnType<typeof setInterval>;
+    cancelled: boolean;
+  }
+  let runtimeReadHandle: RuntimeReadHandle | undefined;
+  const ownsRuntimeReadHandle = (handle: RuntimeReadHandle): boolean =>
+    runtimeReadHandle === handle
+    && runtimeReadToken === handle.token
+    && !handle.cancelled
+    && ownsRootSessionFence(handle.fence)
+    && completionWorkspaceId(handle.cwd) === handle.projection.workspaceId;
+  const cancelRuntimeReadHandle = (handle: RuntimeReadHandle | undefined): void => {
+    if (!handle || handle.cancelled) return;
+    handle.cancelled = true;
+    if (handle.refreshTimer) clearInterval(handle.refreshTimer);
+    handle.refreshTimer = undefined;
+  };
+
+  const progressForRuntimeReadAgent = (agent: ActiveAgent): AgentProgressSnapshot | undefined => {
+    const direct = agent.progress?.find((entry) => entry.correlationId === agent.correlationId);
+    if (direct) return direct;
+    for (const owner of state.activeRuns.values()) {
+      const projected = owner.progress?.find((entry) => entry.correlationId === agent.correlationId);
+      if (projected) return projected;
+    }
+    return undefined;
+  };
+
+  const runtimeReadEntity = (agent: ActiveAgent): RuntimeAgentReadEntityV2 => {
+    refreshAgentRuntimeProjection(agent);
+    const progress = progressForRuntimeReadAgent(agent);
+    const generation = Math.max(1, agent.runtimeGeneration ?? 1);
+    const lastMessage = progress?.lastMessage ?? agent.lastResult ?? agent.outputLog.at(-1);
+    const projection = projectionForRootFence(captureRootSessionFence());
+    return {
+      correlationId: agent.correlationId,
+      generation,
+      ...(projection ? { projection } : {}),
+      agent: agent.agent,
+      ...(agent.name ? { name: agent.name } : {}),
+      ...(agent.task ? { task: agent.task } : {}),
+      ...(agent.spawnedBy ? {
+        spawnedBy: agent.spawnedBy,
+        parentCorrelationId: agent.spawnedBy,
+      } : {}),
+      status: agent.status,
+      ...(agent.phase ? { phase: agent.phase } : {}),
+      startedAt: agent.startedAt,
+      lastActivityAt: agent.lastActivityAt,
+      ...(agent.resultReadyAt === undefined ? {} : { resultReadyAt: agent.resultReadyAt }),
+      ...(agent.runtime ? { runtime: structuredClone(agent.runtime) } : {}),
+      ...(agent.turn ? { turn: structuredClone(agent.turn) } : {}),
+      ...(agent.lastOutcome ? { lastOutcome: structuredClone(agent.lastOutcome) } : {}),
+      ...(progress?.taskIndex === undefined ? {} : { taskIndex: progress.taskIndex }),
+      ...(progress?.dependencies === undefined ? {} : { dependencies: [...progress.dependencies] }),
+      ...(progress?.recentTools === undefined ? {} : { recentTools: structuredClone(progress.recentTools) }),
+      ...(progress?.toolCount === undefined ? {} : { toolCount: progress.toolCount }),
+      ...(progress?.tokens === undefined ? {} : { tokens: progress.tokens }),
+      ...(progress?.inputTokens === undefined ? {} : { inputTokens: progress.inputTokens }),
+      ...(progress?.outputTokens === undefined ? {} : { outputTokens: progress.outputTokens }),
+      ...(progress?.cacheReadTokens === undefined ? {} : { cacheReadTokens: progress.cacheReadTokens }),
+      ...(progress?.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: progress.cacheWriteTokens }),
+      ...(agent.requestedModel === undefined ? {} : { requestedModel: agent.requestedModel }),
+      ...(agent.resolvedModel === undefined ? {} : { resolvedModel: agent.resolvedModel }),
+      ...(agent.attemptedModels === undefined ? {} : { attemptedModels: [...agent.attemptedModels] }),
+      ...(lastMessage ? { lastMessage } : {}),
+      ...(progress?.error ? { error: progress.error } : {}),
+    };
+  };
+
+  const currentRuntimeReadAgents = (): RuntimeAgentReadEntityV2[] =>
+    [...state.activeRuns.values()].map(runtimeReadEntity);
+
+  const applyRuntimeReadSnapshot = (handle: RuntimeReadHandle, snapshot: RuntimeReadModelSnapshotV2): void => {
+    if (!ownsRuntimeReadHandle(handle)) return;
+    const previous = runtimeReadProjection.snapshot();
+    if (!runtimeReadReady) {
+      if (!runtimeReadProjection.applySnapshot(snapshot) || !ownsRuntimeReadHandle(handle)) return;
+      runtimeReadReady = true;
+      pi.events.emit(RUNTIME_READ_MODEL_SNAPSHOT_EVENT, runtimeReadProjection.snapshot());
+      return;
+    }
+    if (snapshot.cursor === previous.cursor) {
+      if (JSON.stringify(snapshot.agents) === JSON.stringify(previous.agents)) return;
+      if (runtimeReadProjection.applySnapshot(snapshot) && ownsRuntimeReadHandle(handle)) {
+        pi.events.emit(RUNTIME_READ_MODEL_SNAPSHOT_EVENT, runtimeReadProjection.snapshot());
+      }
+      return;
+    }
+    const delta = createRuntimeReadModelDeltaV2({
+      previous,
+      agents: snapshot.agents,
+      source: snapshot.source,
+      nextCursor: snapshot.cursor,
+    });
+    if (runtimeReadProjection.applyDelta(delta)) {
+      if (ownsRuntimeReadHandle(handle)) pi.events.emit(RUNTIME_READ_MODEL_DELTA_EVENT, delta);
+      return;
+    }
+    if (runtimeReadProjection.applySnapshot(snapshot) && ownsRuntimeReadHandle(handle)) {
+      pi.events.emit(RUNTIME_READ_MODEL_SNAPSHOT_EVENT, runtimeReadProjection.snapshot());
+    }
+  };
+
+  const failRuntimeReadModel = (handle: RuntimeReadHandle, error: unknown): void => {
+    if (!ownsRuntimeReadHandle(handle)) return;
+    runtimeReadReady = false;
+    runtimeReadProjection = new RuntimeReadModelProjectionV2();
+    pi.events.emit(RUNTIME_READ_MODEL_UNAVAILABLE_EVENT, {
+      version: 2,
+      projection: { ...handle.projection },
+    });
+    logDiagnosticWarn("[pi-maestro-teammate] Runtime V2 canonical read failed; v1 bridge remains active:", error);
+  };
+
+  const refreshRuntimeReadModel = async (handle = runtimeReadHandle): Promise<void> => {
+    const bridge = handle?.bridge;
+    if (!handle || !bridge || !ownsRuntimeReadHandle(handle)) return;
+    try {
+      const snapshot = await bridge.snapshot();
+      if (ownsRuntimeReadHandle(handle) && handle.bridge === bridge) applyRuntimeReadSnapshot(handle, snapshot);
+    } catch (error) {
+      if (ownsRuntimeReadHandle(handle) && handle.bridge === bridge) failRuntimeReadModel(handle, error);
+    }
+  };
+
+  const publishRuntimeReadSnapshot = (): void => {
+    const handle = runtimeReadHandle;
+    if (handle && ownsRuntimeReadHandle(handle) && runtimeReadReady) {
+      pi.events.emit(RUNTIME_READ_MODEL_SNAPSHOT_EVENT, runtimeReadProjection.snapshot());
+    }
+    void refreshRuntimeReadModel(handle);
+  };
+
+  const publishRuntimeReadDelta = (): void => {
+    const handle = runtimeReadHandle;
+    const bridge = handle?.bridge;
+    if (!handle || !bridge || !ownsRuntimeReadHandle(handle)) return;
+    void bridge.publish(currentRuntimeReadAgents()).then((snapshot) => {
+      if (ownsRuntimeReadHandle(handle) && handle.bridge === bridge) applyRuntimeReadSnapshot(handle, snapshot);
+    }).catch((error) => {
+      if (ownsRuntimeReadHandle(handle) && handle.bridge === bridge) failRuntimeReadModel(handle, error);
+    });
+  };
+
+  const initializeRuntimeReadModel = async (cwd: string, sourceId: string): Promise<void> => {
+    const fence = captureRootSessionFence();
+    const projection = projectionForRootFence(fence);
+    const token = ++runtimeReadToken;
+    const previous = runtimeReadHandle;
+    cancelRuntimeReadHandle(previous);
+    runtimeReadReady = false;
+    runtimeReadProjection = new RuntimeReadModelProjectionV2();
+    if (!projection || projection.sourceId !== sourceId || completionWorkspaceId(cwd) !== projection.workspaceId) {
+      runtimeReadHandle = undefined;
+      await previous?.bridge?.close().catch(() => undefined);
+      return;
+    }
+    const handle: RuntimeReadHandle = {
+      token,
+      fence,
+      cwd,
+      projection,
+      cancelled: false,
+    };
+    runtimeReadHandle = handle;
+    await previous?.bridge?.close().catch(() => undefined);
+    if (!ownsRuntimeReadHandle(handle) || !runtimeV2ReadEnabled()) return;
+    let bridge: RuntimeReadModelBrokerBridge | undefined;
+    try {
+      bridge = await RuntimeReadModelBrokerBridge.connect({
+        cwd,
+        sourceId,
+        sessionId: projection.sessionId,
+        sessionGeneration: projection.generation,
+        readScope: "source",
+      });
+      if (!ownsRuntimeReadHandle(handle)) {
+        await bridge.close();
+        return;
+      }
+      handle.bridge = bridge;
+      const snapshot = await bridge.publish(currentRuntimeReadAgents(), { reset: true });
+      if (!ownsRuntimeReadHandle(handle) || handle.bridge !== bridge) {
+        await bridge.close();
+        return;
+      }
+      applyRuntimeReadSnapshot(handle, snapshot);
+      if (!ownsRuntimeReadHandle(handle)) return;
+      handle.refreshTimer = setInterval(() => void refreshRuntimeReadModel(handle), 500);
+      handle.refreshTimer.unref?.();
+    } catch (error) {
+      if (!ownsRuntimeReadHandle(handle)) {
+        await bridge?.close().catch(() => undefined);
+        return;
+      }
+      failRuntimeReadModel(handle, error);
+    }
+  };
+
+  const resolveRuntimeReadAgent = (selector: string): RuntimeAgentReadEntityV2 | undefined => {
+    if (!runtimeReadReady || !runtimeV2ReadEnabled()) return undefined;
+    const snapshot = runtimeReadProjection.snapshot();
+    const exact = snapshot.agents.find((agent) => agent.correlationId === selector);
+    if (exact) return exact;
+    const normalized = selector.replace(/^@/, "").split("#", 1)[0];
+    const named = snapshot.agents.filter((agent) => agent.name === normalized);
+    return named.length === 1 ? named[0] : undefined;
+  };
+
+  const recordAgentTurnEvent = (event: AgentTurnEvent, fence?: RootSessionFence): void => {
+    if (fence && !ownsRootSessionFence(fence)) return;
+    const agent = state.activeRuns.get(event.correlationId);
+    if (!agent || (agent.runtimeGeneration ?? 0) !== event.runtimeGeneration) return;
+    const applied = applyAgentTurnEvent(agentTurnLedger, event);
+    if (applied.status !== "applied") return;
+    try {
+      pi.appendEntry(AGENT_TURN_EVENT_CUSTOM_TYPE, event);
+    } catch (error) {
+      logDiagnosticError("[pi-maestro-teammate] failed to persist turn event:", error);
+      return;
+    }
+    agentTurnLedger = applied.ledger;
+    agent.turn = applied.agent.current;
+    agent.promptSeq = applied.agent.current.promptSeq;
+    agent.loopSeq = applied.agent.current.loopSeq;
+    agent.phase = applied.agent.current.phase ?? agent.phase;
+    agent.lastActivityAt = Math.max(agent.lastActivityAt, applied.agent.current.lastActivityAt);
+    refreshAgentRuntimeProjection(agent, event.timestamp);
+  };
+
+  const bindStateTurnRecorder = (): void => {
+    const fence = captureRootSessionFence();
+    state.recordTurnEvent = (event) => recordAgentTurnEvent(event, fence);
+  };
+  bindStateTurnRecorder();
+
+  const rebuildTurnLedger = (entries: readonly unknown[]): void => {
+    const rebuilt = rebuildAgentTurnLedger(entries);
+    agentTurnLedger = rebuilt.ledger;
+    for (const agent of state.activeRuns.values()) refreshAgentRuntimeProjection(agent);
+    if (rebuilt.rejected > 0) {
+      logDiagnosticWarn(`[pi-maestro-teammate] ignored ${rebuilt.rejected} malformed persisted turn event(s).`);
+    }
+  };
 
   interface RootRemoteMonitorBinding {
     fence: RootSessionFence;
     monitorCapture: MonitorCommunicationCapture;
     session: RemoteMonitorSession;
+    windows: RemoteWindowMonitor;
     /** Feeds the same event stream to the remote backend's subscribers. */
     port: RemoteManagerPortBinding;
   }
 
   let remoteMonitorBinding: RootRemoteMonitorBinding | undefined;
+  let remoteWindowNotificationHandler: ((target: string, notification: RemoteWindowNotification) => void) | undefined;
   const remoteMonitorShutdowns = new Set<Promise<void>>();
 
   const currentRemoteMonitorBinding = (
@@ -1237,11 +1750,18 @@ export default function registerTeammateExtension(
         try {
           pi.appendEntry(REMOTE_HISTORY_ENTRY_TYPE, entry);
         } catch (error) {
-          console.error("[pi-maestro-teammate] failed to persist bounded remote Monitor history:", error);
+          logDiagnosticError("[pi-maestro-teammate] failed to persist bounded remote Monitor history:", error);
         }
       },
     });
-    const createdBinding: RootRemoteMonitorBinding = { fence, monitorCapture, session, port };
+    const windows = new RemoteWindowMonitor({
+      config,
+      connectionFactory: new SshRemoteConnectionFactory(),
+      monitorOwnerNonce: manager.monitorOwnerNonce,
+      isCurrent: () => currentRemoteMonitorBinding(binding),
+      onNotification: (target, notification) => remoteWindowNotificationHandler?.(target, notification),
+    });
+    const createdBinding: RootRemoteMonitorBinding = { fence, monitorCapture, session, windows, port };
     binding = createdBinding;
     remoteMonitorBinding = createdBinding;
     return createdBinding;
@@ -1251,7 +1771,10 @@ export default function registerTeammateExtension(
     const binding = remoteMonitorBinding;
     remoteMonitorBinding = undefined;
     if (binding) {
-      const shutdown = binding.session.shutdown().finally(() => remoteMonitorShutdowns.delete(shutdown));
+      const shutdown = Promise.allSettled([
+        binding.session.shutdown(),
+        binding.windows.close(),
+      ]).then(() => undefined).finally(() => remoteMonitorShutdowns.delete(shutdown));
       remoteMonitorShutdowns.add(shutdown);
       await shutdown;
       return;
@@ -1263,6 +1786,8 @@ export default function registerTeammateExtension(
   const foregroundToolRuns = new Set<string>();
   state.cancelInteractions = (correlationId, reason) =>
     void interactionQueue.cancelForAgent(correlationId, reason);
+  state.cancelInteractionRequest = (requestId, reason) =>
+    void interactionQueue.cancelByRequest(requestId, reason);
 
   /** Completed teammate sessions recovered from disk (post-restart history). */
   let historyScans: WorkspaceSessionScan[] = [];
@@ -1298,6 +1823,8 @@ export default function registerTeammateExtension(
 
   let workspacePeerPublisher: WorkspacePeerPublisher | undefined;
   let workspacePeerConsumer: WorkspacePeerCommandConsumer | undefined;
+  let workspaceWindowRuntimeActor: WindowSupervisorRuntimeActor | undefined;
+  let workspacePeerGeneration = 0;
   let workspacePeerSessionName: string | undefined;
   let workspacePeerOwners: WorkspaceOwnerSnapshot[] = [];
   let workspaceBackgroundJobs: WorkspaceBackgroundJobSnapshot[] = [];
@@ -1305,9 +1832,21 @@ export default function registerTeammateExtension(
   let workspaceMainSessionActivityAt: number | undefined;
   let workspaceMainSessionProgress: WorkspaceMainSessionProgress | undefined;
   let workspaceMainSessionProgressSequence = 0;
+  let workspaceMainSessionProgressRevision = 0;
   let workspaceMainAssistantText = "";
   let workspaceMainAssistantEventOpen = false;
+  // Newest assistant text this window has published, held until a settle takes
+  // it. Distinct from `workspaceMainAssistantText`, which is the streaming
+  // accumulator and is reset at every turn boundary.
+  let workspaceMainSettledResult: string | undefined;
+  let workspaceMainLastSettle: WorkspaceMainSettle | undefined;
+  let workspaceCurrentTurnAssistantMessage: unknown;
+  let workspaceTerminalResultDraft: WorkspaceWindowTerminalResultDraft | undefined;
+  let workspaceTerminalResultState = { settled: false, terminalPublished: false };
+  const workspaceTerminalResultPublications = new Map<string, Promise<boolean>>();
+  const workspaceTerminalCompletionPublications = new Map<string, Promise<boolean>>();
   let workspaceReceiptReconcileTimer: ReturnType<typeof setInterval> | undefined;
+  let periodicCompletionReconcile: Promise<void> | undefined;
   let workspacePeerRefresh: {
     publisher: WorkspacePeerPublisher;
     fence: RootSessionFence;
@@ -1315,6 +1854,118 @@ export default function registerTeammateExtension(
   } | undefined;
   let workspacePeerLifecycle = Promise.resolve();
   let sessionHostRegistry: SessionHostRegistry | undefined;
+
+  // Pi >= 0.86 warms the prompt cache natively; the monitoring heartbeat is
+  // only needed on older hosts.
+  const backgroundStatusHeartbeat = createBackgroundStatusHeartbeatForHost(PI_VERSION, {
+    intervalMs: getGlobalBackgroundStatusHeartbeatMs(),
+    capture: () => {
+      const activeAgents = [...state.activeRuns.values()]
+        .filter((agent) => (agent.status === "pending" || agent.status === "running" || agent.status === "retrying")
+          && !foregroundToolRuns.has(agent.correlationId));
+      const physicalAgents = activeAgents.filter((agent) => agent.ownsChildProcess !== false);
+      const visibleAgents = (physicalAgents.length > 0 ? physicalAgents : activeAgents)
+        .sort((left, right) => left.startedAt - right.startedAt);
+      return {
+        teammates: visibleAgents.map((agent) => ({
+          id: agent.correlationId,
+          label: agent.name ?? agent.agent,
+          status: agent.status,
+          ...(agent.phase ? { phase: agent.phase } : {}),
+          lastActivityAt: agent.lastActivityAt,
+        })),
+        bashJobs: workspaceBackgroundJobs
+          .filter((job) => job.background)
+          .map((job) => ({
+            id: job.id,
+            command: job.command,
+            status: job.status,
+            startedAt: job.startedAt,
+          })),
+      };
+    },
+    deliver: (heartbeat) => {
+      const fence = captureRootSessionFence();
+      if (!fence.sessionId || !ownsRootSessionFence(fence)) return false;
+      return safeSendMessage(pi, {
+        customType: "background-status-heartbeat",
+        content: heartbeat.content,
+        display: true,
+        details: {
+          ...heartbeat.details,
+          sessionId: fence.sessionId,
+          generation: fence.generation,
+        },
+      }, { triggerTurn: true });
+    },
+  });
+
+  const currentRootOwnerId = (): string =>
+    workspacePeerPublisher?.identity.ownerId
+      ?? state.currentSessionId
+      ?? `process-${process.pid}`;
+
+  const workspaceTerminalCompletionSeed = (
+    request: Pick<WindowThreadEntry, "messageId" | "workspaceId" | "createdAt" | "targetSessionId">,
+  ): CompletionDispatchSeed | undefined => {
+    const sessionId = request.targetSessionId ?? state.currentSessionId;
+    if (!sessionId || (state.currentSessionId !== null && state.currentSessionId !== sessionId)) return undefined;
+    return {
+      dispatchId: request.messageId,
+      deliveryGroupId: request.messageId,
+      reservationId: workspaceWindowTerminalReservationId(request.messageId),
+      mode: "single",
+      target: { workspaceId: request.workspaceId, sessionId },
+      replyTarget: "main",
+      originCwd: state.baseCwd,
+      expectedTasks: [request.messageId],
+      createdAt: request.createdAt,
+    };
+  };
+
+  /**
+   * Thrown when no completion durability provider is registered in this
+   * process. Callers must degrade to passive delivery (journal + mailbox +
+   * deadline sweep), never fail the user operation — same convention as
+   * teammate-proxy's "durable failed; using passive delivery" path.
+   */
+  class WorkspaceTerminalDurabilityUnavailableError extends Error {}
+
+  const reserveWorkspaceTerminalCompletion = async (
+    request: Pick<WindowThreadEntry, "messageId" | "workspaceId" | "createdAt" | "targetSessionId">,
+  ): Promise<CompletionDispatchSeed> => {
+    const seed = workspaceTerminalCompletionSeed(request);
+    if (!seed) throw new Error("The parent session has no stable identity for terminal completion delivery.");
+    const reservation = await completionCoordinator.beginDispatch(seed);
+    if (!reservation.durable) {
+      throw new WorkspaceTerminalDurabilityUnavailableError("Canonical completion durability is unavailable for this workspace request.");
+    }
+    await completionCoordinator.requireNotification({
+      dispatchId: seed.dispatchId,
+      reservationId: seed.reservationId,
+      kind: "single",
+      requiredAt: Date.now(),
+    });
+    return seed;
+  };
+
+  const senderIdentityForSessionMessage = (
+    senderCorrelationId: string | undefined,
+    source: SessionMessageRequest["source"],
+  ): Exclude<MessageSenderIdentityV1, { kind: "unknown" }> => {
+    if (senderCorrelationId && senderCorrelationId !== "caller") {
+      const sender = state.activeRuns.get(senderCorrelationId);
+      return {
+        kind: "teammate-agent",
+        ownerId: currentRootOwnerId(),
+        correlationId: senderCorrelationId,
+        label: sender?.name ?? sender?.agent ?? senderCorrelationId.slice(0, 8),
+      };
+    }
+    if (source === "monitor") return { kind: "system", ownerId: currentRootOwnerId(), label: "monitor" };
+    if (source === "user") return { kind: "human", ownerId: currentRootOwnerId(), label: "user" };
+    return { kind: "root-agent", ownerId: currentRootOwnerId(), label: "main" };
+  };
 
   /**
    * Canonical envelope for re-injecting a persisted incoming root message
@@ -1325,7 +1976,10 @@ export default function registerTeammateExtension(
     entry: WindowThreadEntry,
     options: { replayed?: boolean; redriven?: boolean } = {},
   ) => {
-    const effectiveAction: "steer" | "follow_up" = entry.effectiveMode ?? "follow_up";
+    // Window-thread entries only ever record cross-window steer/follow_up;
+    // interrupt is local-only and never persisted here, but the union widened
+    // with SessionMessageMode, so narrow defensively.
+    const effectiveAction: "steer" | "follow_up" = entry.effectiveMode === "steer" ? "steer" : "follow_up";
     return {
       envelope: {
         customType: "teammate-message",
@@ -1348,6 +2002,12 @@ export default function registerTeammateExtension(
           requestedMode: entry.mode,
           mode: effectiveAction,
           ...(entry.messageKind === undefined ? {} : { messageKind: entry.messageKind }),
+          provenance: normalizeMessageProvenanceV1(entry.provenance, {
+            from: entry.fromSessionName ?? `owner-${entry.peerOwnerId.slice(0, 8)}`,
+            messageId: entry.messageId,
+            messageKind: entry.messageKind ?? "message",
+            deliveryMode: effectiveAction,
+          }),
           ...(options.replayed ? { replayed: true } : {}),
           ...(options.redriven ? { redriven: true } : {}),
         },
@@ -1376,11 +2036,13 @@ export default function registerTeammateExtension(
       if (replayCount >= QUEUED_ROOT_REDRIVE_MAX) continue;
       replayedIncoming.set(entry.messageId, replayCount + 1);
       const { envelope, effectiveAction } = workspaceRootMessageEnvelope(entry, { replayed: true });
+      const replayTriggerTurn = sessionMessageTriggersTurn(entry.messageKind);
       const delivered = safeSendMessage(pi, envelope, {
-        triggerTurn: true,
+        triggerTurn: replayTriggerTurn,
         deliverAs: "followUp",
       });
       if (!delivered) registry.thread.transition(entry.messageId, "incoming", "rejected", Date.now(), effectiveAction);
+      else if (!replayTriggerTurn) registry.thread.transition(entry.messageId, "incoming", "injected", Date.now(), effectiveAction);
     }
   };
 
@@ -1416,21 +2078,31 @@ export default function registerTeammateExtension(
         && (previous.count >= QUEUED_ROOT_REDRIVE_MAX
           || now - previous.at < QUEUED_ROOT_REDRIVE_COOLDOWN_MS)) continue;
       const { envelope, effectiveAction } = workspaceRootMessageEnvelope(entry, { redriven: true });
+      const redriveTriggerTurn = sessionMessageTriggersTurn(entry.messageKind);
       const delivered = safeSendMessage(pi, envelope, {
-        triggerTurn: true,
+        triggerTurn: redriveTriggerTurn,
         deliverAs: effectiveAction === "steer" ? "steer" : "followUp",
       });
       if (!delivered) continue;
       redrivenIncoming.set(entry.messageId, { count: (previous?.count ?? 0) + 1, at: now });
-      registry.thread.transition(entry.messageId, "incoming", "queued", now, effectiveAction);
+      registry.thread.transition(
+        entry.messageId,
+        "incoming",
+        redriveTriggerTurn ? "queued" : "injected",
+        now,
+        effectiveAction,
+      );
     }
   };
 
   const refreshSessionEndpointDirectory = (includeUnboundLocal = false): void => {
     const registry = sessionHostRegistry;
     const publisher = workspacePeerPublisher;
+    const sshWindows = currentRemoteMonitorBinding(remoteMonitorBinding)
+      ? remoteMonitorBinding.windows.listings()
+      : [];
     if (!registry) return;
-    if (!publisher && !includeUnboundLocal) {
+    if (!publisher && !includeUnboundLocal && sshWindows.length === 0) {
       registry.replaceEndpoints([]);
       return;
     }
@@ -1444,6 +2116,8 @@ export default function registerTeammateExtension(
       localIdentity,
       publisher ? workspacePeerOwners : [],
       workspacePeerSessionName,
+      monitorInteractionModeActive,
+      sshWindows,
     ));
   };
 
@@ -1454,10 +2128,12 @@ export default function registerTeammateExtension(
 
   const appendWorkspaceMainProgressEvent = (event: WorkspaceMainSessionProgressEvent): void => {
     workspaceMainSessionProgressSequence += 1;
+    workspaceMainSessionProgressRevision += 1;
     const events = [...(workspaceMainSessionProgress?.events ?? []), event]
       .slice(-MAX_MAIN_SESSION_PROGRESS_EVENTS);
     workspaceMainSessionProgress = {
       updatedAt: event.at,
+      revision: workspaceMainSessionProgressRevision,
       sequence: workspaceMainSessionProgressSequence,
       baseCursor: workspaceMainSessionProgressSequence - events.length,
       events,
@@ -1470,6 +2146,7 @@ export default function registerTeammateExtension(
   const updateWorkspaceMainAssistantText = (text: string, at = Date.now()): void => {
     const bounded = truncateUtf8Tail(text, MAIN_SESSION_PROGRESS_TEXT_BYTES);
     if (!bounded) return;
+    workspaceMainSessionProgressRevision += 1;
     const events = [...(workspaceMainSessionProgress?.events ?? [])];
     const event: WorkspaceMainSessionProgressEvent = { kind: "assistant", at, text: bounded };
     if (workspaceMainAssistantEventOpen && events.at(-1)?.kind === "assistant") {
@@ -1481,13 +2158,28 @@ export default function registerTeammateExtension(
     const retainedEvents = events.slice(-MAX_MAIN_SESSION_PROGRESS_EVENTS);
     workspaceMainSessionProgress = {
       updatedAt: at,
+      revision: workspaceMainSessionProgressRevision,
       sequence: workspaceMainSessionProgressSequence,
       baseCursor: workspaceMainSessionProgressSequence - retainedEvents.length,
       events: retainedEvents,
     };
     workspaceMainAssistantEventOpen = true;
     workspaceMainSessionActivityAt = at;
+    workspaceMainSettledResult = bounded;
     markWorkspacePeerDirty();
+  };
+
+  /**
+   * Record the settle an observer will read, and clear the text it consumed.
+   *
+   * Clearing is what stops one run's result from being reported as the next
+   * run's: a turn that produces no assistant text settles with no result at
+   * all, which is the honest answer, rather than inheriting the previous one.
+   */
+  const recordWorkspaceMainSettle = (at: number): void => {
+    const lastResult = workspaceMainSettledResult;
+    workspaceMainSettledResult = undefined;
+    workspaceMainLastSettle = { at, ...(lastResult === undefined ? {} : { lastResult }) };
   };
 
   const workspaceAssistantMessageText = (message: unknown): string | undefined => {
@@ -1508,6 +2200,7 @@ export default function registerTeammateExtension(
     const next = activeWorkspaceBackgroundJobsFromPayload(payload);
     if (!next) return;
     workspaceBackgroundJobs = next;
+    backgroundStatusHeartbeat.refresh();
     markWorkspacePeerDirty();
   };
 
@@ -1531,7 +2224,9 @@ export default function registerTeammateExtension(
     if (existing
       && existing.publisher === publisher
       && existing.fence.generation === fence.generation
-      && existing.fence.sessionId === fence.sessionId) return existing.promise;
+      && existing.fence.sessionId === fence.sessionId
+      && existing.fence.workspaceId === fence.workspaceId
+      && existing.fence.sourceId === fence.sourceId) return existing.promise;
 
     let reservation!: NonNullable<typeof workspacePeerRefresh>;
     const promise = discoverWorkspacePeers(publisher.identity, { cleanupStale: true })
@@ -1544,7 +2239,7 @@ export default function registerTeammateExtension(
       })
       .catch((error) => {
         if (workspacePeerPublisher === publisher && ownsRootSessionFence(fence)) {
-          console.error("[pi-maestro-teammate] workspace peer discovery failed:", error);
+          logDiagnosticError("[pi-maestro-teammate] workspace peer discovery failed:", error);
         }
         return workspacePeerOwners;
       })
@@ -1564,7 +2259,9 @@ export default function registerTeammateExtension(
     const pending = workspacePeerRefresh;
     if (pending?.publisher === publisher
       && pending.fence.generation === fence.generation
-      && pending.fence.sessionId === fence.sessionId) await pending.promise;
+      && pending.fence.sessionId === fence.sessionId
+      && pending.fence.workspaceId === fence.workspaceId
+      && pending.fence.sourceId === fence.sourceId) await pending.promise;
     if (workspacePeerPublisher !== publisher || !ownsRootSessionFence(fence)) {
       throw new Error("Workspace peer discovery session changed before refresh.");
     }
@@ -1650,6 +2347,29 @@ export default function registerTeammateExtension(
     const publisher = workspacePeerPublisher;
     if (!publisher) return undefined;
     const requested = query.startsWith("@") ? query.slice(1) : query;
+    const relay = /^relay:([a-f0-9]{32})$/.exec(requested);
+    if (relay) {
+      const entry = [...(sessionHostRegistry?.thread.list() ?? [])].reverse().find((candidate) =>
+        candidate.direction === "incoming"
+        && candidate.replyTo === requested
+        && candidate.peerOwnerId === relay[1]
+        && candidate.workspaceId === publisher.identity.workspaceId
+      );
+      if (!entry) return undefined;
+      return {
+        scope: "remote",
+        ownerId: entry.peerOwnerId,
+        ownerNonce: entry.peerOwnerNonce,
+        state: "active",
+        agent: {
+          correlationId: WORKSPACE_MAIN_SESSION_MARKER,
+          agent: "relay",
+          status: "running",
+          startedAt: entry.createdAt,
+          lastActivityAt: entry.updatedAt,
+        },
+      };
+    }
     const owner = resolveWorkspaceMonitorTarget(requested);
     if (owner) return workspaceMainTarget(owner);
 
@@ -1695,7 +2415,9 @@ export default function registerTeammateExtension(
       : request.authorize?.() !== false;
     const authorityRevoked = (): SessionMessageResult => ({
       delivered: false,
-      error: "Monitor communication authority was revoked before workspace publication.",
+      error: source === "monitor"
+        ? "Monitor communication authority was revoked before workspace publication."
+        : "Session delivery authority was revoked before workspace publication.",
     });
     if (!authorized()) return authorityRevoked();
     if (mode === "abort") return { delivered: false, error: "Cross-session abort is not supported." };
@@ -1741,19 +2463,65 @@ export default function registerTeammateExtension(
     }
     const registry = sessionHostRegistry;
     if (!registry) return { delivered: false, error: "Session delivery journal is unavailable." };
+    const commandCreatedAt = Date.now();
+    let terminalCompletionSeed: CompletionDispatchSeed | undefined;
+    if (request.terminalResultRequested === true) {
+      if (!request.messageId) {
+        return { delivered: false, error: "Terminal result requests require a stable message identity." };
+      }
+      if (target.agent.correlationId !== WORKSPACE_MAIN_SESSION_MARKER
+        || request.messageKind !== "request") {
+        return { delivered: false, error: "Terminal results can only be requested from a workspace root using message kind request." };
+      }
+      try {
+        terminalCompletionSeed = await reserveWorkspaceTerminalCompletion({
+          messageId: request.messageId,
+          workspaceId: publisher.identity.workspaceId,
+          createdAt: commandCreatedAt,
+          ...(fence.sessionId === null ? {} : { targetSessionId: fence.sessionId }),
+        });
+      } catch (error) {
+        if (!(error instanceof WorkspaceTerminalDurabilityUnavailableError)) {
+          return {
+            delivered: false,
+            error: `Terminal completion reservation failed: ${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
+        // No durability provider in this process (e.g. Flow extension not
+        // loaded): deliver anyway. The worker still publishes its terminal
+        // envelope to the mailbox and the deadline/pid sweep finalizes
+        // best-effort; only canonical outbox notification is lost.
+        logDiagnosticWarn(`[pi-maestro-teammate] ${error.message} Delivering ${request.messageId} without canonical completion tracking.`);
+      }
+    }
+    const abandonTerminalCompletion = async (reason: string): Promise<void> => {
+      if (!terminalCompletionSeed) return;
+      await completionCoordinator.abandon(terminalCompletionSeed, reason).catch((error) => {
+        logDiagnosticWarn("[pi-maestro-teammate] terminal completion reservation cleanup failed:", error);
+      });
+      terminalCompletionSeed = undefined;
+    };
     let outgoing: WindowThreadEntryInput | undefined;
     let publicationStage: "published" | "accepted" | "rejected" | undefined;
     try {
-      const command = await enqueueWorkspacePeerCommand(publisher.identity, target, mode, message, {
-        commandId: request.messageId,
+      // Workspace peers only carry steer/follow_up; interrupt is a local
+      // soft-interrupt that must not cross a window boundary.
+      const peerAction: WorkspacePeerCommandAction = mode === "steer" ? "steer" : "follow_up";
+      const command = await enqueueWorkspacePeerCommand(publisher.identity, target, peerAction, message, {
+        now: commandCreatedAt,
+        commandId: workspaceProtocolCommandId(request.messageId),
         source,
         messageKind: request.messageKind,
+        provenance: request.provenance,
         traceId: request.traceId,
         replyTo: request.replyTo ?? `owner:${publisher.identity.ownerId}`,
+        terminalResultRequested: request.terminalResultRequested,
         fromSessionName: request.fromSessionName ?? workspacePeerSessionName,
         beforePublish(prepared) {
           if (!authorized()) {
-            throw new Error("Monitor communication authority was revoked before command publication.");
+            throw new Error(source === "monitor"
+              ? "Monitor communication authority was revoked before command publication."
+              : "Session delivery authority was revoked before command publication.");
           }
           if (!ownsRootSessionFence(fence)) {
             throw new Error("The originating Pi session changed before command publication.");
@@ -1766,9 +2534,12 @@ export default function registerTeammateExtension(
             direction: "outgoing",
             source,
             ...(prepared.messageKind === undefined ? {} : { messageKind: prepared.messageKind }),
+            ...(prepared.provenance === undefined ? {} : { provenance: prepared.provenance }),
             ...(prepared.traceId === undefined ? {} : { traceId: prepared.traceId }),
             ...(prepared.replyTo === undefined ? {} : { replyTo: prepared.replyTo }),
+            ...(prepared.terminalResultRequested === undefined ? {} : { terminalResultRequested: prepared.terminalResultRequested }),
             ...(prepared.fromSessionName === undefined ? {} : { fromSessionName: prepared.fromSessionName }),
+            ...(fence.sessionId === null ? {} : { targetSessionId: fence.sessionId }),
             targetCorrelationId: prepared.targetCorrelationId,
             mode,
             body: message,
@@ -1780,7 +2551,9 @@ export default function registerTeammateExtension(
         },
         beforeCommit() {
           if (!authorized()) {
-            throw new Error("Monitor communication authority was revoked before command commit.");
+            throw new Error(source === "monitor"
+              ? "Monitor communication authority was revoked before command commit."
+              : "Session delivery authority was revoked before command commit.");
           }
           if (!ownsRootSessionFence(fence)) {
             throw new Error("The originating Pi session changed before command commit.");
@@ -1809,9 +2582,7 @@ export default function registerTeammateExtension(
       }
       if (!ownsRootSessionFence(fence)) return staleRootSessionResult();
       const effectiveMode = response?.effectiveAction ?? mode;
-      const deliveryStage = target.agent.correlationId === WORKSPACE_MAIN_SESSION_MARKER
-        ? "queued"
-        : response?.deliveryStage ?? "queued";
+      const deliveryStage = response?.deliveryStage ?? "queued";
       const status: WindowThreadStatus = !response || response.status === "expired"
         ? "timeout"
         : response.status === "accepted" ? deliveryStage : "rejected";
@@ -1823,6 +2594,19 @@ export default function registerTeammateExtension(
         status,
         updatedAt: Math.max(command.createdAt, response?.respondedAt ?? Date.now()),
       });
+      if (response?.status === "accepted"
+        && (effectiveMode === "steer" || effectiveMode === "follow_up")
+        && workspaceWindowRuntimeActor) {
+        const runtimeActor = workspaceWindowRuntimeActor;
+        void (async () => {
+          await runtimeActor.publishMessage("accepted", command.commandId, "outgoing", effectiveMode);
+          if (deliveryStage === "injected" || deliveryStage === "replied") {
+            await runtimeActor.publishMessage(deliveryStage, command.commandId, "outgoing", effectiveMode);
+          }
+        })().catch((error) => {
+          logDiagnosticError("[pi-maestro-teammate] Runtime V2 workspace message shadow append failed:", error);
+        });
+      }
       if (!response || response.status === "expired") {
         return {
           delivered: false,
@@ -1831,6 +2615,7 @@ export default function registerTeammateExtension(
         };
       }
       if (response.status !== "accepted") {
+        await abandonTerminalCompletion("workspace target rejected the terminal result request");
         return {
           delivered: false,
           error: response.message ?? `Workspace target "${query}" rejected the message.`,
@@ -1846,9 +2631,13 @@ export default function registerTeammateExtension(
           publicationStage,
           messageId: command.commandId,
           ...(command.traceId === undefined ? {} : { traceId: command.traceId }),
+          ...(request.messageKind === "status" ? { contextDeferred: true } : {}),
         },
       };
     } catch (error) {
+      if (publicationStage === undefined) {
+        await abandonTerminalCompletion("workspace terminal result request was not published");
+      }
       if (outgoing && publicationStage === undefined && ownsRootSessionFence(fence)) {
         try {
           registry.thread.record({
@@ -1872,9 +2661,23 @@ export default function registerTeammateExtension(
 
   const prepareLocalAgentDelivery = (
     rawMessage: string,
-    options?: { senderCorrelationId?: string; messageKind?: SessionMessageKind },
-  ): { body: string; from: string } => {
+    options?: {
+      senderCorrelationId?: string;
+      messageKind?: SessionMessageKind;
+      provenance?: MessageProvenanceV1;
+      source?: "session-router" | "mailbox" | "monitor";
+      deliveryMode?: VerifiedMessageProvenanceV1["deliveryMode"];
+    },
+  ): { body: string; from: string; provenance: MessageProvenanceV1 } => {
     const sender = resolveLocalAgentSenderContext(state, options?.senderCorrelationId);
+    const provenance = options?.provenance === undefined
+      ? createVerifiedProvenance({
+          source: options?.source ?? "session-router",
+          messageKind: options?.messageKind ?? "coordination",
+          deliveryMode: options?.deliveryMode ?? "follow_up",
+          sender: senderIdentityForSessionMessage(options?.senderCorrelationId, "system"),
+        })
+      : normalizeMessageProvenanceV1(options.provenance, { from: sender.label });
     return {
       body: formatLocalAgentMessage({
         message: rawMessage,
@@ -1883,37 +2686,113 @@ export default function registerTeammateExtension(
         replyToSelector: sender.replyTo,
       }),
       from: sender.from,
+      provenance,
     };
   };
+
+  const deferPreparedAgentContext = (
+    correlationId: string,
+    targetLabel: string,
+    prepared: { body: string; from: string; provenance: MessageProvenanceV1 },
+    messageId?: string,
+  ): void => {
+    const agent = state.activeRuns.get(correlationId);
+    if (!agent) throw new Error(`Agent "${targetLabel}" is no longer available.`);
+    const provenance = provenanceWithDeliveryMode(prepared.provenance, "notify");
+    const durableMessageId = provenance.messageId ?? messageId;
+    deferAgentContextMessage(agent, prepared.body, durableMessageId);
+    const deferred = agent.deferredContextMessages?.at(-1);
+    if (deferred && deferred.messageId === durableMessageId) deferred.provenance = provenance;
+    const now = Date.now();
+    agent.inbox.push({
+      id: durableMessageId ?? randomUUID(),
+      from: prepared.from,
+      to: targetLabel,
+      kind: "notification",
+      payload: prepared.body,
+      timestamp: now,
+      provenance,
+    });
+    agent.outputLog.push(`[${new Date(now).toISOString().slice(11, 19)}] ◀ status context deferred: ${prepared.body.slice(0, 100)}`);
+    trimAgentBuffers(agent);
+    agent.lastActivityAt = now;
+    pi.events.emit(TEAMMATE_MESSAGE_EVENT, {
+      correlationId,
+      from: prepared.from,
+      to: targetLabel,
+      mode: "follow_up",
+      message: prepared.body,
+      lastActivityAt: now,
+      provenance,
+      isSend: true,
+    });
+    markWorkspacePeerDirty();
+  };
+
+  function acknowledgeDeferredAgentContext(context: readonly DeferredContextMessage[]): void {
+    const host = mailboxHost;
+    if (!host) return;
+    for (const entry of context) {
+      const messageIds = [
+        ...(entry.messageId === undefined ? [] : [entry.messageId]),
+        ...(entry.messageIds ?? []),
+      ];
+      for (const messageId of new Set(messageIds)) {
+        void host.service.acknowledge(messageId).then((acknowledged) => {
+          if (!acknowledged) {
+            logDiagnosticWarn(`[pi-maestro-teammate] deferred context acknowledgement was not applied: ${messageId}`);
+          }
+        }).catch((error) => {
+          logDiagnosticWarn(`[pi-maestro-teammate] deferred context acknowledgement failed: ${messageId}`, error);
+        });
+      }
+    }
+  }
 
   const injectLocalAgentMessage = (
     correlationId: string,
     targetLabel: string,
-    delivery: { body: string; from: string },
-    requestedMode: "steer" | "follow_up",
+    delivery: { body: string; from: string; provenance: MessageProvenanceV1 },
+    requestedMode: "steer" | "follow_up" | "interrupt",
   ): { delivered: boolean; error?: string; mode?: RpcMessageMode; wasSleeping?: boolean } => {
-    const message = delivery.body;
     const messageFrom = delivery.from;
     const agent = state.activeRuns.get(correlationId);
     if (!agent) return { delivered: false, error: `Agent "${targetLabel}" is no longer available.` };
     if (!agent.stdin?.writable) {
-      const restarted = agent.status === "sleeping" && agent.restart?.(message) === true;
+      const deferredContext = takeDeferredAgentContext(agent);
+      const message = messageWithDeferredAgentContext(deferredContext, delivery.body);
+      const provenance = provenanceWithDeliveryMode(delivery.provenance, "prompt");
+      const restarted = agent.status === "sleeping" && agent.restart?.(message, provenance) === true;
       if (!restarted) {
-        return { delivered: false, error: `Agent "${targetLabel}" has no restorable runtime.` };
+        restoreDeferredAgentContext(agent, deferredContext);
+        return { delivered: false, error: formatNoRestorableRuntimeError(targetLabel, agent.status) };
+      }
+      const restartDelivery = agent.restartDelivery;
+      if (restartDelivery) {
+        void restartDelivery.then((accepted) => {
+          if (accepted) acknowledgeDeferredAgentContext(deferredContext);
+          else restoreDeferredAgentContext(agent, deferredContext);
+        }).catch(() => restoreDeferredAgentContext(agent, deferredContext));
+      } else {
+        // Custom synchronous restart implementations return true only after
+        // accepting the prompt; the built-in asynchronous path always exposes
+        // restartDelivery above.
+        acknowledgeDeferredAgentContext(deferredContext);
       }
       const now = Date.now();
-      agent.promptSeq = (agent.promptSeq ?? 0) + 1;
+      if (!restartDelivery) agent.promptSeq = (agent.promptSeq ?? 0) + 1;
       agent.inbox.push({
-        id: randomUUID(),
+        id: provenance.messageId ?? randomUUID(),
         from: messageFrom,
         to: targetLabel,
         kind: "task",
         payload: message,
         timestamp: now,
+        provenance,
       });
       agent.outputLog.push(`[${new Date(now).toISOString().slice(11, 19)}] ◀ cold-resume prompt: ${message.slice(0, 100)}`);
       trimAgentBuffers(agent);
-      emitTeammateStarted(pi, agent);
+      emitCurrentTeammateStarted(agent);
       pi.events.emit(TEAMMATE_MESSAGE_EVENT, {
         correlationId,
         from: messageFrom,
@@ -1921,6 +2800,7 @@ export default function registerTeammateExtension(
         mode: "prompt",
         message,
         lastActivityAt: now,
+        provenance,
         isSend: true,
       });
       markWorkspacePeerDirty();
@@ -1930,24 +2810,44 @@ export default function registerTeammateExtension(
       const ownership = agent.lease ? `${agent.lease.owner} (${agent.lease.state})` : "an unavailable lease";
       return { delivered: false, error: `Agent "${targetLabel}" is currently owned by ${ownership}.` };
     }
+    const deferredContext = takeDeferredAgentContext(agent);
+    const message = messageWithDeferredAgentContext(deferredContext, delivery.body);
     const mode: RpcMessageMode = agent.status === "sleeping"
       ? "prompt"
       : requestedMode === "follow_up" && agent.resultReadyAt !== undefined
         ? "prompt"
         : requestedMode;
-    const sent = sendRpcMessage(agent.stdin, message, mode, leaseToken(agent.lease));
-    if (!sent) return { delivered: false, error: `Failed to send message to "${targetLabel}".` };
+    const provenance = provenanceWithDeliveryMode(delivery.provenance, mode);
+    const turnTracked = hasRpcTurnSidecar(agent.stdin);
+    const sent = sendRpcMessage(
+      agent.stdin,
+      message,
+      mode,
+      leaseToken(agent.lease),
+      provenance,
+    );
+    if (!sent) {
+      restoreDeferredAgentContext(agent, deferredContext);
+      return { delivered: false, error: `Failed to send message to "${targetLabel}".` };
+    }
+    acknowledgeDeferredAgentContext(deferredContext);
 
     const now = Date.now();
-    if (mode === "prompt") agent.promptSeq = (agent.promptSeq ?? 0) + 1;
-    const wasSleeping = wakeSleepingAgent(pi, agent, now);
+    if (mode === "prompt" && !turnTracked) agent.promptSeq = (agent.promptSeq ?? 0) + 1;
+    const wasSleeping = wakeSleepingAgent(
+      pi,
+      agent,
+      now,
+      projectionForRootFence(captureRootSessionFence()),
+    );
     agent.inbox.push({
-      id: randomUUID(),
+      id: provenance.messageId ?? randomUUID(),
       from: messageFrom,
       to: targetLabel,
       kind: "task",
       payload: message,
       timestamp: now,
+      provenance,
     });
     agent.outputLog.push(`[${new Date(now).toISOString().slice(11, 19)}] ◀ ${mode}: ${message.slice(0, 100)}`);
     trimAgentBuffers(agent);
@@ -1959,6 +2859,7 @@ export default function registerTeammateExtension(
       mode,
       message,
       lastActivityAt: now,
+      provenance,
       isSend: true,
     });
     markWorkspacePeerDirty();
@@ -1972,36 +2873,70 @@ export default function registerTeammateExtension(
   let mailboxHost: MailboxHost | undefined;
   let mailboxWorkspaceId: string | undefined;
 
-  const workspaceIdForCwd = (cwd: string | undefined): string =>
-    cwd ? createHash("sha256").update(cwd, "utf8").digest("hex") : "0".repeat(64);
+  const workspaceIdForCwd = (cwd: string | undefined): string => completionWorkspaceId(cwd ?? "");
 
   const createMailboxHost = (): MailboxHost => {
     const rootCorrelationId = state.activeRuns.values().next().value?.correlationId;
     const workspaceId = workspaceIdForCwd(state.baseCwd);
+    const ownerId = `host-${process.pid}`;
+    const brokerCommitter = runtimeBrokerModeFromEnv() === "sqlite"
+      ? new RuntimeBrokerMailboxCommitter({
+          stateDirectory: getRuntimeBrokerStateDirectory(state.baseCwd),
+          holderId: ownerId,
+        })
+      : undefined;
+    brokerCommitter?.prewarm();
     mailboxWorkspaceId = workspaceId;
     const host = new MailboxHost({
       rootDir: join(homedir(), ".pi", "teammate", "mailbox"),
       state,
       rootCorrelationId,
-      ownerId: `host-${process.pid}`,
+      ownerId,
       workspaceId,
+      legacyWorkspaceIds: completionWorkspaceIdentity(state.baseCwd).legacyWorkspaceIds,
       teamId: rootCorrelationId ?? "team-root",
+      commitApplied: brokerCommitter === undefined
+        ? undefined
+        : async (envelope) => { await brokerCommitter.commitIfReady(envelope); },
+      closeDispatchAuthority: brokerCommitter === undefined
+        ? undefined
+        : () => brokerCommitter.close(),
       inject: async (envelope) => {
         // Re-route the enqueued envelope back into the actual child stdin.
         const target = state.activeRuns.get(envelope.recipientCorrelationId);
         if (!target) throw new Error(`Agent "${envelope.recipientCorrelationId}" is no longer available.`);
-        const mode: "steer" | "follow_up" = envelope.mode === "steer" ? "steer" : "follow_up";
         const sender = resolveLocalAgentSenderContext(
           state,
           envelope.senderId === "caller" ? undefined : envelope.senderId,
         );
+        const prepared = {
+          body: envelope.payload,
+          from: sender.from,
+          provenance: normalizeMessageProvenanceV1(envelope.provenance, {
+            from: sender.label,
+            messageId: envelope.messageId,
+            messageKind: envelope.kind === "follow_up" || envelope.kind === "steer" ? "message" : envelope.kind,
+            deliveryMode: envelope.mode,
+          }),
+        };
+        if (envelope.mode === "notify" && envelope.kind === "follow_up") {
+          deferPreparedAgentContext(
+            envelope.recipientCorrelationId,
+            target.name ?? target.correlationId,
+            prepared,
+            envelope.messageId,
+          );
+          return "deferred";
+        }
+        const mode: "steer" | "follow_up" = envelope.mode === "steer" ? "steer" : "follow_up";
         const delivery = injectLocalAgentMessage(
           envelope.recipientCorrelationId,
           target.name ?? target.correlationId,
-          { body: envelope.payload, from: sender.from },
+          prepared,
           mode,
         );
         if (!delivery.delivered) throw new Error(delivery.error ?? `Failed to inject message into "${target.name ?? target.correlationId}".`);
+        return "applied";
       },
       mode: mailboxMode,
     });
@@ -2013,6 +2948,9 @@ export default function registerTeammateExtension(
       async (request) => {
         const prepared = prepareLocalAgentDelivery(request.message, {
           senderCorrelationId: request.senderId === "caller" ? undefined : request.senderId,
+          provenance: request.provenance,
+          source: "mailbox",
+          deliveryMode: request.mode ?? "follow_up",
         });
         const delivery = injectLocalAgentMessage(
           request.recipientCorrelationId,
@@ -2036,6 +2974,9 @@ export default function registerTeammateExtension(
       rootGlobals[MAILBOX_REGISTRY_KEY] = createDirectAgentHostRegistry(async (request) => {
         const prepared = prepareLocalAgentDelivery(request.message, {
           senderCorrelationId: request.senderId === "caller" ? undefined : request.senderId,
+          provenance: request.provenance,
+          source: "mailbox",
+          deliveryMode: request.mode ?? "follow_up",
         });
         const delivery = injectLocalAgentMessage(
           request.recipientCorrelationId,
@@ -2056,7 +2997,7 @@ export default function registerTeammateExtension(
     mailboxHost = createMailboxHost();
     mailboxWorkspaceId = workspaceId;
     void previous?.stop().catch((error) => {
-      console.error(`[pi-maestro-teammate] mailbox host stop failed:`, error);
+      logDiagnosticError(`[pi-maestro-teammate] mailbox host stop failed:`, error);
     });
   };
 
@@ -2064,35 +3005,80 @@ export default function registerTeammateExtension(
     correlationId: string,
     targetLabel: string,
     message: string,
-    requestedMode: "steer" | "follow_up",
-    options?: { senderCorrelationId?: string; messageKind?: SessionMessageKind },
-  ): Promise<{ delivered: boolean; error?: string; mode?: RpcMessageMode; wasSleeping?: boolean }> => {
+    requestedMode: "steer" | "follow_up" | "interrupt",
+    options?: {
+      senderCorrelationId?: string;
+      messageKind?: SessionMessageKind;
+      provenance?: MessageProvenanceV1;
+      preparedDelivery?: { body: string; from: string; provenance: MessageProvenanceV1 };
+    },
+  ): Promise<{ delivered: boolean; error?: string; mode?: RpcMessageMode; wasSleeping?: boolean; contextDeferred?: boolean }> => {
     const fence = captureRootSessionFence();
-    const prepared = prepareLocalAgentDelivery(message, options);
+    const prepared = options?.preparedDelivery ?? prepareLocalAgentDelivery(message, {
+      ...options,
+      deliveryMode: requestedMode,
+    });
     const senderId = options?.senderCorrelationId ?? "caller";
+    // Trusted host status is context-only and remains ACCEPTED in the durable
+    // mailbox until a substantive delivery consumes and acknowledges it.
+    const agent = state.activeRuns.get(correlationId);
+    if (options?.messageKind === "status" && agent) {
+      const host = mailboxHost;
+      if (!host) {
+        deferPreparedAgentContext(correlationId, targetLabel, prepared);
+        return { delivered: true, mode: "follow_up", contextDeferred: true };
+      }
+      try {
+        const mailboxRequest = {
+          senderId,
+          recipientId: agent.name ?? targetLabel,
+          recipientCorrelationId: correlationId,
+          kind: "follow_up" as const,
+          mode: "notify" as const,
+          payload: prepared.body,
+          provenance: provenanceWithDeliveryMode(prepared.provenance, "notify"),
+        };
+        const enqueued = await host.rollout.deliver(mailboxRequest);
+        if (!enqueued.result.ok) {
+          const reason = "message" in enqueued.result ? enqueued.result.message : "unknown error";
+          return { delivered: false, error: reason, mode: "follow_up" };
+        }
+        return { delivered: true, mode: "follow_up", contextDeferred: true };
+      } catch (error) {
+        return {
+          delivered: false,
+          error: error instanceof Error ? error.message : String(error),
+          mode: "follow_up",
+        };
+      }
+    }
     // Durable mailbox authoritative path: enqueue and let the consumer inject.
     // Only for live agents with a writable stdin; sleeping agents needing
     // cold-resume (restart) keep the synchronous direct path so restart fires
     // before teammate-send returns (lifecycle contract).
+    // `interrupt` must bypass the mailbox and hit stdin directly: it owns the
+    // abort+prompt transaction that only a live stdin can serve. `steer` and
+    // `follow_up` are queueable and may round-trip through the mailbox.
     const host = mailboxHost;
-    const agent = state.activeRuns.get(correlationId);
-    if (host && host.mode === "authoritative" && requestedMode !== "steer" && agent?.stdin?.writable) {
+    if (host && host.mode === "authoritative" && requestedMode !== "interrupt" && agent?.stdin?.writable) {
       try {
-        const enqueued = await host.rollout.deliver({
+        const mailboxRequest = {
           senderId,
           recipientId: agent?.name ?? targetLabel,
           recipientCorrelationId: correlationId,
-          kind: "follow_up",
-          mode: "follow_up",
+          kind: "follow_up" as const,
+          mode: "follow_up" as const,
           payload: prepared.body,
-        });
+          provenance: prepared.provenance,
+        };
+        const enqueued = await host.rollout.deliver(mailboxRequest);
         if (!ownsRootSessionFence(fence)) {
           return { delivered: false, error: "The originating Pi session changed during local agent delivery.", mode: "follow_up" };
         }
         if (enqueued.result && !enqueued.result.ok) {
           // Surface the failure — never silently fall back to direct stdin.
           const reason = "message" in enqueued.result ? (enqueued.result as { message?: string }).message : "unknown error";
-          console.error(`[pi-maestro-teammate] mailbox delivery failed for ${targetLabel}: ${reason}`);
+          logDiagnosticError(`[pi-maestro-teammate] mailbox delivery failed for ${targetLabel}: ${reason}`);
           // Send-shaped failure: isSend must be true so progress consumers (e.g.
           // Cockpit's agent store) treat it as a send variant and ignore it
           // instead of mis-rendering it as agent progress (CS-1).
@@ -2103,6 +3089,7 @@ export default function registerTeammateExtension(
             mode: "follow_up",
             message: prepared.body,
             lastActivityAt: Date.now(),
+            provenance: prepared.provenance,
             isSend: true,
           });
           return { delivered: false, error: reason, mode: "follow_up" };
@@ -2114,7 +3101,7 @@ export default function registerTeammateExtension(
         if (!ownsRootSessionFence(fence)) {
           return { delivered: false, error: "The originating Pi session changed during local agent delivery.", mode: "follow_up" };
         }
-        console.error(`[pi-maestro-teammate] mailbox delivery failed for ${targetLabel}:`, error);
+        logDiagnosticError(`[pi-maestro-teammate] mailbox delivery failed for ${targetLabel}:`, error);
         return { delivered: false, error: error instanceof Error ? error.message : String(error), mode: "follow_up" };
       }
     }
@@ -2128,13 +3115,25 @@ export default function registerTeammateExtension(
     if (!state.currentSessionId || endpoint.sessionId !== state.currentSessionId) {
       return { delivered: false, endpointId: endpoint.id, transport: "local-root", error: "The local root session endpoint is stale." };
     }
+    const prepared = prepareLocalAgentDelivery(request.message, {
+      senderCorrelationId: request.senderCorrelationId,
+      messageKind: request.messageKind,
+      provenance: request.provenance,
+      deliveryMode: request.mode,
+    });
+    const contextDeferred = !sessionMessageTriggersTurn(request.messageKind);
     const delivered = safeSendMessage(pi, {
       customType: "teammate-message",
-      content: request.message,
+      content: prepared.body,
       display: true,
-      details: { source: "session-router", endpointId: endpoint.id, mode: request.mode },
+      details: {
+        source: "session-router",
+        endpointId: endpoint.id,
+        mode: request.mode,
+        provenance: prepared.provenance,
+      },
     }, {
-      triggerTurn: true,
+      triggerTurn: !contextDeferred,
       deliverAs: request.mode === "steer" ? "steer" : "followUp",
     });
     return {
@@ -2146,6 +3145,7 @@ export default function registerTeammateExtension(
           requestedMode: request.mode,
           effectiveMode: request.mode,
           deliveryStage: request.mode === "steer" ? "injected" : "queued",
+          ...(contextDeferred ? { contextDeferred: true } : {}),
           ...(request.traceId === undefined ? {} : { traceId: request.traceId }),
         },
       } : { error: "The local root session rejected the message." }),
@@ -2175,6 +3175,7 @@ export default function registerTeammateExtension(
         mode: "abort",
         message: request.message,
         lastActivityAt: now,
+        ...(request.provenance === undefined ? {} : { provenance: request.provenance }),
         isSend: true,
       });
       const terminated = killAgentTree(state, correlationId);
@@ -2194,6 +3195,7 @@ export default function registerTeammateExtension(
       {
         senderCorrelationId: request.senderCorrelationId,
         messageKind: request.messageKind,
+        provenance: request.provenance,
       },
     );
     const effectiveMode = result.mode === "steer" ? "steer" : "follow_up";
@@ -2209,6 +3211,7 @@ export default function registerTeammateExtension(
         deliveryStage: effectiveMode === "steer" ? "injected" : "queued",
         ...(request.traceId === undefined ? {} : { traceId: request.traceId }),
         ...(result.wasSleeping ? { wasSleeping: true } : {}),
+        ...(result.contextDeferred ? { contextDeferred: true } : {}),
       },
     };
   };
@@ -2233,6 +3236,110 @@ export default function registerTeammateExtension(
     };
   };
 
+  const deliverRemoteWindowEndpoint = async (
+    endpoint: SessionEndpoint,
+    request: SessionMessageRequest,
+  ): Promise<SessionMessageResult> => {
+    if (request.mode !== "steer" && request.mode !== "follow_up") {
+      return {
+        delivered: false,
+        endpointId: endpoint.id,
+        transport: "remote-workspace-rpc-v1",
+        error: "Remote Pi windows support only steer and follow_up.",
+      };
+    }
+    const monitorCapture = captureMonitorCommunication();
+    const binding = remoteMonitorBinding;
+    const target = endpoint.target;
+    if (!target || !currentRemoteMonitorBinding(binding) || !ownsMonitorCommunication(monitorCapture)) {
+      return {
+        delivered: false,
+        endpointId: endpoint.id,
+        transport: "remote-workspace-rpc-v1",
+        error: "Remote window delivery requires the current root Monitor binding.",
+      };
+    }
+    const listing = binding.windows.listing(target);
+    if (!listing
+      || listing.capture.ownerId !== endpoint.ownerId
+      || listing.capture.ownerNonce !== endpoint.ownerNonce
+      || listing.capture.generation !== endpoint.generation
+      || listing.capture.gatewayWorkerId !== endpoint.sourceId
+      || listing.capture.gatewayInstanceNonce !== endpoint.routeAuthority?.instanceNonce) {
+      return {
+        delivered: false,
+        endpointId: endpoint.id,
+        transport: "remote-workspace-rpc-v1",
+        error: "Remote window capture changed before delivery.",
+      };
+    }
+    const registry = sessionHostRegistry;
+    const messageId = request.messageId ?? randomUUID();
+    const createdAt = Date.now();
+    const base = {
+      messageId,
+      workspaceId: endpoint.workspaceId,
+      peerOwnerId: endpoint.ownerId,
+      peerOwnerNonce: endpoint.ownerNonce,
+      direction: "outgoing" as const,
+      source: request.source ?? "system",
+      ...(request.messageKind === undefined ? {} : { messageKind: request.messageKind }),
+      ...(request.provenance === undefined ? {} : { provenance: request.provenance }),
+      ...(request.traceId === undefined ? {} : { traceId: request.traceId }),
+      replyTo: target,
+      mode: request.mode,
+      body: request.message,
+      createdAt,
+    };
+    registry?.thread.record({ ...base, status: "pending", updatedAt: createdAt });
+    try {
+      const receipt = await binding.windows.send(target, request.mode, request.message, {
+        messageId,
+        source: request.source ?? "system",
+        messageKind: request.messageKind ?? "message",
+      });
+      if (!currentRemoteMonitorBinding(binding) || !ownsMonitorCommunication(monitorCapture)) {
+        return {
+          delivered: false,
+          endpointId: endpoint.id,
+          transport: "remote-workspace-rpc-v1",
+          error: "Monitor authority changed during remote window delivery.",
+        };
+      }
+      const status = remoteWindowReceiptThreadStatus(receipt.status);
+      registry?.thread.record({
+        ...base,
+        ...(receipt.effectiveMode === undefined ? {} : { effectiveMode: receipt.effectiveMode }),
+        status,
+        updatedAt: Math.max(createdAt, receipt.updatedAt),
+      });
+      return {
+        delivered: receipt.status !== "rejected" && receipt.status !== "expired",
+        endpointId: endpoint.id,
+        transport: "remote-workspace-rpc-v1",
+        ...(receipt.status === "rejected" || receipt.status === "expired" ? { error: receipt.detail ?? `Remote window message ${receipt.status}.` } : {}),
+        receipt: {
+          requestedMode: request.mode,
+          effectiveMode: receipt.effectiveMode ?? request.mode,
+          deliveryStage: receipt.status === "replied" ? "replied" : receipt.status === "injected" ? "injected" : "queued",
+          publicationStage: receipt.status === "rejected" || receipt.status === "expired" ? "rejected" : receipt.status === "queued" ? "published" : "accepted",
+          messageId,
+          ...(request.traceId === undefined ? {} : { traceId: request.traceId }),
+        },
+      };
+    } catch (error) {
+      if (currentRemoteMonitorBinding(binding) && ownsMonitorCommunication(monitorCapture)) {
+        registry?.thread.record({ ...base, status: "timeout", updatedAt: Date.now() });
+      }
+      return {
+        delivered: false,
+        endpointId: endpoint.id,
+        transport: "remote-workspace-rpc-v1",
+        error: sanitizeRemoteMonitorError(error, "window delivery"),
+      };
+    }
+  };
+
   const legacyResolution = (request: SessionMessageRequest): SessionResolution => {
     const selector = request.selector;
     if (request.targetCorrelationId) {
@@ -2240,6 +3347,13 @@ export default function registerTeammateExtension(
         candidate.correlationId === request.targetCorrelationId
       );
       if (pinned) return { code: "resolved", selector, endpoint: pinned, candidates: [pinned] };
+    }
+    const normalizedSelector = selector.startsWith("@") ? selector.slice(1) : selector;
+    if (normalizedSelector === "root") {
+      const endpoint = sessionHostRegistry?.listEndpoints().find((candidate) =>
+        candidate.scope === "local" && candidate.kind === "root"
+      );
+      if (endpoint) return { code: "resolved", selector, selectorKind: "local-root", endpoint, candidates: [endpoint] };
     }
     const correlationId = resolveAgentCorrelationId(state, selector);
     if (correlationId) {
@@ -2251,6 +3365,10 @@ export default function registerTeammateExtension(
     const canonicalEndpoint = sessionHostRegistry?.directory.get(selector);
     if (canonicalEndpoint) {
       return { code: "resolved", selector, endpoint: canonicalEndpoint, candidates: [canonicalEndpoint] };
+    }
+    const exactRemoteWindow = sessionHostRegistry?.listEndpoints().find((candidate) => candidate.target === selector);
+    if (exactRemoteWindow) {
+      return { code: "resolved", selector, selectorKind: "remote-window", endpoint: exactRemoteWindow, candidates: [exactRemoteWindow] };
     }
     const target = resolveWorkspacePeerSendTarget(selector);
     if (target) {
@@ -2284,8 +3402,48 @@ export default function registerTeammateExtension(
       if (endpoint.transport === "local-root") return deliverLocalRootEndpoint(endpoint, request);
       if (endpoint.transport === "local-agent-mailbox") return deliverLocalAgentEndpoint(endpoint, request);
       if (endpoint.transport === "workspace-peer-v1") return deliverWorkspacePeerEndpoint(endpoint, request);
+      if (endpoint.transport === "remote-workspace-rpc-v1") return deliverRemoteWindowEndpoint(endpoint, request);
       return { delivered: false, endpointId: endpoint.id, transport: endpoint.transport, error: "Child IPC is unavailable in the root host." };
     },
+  };
+
+  const prepareSessionMessage = (request: SessionMessageRequest): SessionMessageRequest => {
+    const messageKind = normalizeSessionMessageKind(request.messageKind, request.trustedStatus);
+    const supplied = request.provenance === undefined
+      ? undefined
+      : normalizeMessageProvenanceV1(request.provenance);
+    const messageId = request.messageId ?? supplied?.messageId ?? randomUUID();
+    const expectedKind = messageKind ?? "message";
+    const expectedSource = request.source === "monitor" ? "monitor" : "session-router";
+    const expectedSender = senderIdentityForSessionMessage(request.senderCorrelationId, request.source);
+    const bound = supplied?.confidence === "verified"
+      && supplied.messageId === messageId
+      && supplied.source === expectedSource
+      && supplied.messageKind === expectedKind
+      && supplied.deliveryMode === request.mode
+      && sameMessageSender(supplied.sender, expectedSender);
+    const provenance = supplied === undefined
+      ? createVerifiedProvenance({
+          messageId,
+          source: expectedSource,
+          messageKind: expectedKind,
+          deliveryMode: request.mode,
+          sender: expectedSender,
+        })
+      : bound
+        ? supplied
+        : unknownMessageProvenanceV1({
+            from: supplied.confidence === "unknown" ? supplied.legacyLabel : undefined,
+            messageId,
+            messageKind: expectedKind,
+            deliveryMode: request.mode,
+          });
+    return {
+      ...request,
+      messageId,
+      messageKind,
+      provenance,
+    };
   };
 
   const windowThreadStore = new WindowThreadStore({
@@ -2297,18 +3455,28 @@ export default function registerTeammateExtension(
     surface: sessionSurfaceModeFromEnv(),
     thread: windowThreadStore,
     legacy: legacySessionAuthority,
+    prepareMessage: prepareSessionMessage,
     adapters: [
       createLocalRootTransportAdapter(deliverLocalRootEndpoint),
       createLocalAgentMailboxTransportAdapter(deliverLocalAgentEndpoint),
       createWorkspacePeerV1TransportAdapter(deliverWorkspacePeerEndpoint),
+      createRemoteWorkspaceRpcV1TransportAdapter(deliverRemoteWindowEndpoint),
     ],
     onShadowComparison(comparison) {
       if (!comparison.matches) {
-        console.warn("[pi-maestro-teammate] session route shadow mismatch:", JSON.stringify(comparison));
+        logDiagnosticWarn("[pi-maestro-teammate] session route shadow mismatch:", JSON.stringify(comparison));
       }
     },
   });
   publishSessionHostRegistry(sessionHostRegistry, rootGlobals);
+  publishSessionHostDirectoryRefresh(async () => {
+    const fence = captureRootSessionFence();
+    await workspacePeerLifecycle;
+    if (!ownsRootSessionFence(fence)) return;
+    await refreshWorkspacePeerOwners();
+    if (!ownsRootSessionFence(fence)) return;
+    refreshSessionEndpointDirectory(true);
+  }, rootGlobals);
   sessionHostRegistry.subscribe(
     (snapshot) => pi.events.emit(SESSION_HOST_REGISTRY_EVENT, snapshot),
     { emitCurrent: false },
@@ -2328,21 +3496,361 @@ export default function registerTeammateExtension(
     refreshSessionEndpointDirectory(true);
     const registry = sessionHostRegistry;
     if (!registry) return { delivered: false, error: "Session delivery authority is unavailable." };
+    if (/^relay:[a-f0-9]{32}$/.test(request.selector)) {
+      return sendWorkspacePeerMessage(request.selector, request);
+    }
     const result = await registry.send(request);
     if (!ownsRootSessionFence(fence)) return staleRootSessionResult();
     return result;
   };
 
+  remoteWindowNotificationHandler = (target, notification) => {
+    void (async (): Promise<void> => {
+      const binding = remoteMonitorBinding;
+      const monitorCapture = captureMonitorCommunication();
+      const fence = captureRootSessionFence();
+      if (!currentRemoteMonitorBinding(binding) || !ownsMonitorCommunication(monitorCapture)) return;
+      const listing = binding.windows.listing(target);
+      if (!listing
+        || listing.capture.ownerId !== notification.capture.ownerId
+        || listing.capture.ownerNonce !== notification.capture.ownerNonce
+        || listing.capture.gatewayInstanceNonce !== notification.capture.gatewayInstanceNonce) return;
+      const registry = sessionHostRegistry;
+      if (!registry) return;
+      if (notification.type === "window/state") {
+        const receipt = notification.receipt;
+        if (receipt) {
+          const status = remoteWindowReceiptThreadStatus(receipt.status);
+          registry.thread.transition(
+            receipt.messageId,
+            "outgoing",
+            status,
+            receipt.updatedAt,
+            receipt.effectiveMode,
+          );
+        }
+        refreshSessionEndpointDirectory(true);
+        return;
+      }
+      const effectiveMessageKind = normalizeSessionMessageKind(
+        notification.messageKind,
+        notification.source === "monitor",
+      ) ?? "message";
+      const delivery = workspaceMainSessionDeliveryDecision(
+        notification.mode,
+        workspaceBackgroundJobs,
+        effectiveMessageKind,
+      );
+      const provenance = createVerifiedProvenance({
+        messageId: notification.messageId,
+        source: "session-router",
+        messageKind: effectiveMessageKind,
+        deliveryMode: delivery.action,
+        sender: {
+          kind: "root-agent",
+          ownerId: notification.capture.ownerId,
+          label: listing.sessionName ?? target,
+        },
+      });
+      const base = remoteWindowIncomingThreadEntry(notification, target, {
+        messageKind: effectiveMessageKind,
+        provenance,
+        status: "pending",
+        updatedAt: notification.receivedAt,
+        ...(fence.sessionId === null ? {} : { targetSessionId: fence.sessionId }),
+      });
+      registry.thread.record({ ...base, status: "pending", updatedAt: notification.receivedAt });
+      const delivered = safeSendMessage(pi, {
+        customType: "teammate-message",
+        content: formatWorkspaceRemoteRootMessage({
+          messageId: notification.messageId,
+          fromOwnerId: notification.capture.ownerId,
+          message: notification.message,
+          effectiveAction: delivery.action,
+          source: notification.source,
+          messageKind: effectiveMessageKind,
+          traceId: notification.inReplyTo,
+          replyTo: target,
+          fromSessionName: listing.sessionName,
+        }),
+        display: true,
+        details: {
+          source: "remote-window",
+          messageId: notification.messageId,
+          fromOwnerId: notification.capture.ownerId,
+          requestedMode: notification.mode,
+          mode: delivery.action,
+          messageKind: effectiveMessageKind,
+          provenance,
+        },
+      }, {
+        triggerTurn: sessionMessageTriggersTurn(effectiveMessageKind),
+        deliverAs: delivery.deliverAs,
+      });
+      registry.thread.record({
+        ...base,
+        effectiveMode: delivery.action,
+        status: delivered ? (effectiveMessageKind === "status" ? "injected" : "queued") : "rejected",
+        updatedAt: Math.max(notification.receivedAt, Date.now()),
+      });
+      if (workspaceWindowRuntimeActor) {
+        const runtimeActor = workspaceWindowRuntimeActor;
+        void (async () => {
+          await runtimeActor.publishMessage("accepted", notification.messageId, "incoming", delivery.action, notification.inReplyTo);
+          if (delivered) await runtimeActor.publishMessage("injected", notification.messageId, "incoming", delivery.action, notification.inReplyTo);
+        })().catch((error) => {
+          logDiagnosticError("[pi-maestro-teammate] Runtime V2 remote reply shadow append failed:", error);
+        });
+      }
+      if (!delivered
+        || !ownsRootSessionFence(fence)
+        || !currentRemoteMonitorBinding(binding)
+        || !ownsMonitorCommunication(monitorCapture)) return;
+      const current = binding.windows.listing(target);
+      if (!current
+        || current.capture.ownerNonce !== notification.capture.ownerNonce
+        || current.capture.gatewayInstanceNonce !== notification.capture.gatewayInstanceNonce) return;
+      await binding.windows.acknowledge(target, notification);
+    })().catch((error) => {
+      logDiagnosticError("[pi-maestro-teammate] remote window notification failed:", error);
+    });
+  };
+
+  const publishWorkspaceWindowTerminalResult = (
+    request: WindowThreadEntry,
+    draft: WorkspaceWindowTerminalResultDraft,
+  ): Promise<boolean> => {
+    const resultMessageId = workspaceWindowTerminalResultMessageId(request.messageId);
+    const existing = workspaceTerminalResultPublications.get(resultMessageId);
+    if (existing) return existing;
+    const registry = sessionHostRegistry;
+    const publisher = workspacePeerPublisher;
+    if (!registry || !publisher || registry.thread.get(resultMessageId, "outgoing")) return Promise.resolve(false);
+    const resolution = request.replyTo ? registry.resolve(request.replyTo) : undefined;
+    const endpoint = resolution?.code === "resolved" ? resolution.endpoint : undefined;
+    if (!endpoint
+      || endpoint.kind !== "root"
+      || endpoint.scope !== "workspace-peer"
+      || endpoint.workspaceId !== request.workspaceId
+      || endpoint.ownerId !== request.peerOwnerId
+      || endpoint.ownerNonce !== request.peerOwnerNonce) return Promise.resolve(false);
+    const fence = captureRootSessionFence();
+    const result = createWorkspaceWindowTerminalResult({
+      requestMessageId: request.messageId,
+      ...draft,
+    });
+    const publication = registry.send({
+      selector: endpoint.id,
+      message: encodeWorkspaceWindowTerminalResult(result),
+      mode: "follow_up",
+      messageId: resultMessageId,
+      traceId: request.messageId,
+      source: "system",
+      messageKind: "status",
+      trustedStatus: true,
+      authorize: () => {
+        const current = sessionHostRegistry?.directory.get(endpoint.id);
+        return workspacePeerPublisher === publisher
+          && ownsRootSessionFence(fence)
+          && current?.kind === "root"
+          && current.scope === "workspace-peer"
+          && current.workspaceId === endpoint.workspaceId
+          && current.ownerId === endpoint.ownerId
+          && current.ownerNonce === endpoint.ownerNonce;
+      },
+    }).then((delivery) => {
+      const published = delivery.delivered || delivery.receipt?.publicationStage === "published";
+      if (!published) {
+        logDiagnosticError(
+          `[pi-maestro-teammate] workspace terminal result publication failed for ${request.messageId}: ${delivery.error ?? "unknown error"}`,
+        );
+      }
+      return published;
+    }).catch((error) => {
+      logDiagnosticError(
+        `[pi-maestro-teammate] workspace terminal result publication failed for ${request.messageId}:`,
+        error,
+      );
+      return false;
+    });
+    workspaceTerminalResultPublications.set(resultMessageId, publication);
+    void publication.then((published) => {
+      if (!published && workspaceTerminalResultPublications.get(resultMessageId) === publication) {
+        workspaceTerminalResultPublications.delete(resultMessageId);
+      }
+    });
+    return publication;
+  };
+
+  const publishWorkspaceWindowTerminalResults = async (
+    draft: WorkspaceWindowTerminalResultDraft,
+  ): Promise<boolean> => {
+    const requests = sessionHostRegistry?.thread.list().filter((entry) =>
+      entry.direction === "incoming"
+      && entry.terminalResultRequested === true
+      && entry.targetCorrelationId === WORKSPACE_MAIN_SESSION_MARKER
+      && (entry.status === "injected" || entry.status === "accepted")
+      && entry.replyTo === `owner:${entry.peerOwnerId}`
+    ) ?? [];
+    const publications: boolean[] = [];
+    for (const request of requests) {
+      publications.push(await publishWorkspaceWindowTerminalResult(request, draft));
+    }
+    return publications.every(Boolean);
+  };
+
+  const flushWorkspaceTerminalResultPublications = async (): Promise<boolean> => {
+    const publications = [...workspaceTerminalResultPublications.values()];
+    if (publications.length === 0) return true;
+    return (await Promise.all(publications)).every(Boolean);
+  };
+
+  const publishWorkspaceTerminalCompletion = (
+    request: WindowThreadEntry,
+    terminal: WorkspaceWindowTerminalResult,
+  ): Promise<boolean> => {
+    const publicationId = workspaceWindowTerminalPublicationId(request.messageId);
+    const existing = workspaceTerminalCompletionPublications.get(publicationId);
+    if (existing) return existing;
+    const publication = (async (): Promise<boolean> => {
+      try {
+        const seed = await reserveWorkspaceTerminalCompletion(request);
+        const terminalStatus: AgentTerminalStatus = terminal.outcome === "completed"
+          ? "completed"
+          : terminal.outcome === "cancelled" ? "terminated" : "failed";
+        const completionOutcome = terminalStatus === "completed"
+          ? "completed" as const
+          : terminalStatus === "terminated" ? "terminated" as const : "failed" as const;
+        const content = terminal.outcome === "completed"
+          ? terminal.finalText!
+          : terminal.outcome === "no-result"
+            ? "Workspace worker settled without a final result."
+            : [terminal.error ?? `Workspace worker ${terminal.outcome}.`, terminal.finalText]
+                .filter((part): part is string => Boolean(part))
+                .join("\n\n");
+        const summary = terminal.outcome === "completed"
+          ? "Workspace worker completed."
+          : terminal.outcome === "cancelled"
+            ? "Workspace worker was cancelled."
+            : terminal.outcome === "no-result"
+              ? "Workspace worker failed without a final result."
+              : `Workspace worker failed${terminal.error ? `: ${terminal.error.replace(/\s+/g, " ").trim().slice(0, 512)}` : "."}`;
+        const result: SingleResult = {
+          agent: "workspace-window",
+          task: request.body,
+          exitCode: terminalStatus === "completed" ? 0 : 1,
+          messages: [{ role: terminalStatus === "completed" ? "assistant" : "system", content }],
+          usage: {
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            cost: 0,
+            turns: 1,
+          },
+          model: "workspace-peer-v1",
+          correlationId: request.messageId,
+          publicationId,
+          originCwd: seed.originCwd,
+          durationMs: Math.max(0, terminal.settledAt - request.createdAt),
+          wakeable: false,
+          terminalStatus,
+          structuredOutput: terminal,
+          completionDispatchId: seed.dispatchId,
+          completionReservationId: seed.reservationId,
+          completionOutcome,
+        };
+        const publication = await emitTeammateResultPublished(pi, result, seed.originCwd);
+        if (!publication.resourceAcknowledged) {
+          throw publication.captureError ?? new Error(
+            `Canonical workspace result ${request.messageId} was not durably acknowledged.`,
+          );
+        }
+        const resource: CompletionResource = {
+          correlationId: result.correlationId,
+          publicationId,
+          uri: `agent://${publicationId}`,
+          originCwd: seed.originCwd,
+          agent: result.agent,
+          summary,
+          outcome: completionOutcome,
+        };
+        const publishResult = await completionCoordinator.publishCompletion({
+          dispatchId: seed.dispatchId,
+          reservationId: seed.reservationId,
+          kind: terminalStatus === "completed" ? "single" : "failure",
+          outcome: completionOutcome,
+          summary,
+          resources: [resource],
+          finalizedAt: terminal.settledAt,
+        });
+        // Once finalization commits, a temporary outbox import failure is owned
+        // by coordinator reconciliation and must not trigger passive/direct
+        // duplicate delivery. A fulfilled pre-finalize miss remains retryable.
+        return publishResult.finalized;
+      } catch (error) {
+        logDiagnosticError(
+          `[pi-maestro-teammate] canonical workspace terminal completion failed for ${request.messageId}:`,
+          error,
+        );
+        return false;
+      }
+    })();
+    workspaceTerminalCompletionPublications.set(publicationId, publication);
+    void publication.then((published) => {
+      if (!published && workspaceTerminalCompletionPublications.get(publicationId) === publication) {
+        workspaceTerminalCompletionPublications.delete(publicationId);
+      }
+    });
+    return publication;
+  };
+
+  const consumeWorkspaceTerminalCommand = (
+    command: WorkspacePeerCommand,
+  ): Promise<boolean> | undefined => {
+    if (command.targetCorrelationId !== WORKSPACE_MAIN_SESSION_MARKER
+      || command.source !== "system"
+      || command.messageKind !== "status"
+      || !command.traceId) return undefined;
+    const request = sessionHostRegistry?.thread.get(command.traceId, "outgoing");
+    if (!request
+      || request.terminalResultRequested !== true
+      || request.messageKind !== "request"
+      || request.targetCorrelationId !== WORKSPACE_MAIN_SESSION_MARKER
+      || request.workspaceId !== command.workspaceId
+      || request.peerOwnerId !== command.fromOwnerId
+      || request.peerOwnerNonce !== command.fromOwnerNonce
+      || command.commandId !== workspaceWindowTerminalResultMessageId(request.messageId)) return undefined;
+    let terminal: WorkspaceWindowTerminalResult;
+    try {
+      terminal = decodeWorkspaceWindowTerminalResult(command.message);
+      if (terminal.requestMessageId !== request.messageId) {
+        throw new Error("terminal result request identity does not match its transport trace");
+      }
+    } catch (error) {
+      terminal = createWorkspaceWindowTerminalResult({
+        requestMessageId: request.messageId,
+        outcome: "failed",
+        error: `Workspace terminal result protocol failure: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+    return completeManagedWindowTerminalCommand(request, terminal);
+  };
+
   const stopWorkspacePeers = async (): Promise<void> => {
     const consumer = workspacePeerConsumer;
     const publisher = workspacePeerPublisher;
+    const runtimeActor = workspaceWindowRuntimeActor;
     if (workspacePeerRefresh?.publisher === publisher) workspacePeerRefresh = undefined;
     workspacePeerConsumer = undefined;
     workspacePeerPublisher = undefined;
+    workspaceWindowRuntimeActor = undefined;
     workspacePeerOwners = [];
     refreshSessionEndpointDirectory();
+    // v1 remains authoritative: stop its consumer/publication before releasing the advisory actor lease.
     await consumer?.stop().catch(() => undefined);
     await publisher?.stop().catch(() => undefined);
+    await runtimeActor?.stop().catch(() => undefined);
   };
 
   const RECONCILE_RECEIPT_INTERVAL_MS = 5_000;
@@ -2385,21 +3893,28 @@ export default function registerTeammateExtension(
   const startWorkspacePeers = (ctx: ExtensionContext): void => {
     const cwd = ctx.cwd;
     const fence = captureRootSessionFence();
+    const generation = ++workspacePeerGeneration;
+    const ownsWorkspacePeerGeneration = (): boolean =>
+      workspacePeerGeneration === generation && ownsRootSessionFence(fence);
     const sessionName = ctx.sessionManager?.getSessionName?.() ?? undefined;
     workspacePeerSessionName = sessionName;
     workspacePeerLifecycle = workspacePeerLifecycle
       .then(async () => {
         await stopWorkspacePeers();
-        if (!ownsRootSessionFence(fence)) return;
+        if (!ownsWorkspacePeerGeneration()) return;
         // Stable per-session ownerId across process restarts: response files
         // keep their mailbox key and in-flight receipts stay readable.
-        const ownerId = await resolveWorkspaceOwnerIdentity(cwd, {
+        const ownerClaim = await claimWorkspaceOwnerIdentity(cwd, {
           sessionKey: ctx.sessionManager?.getSessionFile?.(),
+          generation,
         });
-        if (!ownsRootSessionFence(fence)) return;
+        if (!ownsWorkspacePeerGeneration()) {
+          await ownerClaim.release().catch(() => undefined);
+          return;
+        }
         const publisher = createWorkspacePeerRuntime({
           cwd,
-          ownerId,
+          ownerClaim,
           getState: () => ({
             ...buildWorkspaceOwnerState(
               state,
@@ -2409,27 +3924,74 @@ export default function registerTeammateExtension(
               workspaceMainSessionActivityAt,
             ),
             ...(workspaceMainSessionProgress === undefined ? {} : { mainProgress: workspaceMainSessionProgress }),
+            ...(workspaceMainLastSettle === undefined ? {} : { mainLastSettle: workspaceMainLastSettle }),
           }),
         });
-        await publisher.start();
-        if (!ownsRootSessionFence(fence)) {
+        const runtimeActor = createWindowSupervisorRuntimeActor({
+          cwd,
+          workspaceId: publisher.identity.workspaceId,
+          ownerId: publisher.identity.ownerId,
+          ownerNonce: publisher.identity.ownerNonce,
+          generation,
+          capabilities: localRootSessionCapabilities(monitorInteractionModeActive),
+        });
+        try {
+          await runtimeActor.start();
+        } catch (error) {
           await publisher.stop().catch(() => undefined);
+          await runtimeActor.stop().catch(() => undefined);
+          throw error;
+        }
+        if (!ownsWorkspacePeerGeneration()) {
+          await publisher.stop().catch(() => undefined);
+          await runtimeActor.stop().catch(() => undefined);
           return;
         }
+        const unbindWorkspacePeerRuntime = (consumer?: WorkspacePeerCommandConsumer): void => {
+          let changed = false;
+          if (consumer && workspacePeerConsumer === consumer) {
+            workspacePeerConsumer = undefined;
+            changed = true;
+          }
+          if (workspacePeerPublisher === publisher) {
+            workspacePeerPublisher = undefined;
+            changed = true;
+          }
+          if (workspaceWindowRuntimeActor === runtimeActor) {
+            workspaceWindowRuntimeActor = undefined;
+            changed = true;
+          }
+          if (changed) refreshSessionEndpointDirectory();
+        };
         workspacePeerPublisher = publisher;
+        workspaceWindowRuntimeActor = runtimeActor;
         const registry = sessionHostRegistry;
         if (!registry) {
+          unbindWorkspacePeerRuntime();
           await publisher.stop().catch(() => undefined);
-          workspacePeerPublisher = undefined;
+          await runtimeActor.stop().catch(() => undefined);
           return;
         }
         const consumer = createWorkspacePeerCommandConsumer(publisher.identity, async (command) => {
           if (!ownsRootSessionFence(fence)) {
             return { status: "rejected", message: "destination session changed before command delivery" };
           }
+          if (!ownsWorkspacePeerGeneration()) {
+            return { status: "rejected", message: "destination session changed before command delivery" };
+          }
           const existing = registry.thread.get(command.commandId, "incoming");
           const replayReceipt = windowThreadReplayReceipt(existing);
           if (replayReceipt) return replayReceipt;
+          const effectiveMessageKind = normalizeSessionMessageKind(
+            command.messageKind,
+            command.source === "monitor",
+          ) ?? "message";
+          const commandProvenance = normalizeMessageProvenanceV1(command.provenance, {
+            from: command.fromSessionName ?? `owner-${command.fromOwnerId.slice(0, 8)}`,
+            messageId: command.commandId,
+            messageKind: effectiveMessageKind,
+            deliveryMode: command.action,
+          });
           const incoming = {
             messageId: command.commandId,
             workspaceId: command.workspaceId,
@@ -2437,9 +3999,11 @@ export default function registerTeammateExtension(
             peerOwnerNonce: command.fromOwnerNonce,
             direction: "incoming" as const,
             source: command.source ?? "system",
-            messageKind: command.messageKind ?? "message",
+            messageKind: effectiveMessageKind,
+            provenance: commandProvenance,
             traceId: command.traceId ?? command.commandId,
-            replyTo: `owner:${command.fromOwnerId}`,
+            replyTo: command.replyTo ?? `owner:${command.fromOwnerId}`,
+            ...(command.terminalResultRequested === undefined ? {} : { terminalResultRequested: command.terminalResultRequested }),
             ...(command.fromSessionName === undefined ? {} : { fromSessionName: command.fromSessionName }),
             ...(fence.sessionId === null ? {} : { targetSessionId: fence.sessionId }),
             targetCorrelationId: command.targetCorrelationId,
@@ -2453,6 +4017,27 @@ export default function registerTeammateExtension(
             updatedAt: command.createdAt,
           });
 
+          const terminalPublication = consumeWorkspaceTerminalCommand(command);
+          if (terminalPublication) {
+            const published = await terminalPublication;
+            registry.thread.record({
+              ...incoming,
+              status: published ? "injected" : "rejected",
+              updatedAt: Math.max(command.createdAt, Date.now()),
+            });
+            return published
+              ? {
+                  status: "accepted",
+                  message: "terminal result committed to canonical completion",
+                  effectiveAction: command.action,
+                  deliveryStage: "injected",
+                }
+              : {
+                  status: "rejected",
+                  message: "terminal result could not be committed to canonical completion",
+                };
+          }
+
           let result: {
             status: "accepted" | "rejected";
             message: string;
@@ -2463,11 +4048,12 @@ export default function registerTeammateExtension(
             const delivery = workspaceMainSessionDeliveryDecision(
               command.action,
               workspaceBackgroundJobs,
-              command.messageKind,
+              effectiveMessageKind,
             );
             const effectiveAction = delivery.action;
+            const effectiveProvenance = provenanceWithDeliveryMode(commandProvenance, effectiveAction);
             const deferredFor = delivery.deferred
-              ? command.messageKind === "status" ? "status-policy" : "foreground-bash-bg"
+              ? effectiveMessageKind === "status" ? "status-policy" : "foreground-bash-bg"
               : undefined;
             const delivered = safeSendMessage(pi, {
               customType: "teammate-message",
@@ -2477,7 +4063,7 @@ export default function registerTeammateExtension(
                 message: command.message,
                 effectiveAction,
                 source: command.source,
-                messageKind: command.messageKind,
+                messageKind: effectiveMessageKind,
                 traceId: command.traceId,
                 replyTo: command.replyTo,
                 fromSessionName: command.fromSessionName,
@@ -2489,11 +4075,12 @@ export default function registerTeammateExtension(
                 fromOwnerId: command.fromOwnerId,
                 requestedMode: command.action,
                 mode: effectiveAction,
-                ...(command.messageKind === undefined ? {} : { messageKind: command.messageKind }),
+                ...(command.messageKind === undefined ? {} : { messageKind: effectiveMessageKind }),
+                provenance: effectiveProvenance,
                 ...(deferredFor ? { deferredFor } : {}),
               },
             }, {
-              triggerTurn: true,
+              triggerTurn: sessionMessageTriggersTurn(effectiveMessageKind),
               deliverAs: delivery.deliverAs,
             });
             result = delivered
@@ -2501,11 +4088,11 @@ export default function registerTeammateExtension(
                   status: "accepted",
                   message: effectiveAction === command.action
                     ? `${effectiveAction} accepted by main session`
-                    : command.messageKind === "status"
-                      ? "status queued as follow_up by message policy"
+                    : effectiveMessageKind === "status"
+                      ? "status stored as context by message policy"
                       : "steer deferred as follow_up while foreground bash_bg is active",
                   effectiveAction,
-                  deliveryStage: "queued",
+                  deliveryStage: effectiveMessageKind === "status" ? "injected" : "queued",
                 }
               : { status: "rejected", message: "main session rejected the message" };
             if (delivered && effectiveAction !== "steer" && foregroundToolRuns.size > 0) {
@@ -2528,7 +4115,7 @@ export default function registerTeammateExtension(
                 message: command.message,
                 effectiveAction: command.action,
                 source: command.source,
-                messageKind: command.messageKind,
+                messageKind: effectiveMessageKind,
                 traceId: command.traceId,
                 replyTo: command.replyTo,
                 fromSessionName: command.fromSessionName,
@@ -2538,8 +4125,19 @@ export default function registerTeammateExtension(
                 target.name ?? command.targetCorrelationId.slice(0, 8),
                 workspaceMessage,
                 command.action,
+                {
+                  messageKind: effectiveMessageKind,
+                  preparedDelivery: {
+                    body: workspaceMessage,
+                    from: command.fromSessionName ?? `owner-${command.fromOwnerId.slice(0, 8)}`,
+                    provenance: commandProvenance,
+                  },
+                },
               );
               if (!ownsRootSessionFence(fence)) {
+                return { status: "rejected", message: "destination session changed during command delivery" };
+              }
+              if (!ownsWorkspacePeerGeneration()) {
                 return { status: "rejected", message: "destination session changed during command delivery" };
               }
               const effectiveAction = delivered.mode === "steer" ? "steer" : "follow_up";
@@ -2556,6 +4154,9 @@ export default function registerTeammateExtension(
           if (!ownsRootSessionFence(fence)) {
             return { status: "rejected", message: "destination session changed before command acknowledgement" };
           }
+          if (!ownsWorkspacePeerGeneration()) {
+            return { status: "rejected", message: "destination session changed before command acknowledgement" };
+          }
           registry.thread.record({
             ...incoming,
             ...(result.effectiveAction === undefined ? {} : { effectiveMode: result.effectiveAction }),
@@ -2565,22 +4166,37 @@ export default function registerTeammateExtension(
           return result;
         });
         consumer.start();
-        if (!ownsRootSessionFence(fence)) {
+        workspacePeerConsumer = consumer;
+        try {
+          // Publish the owner only after its command consumer can acknowledge
+          // objectives; discovery is the admission signal for managed windows.
+          await publisher.start();
+        } catch (error) {
+          unbindWorkspacePeerRuntime(consumer);
           await consumer.stop().catch(() => undefined);
-          if (workspacePeerPublisher === publisher) workspacePeerPublisher = undefined;
           await publisher.stop().catch(() => undefined);
+          await runtimeActor.stop().catch(() => undefined);
+          throw error;
+        }
+        if (!ownsWorkspacePeerGeneration()) {
+          unbindWorkspacePeerRuntime(consumer);
+          await consumer.stop().catch(() => undefined);
+          await publisher.stop().catch(() => undefined);
+          await runtimeActor.stop().catch(() => undefined);
           return;
         }
-        workspacePeerConsumer = consumer;
+        // Events can arrive while the initial owner snapshot is being written.
+        // Publish the latest in-memory progress once the publisher is bound.
+        publisher.markDirty();
         await refreshWorkspacePeerOwners();
-        if (!ownsRootSessionFence(fence)) {
-          if (workspacePeerConsumer === consumer) workspacePeerConsumer = undefined;
-          if (workspacePeerPublisher === publisher) workspacePeerPublisher = undefined;
+        if (!ownsWorkspacePeerGeneration()) {
+          unbindWorkspacePeerRuntime(consumer);
           await consumer.stop().catch(() => undefined);
           await publisher.stop().catch(() => undefined);
+          await runtimeActor.stop().catch(() => undefined);
         }
       })
-      .catch((error) => console.error("[pi-maestro-teammate] workspace peer runtime failed:", error));
+      .catch((error) => logDiagnosticError("[pi-maestro-teammate] workspace peer runtime failed:", error));
   };
 
   const enqueueChildInteraction = (
@@ -2591,11 +4207,6 @@ export default function registerTeammateExtension(
   ): void => {
     interactionQueue.enqueue(event, reply, ctx, fallbackCorrelationId);
   };
-
-  let bindMonitorSessionDispatch: ((toolCallId: string, agent: ActiveAgent) => void) | undefined;
-  let authorizeMonitorSessionDispatch: ((toolCallId: string) => boolean) | undefined;
-  let ownsMonitorSessionAuthority: ((agent: ActiveAgent) => boolean) | undefined;
-  let publishMonitorSessionTurn: ((agent: ActiveAgent, result: SingleResult) => void) | undefined;
 
   // =========================================================================
   // Tool 1: teammate — dispatch
@@ -2626,9 +4237,9 @@ export default function registerTeammateExtension(
         details: { mode: "single", results: [] },
       });
       if (signal.aborted) return cancelledBeforeStart();
-      const dispatchGeneration = state.sessionGeneration ?? 0;
-      const ownsDispatchGeneration = (): boolean =>
-        (state.sessionGeneration ?? 0) === dispatchGeneration;
+      const dispatchFence = captureRootSessionFence();
+      const ownsDispatchGeneration = (): boolean => ownsRootSessionFence(dispatchFence);
+      const dispatchProjection = projectionForRootFence(dispatchFence);
 
       const baseCwd = (params.cwd ?? state.baseCwd) || ctx.cwd;
       await refreshModelRegistry(ctx);
@@ -2653,16 +4264,6 @@ export default function registerTeammateExtension(
       }
       const { isMultiTask } = normalization;
       const normalizedTasks = normalization.tasks;
-      const monitorSessionDispatch = !isMultiTask
-        && normalizedTasks[0]?.name === MONITOR_SESSION_NAME
-        && authorizeMonitorSessionDispatch?.(id) === true;
-      if (normalizedTasks.some((task) => task.name === MONITOR_SESSION_NAME) && !monitorSessionDispatch) {
-        return {
-          content: [{ type: "text", text: `Task name "${MONITOR_SESSION_NAME}" is reserved for the host-owned Monitor evaluator.` }],
-          isError: true,
-          details: { mode: isMultiTask ? inferGraphMode(normalizedTasks) : "single", results: [] },
-        };
-      }
 
       // Ask-before-dispatch (configurable in /teammate-models · Ctrl+A): when
       // enabled, the root tool call pauses for the user to confirm or pick the
@@ -2675,7 +4276,7 @@ export default function registerTeammateExtension(
       } catch {
         askBeforeDispatch = false;
       }
-      if (askBeforeDispatch && ctx.hasUI && typeof ctx.ui?.custom === "function") {
+      if (askBeforeDispatch && supportsCustomOverlay(ctx)) {
         const remoteLocations = (() => {
           try {
             const config = loadRemoteConfigState(baseCwd);
@@ -2819,10 +4420,31 @@ export default function registerTeammateExtension(
         });
       }
 
+      const PROGRESS_OUTPUT_TAIL_LINES = 6;
+      const PROGRESS_OUTPUT_TAIL_LINE_BYTES = 240;
       const progressSnapshot = (): AgentProgressSnapshot[] =>
-        [...progressState.values()].sort((a, b) => a.taskIndex - b.taskIndex);
+        [...progressState.values()].sort((a, b) => a.taskIndex - b.taskIndex)
+          .map((entry) => {
+            // Rolling output tail for RPC-mode hosts, which cannot reach the
+            // in-process read model — bounded so every flush stays small.
+            const run = state.activeRuns.get(entry.correlationId);
+            const tail = run?.outputLog.slice(-PROGRESS_OUTPUT_TAIL_LINES);
+            return tail?.length
+              ? { ...entry, outputTail: tail.map((line) => truncateUtf8Tail(line, PROGRESS_OUTPUT_TAIL_LINE_BYTES)) }
+              : entry;
+          });
 
       const correlationId = randomUUID();
+      const initialTaskProvenanceByCorrelationId = new Map<string, MessageProvenanceV1>();
+      for (const childId of isMultiTask ? taskCorrelationIds : [correlationId]) {
+        initialTaskProvenanceByCorrelationId.set(childId, createVerifiedProvenance({
+          messageId: `${childId}:initial`,
+          source: "initial-task",
+          messageKind: "task",
+          deliveryMode: "prompt",
+          sender: { kind: "root-agent", ownerId: currentRootOwnerId(), label: "main" },
+        }));
+      }
 
       const abortController = new AbortController();
       const taskAbortControllers = isMultiTask
@@ -2877,6 +4499,10 @@ export default function registerTeammateExtension(
         }
       }
 
+      if (signal.aborted || !ownsDispatchGeneration()) {
+        return cancelledBeforeStart();
+      }
+
       let detached = false;
       if (params.background === false) {
         foregroundToolRuns.add(correlationId);
@@ -2888,11 +4514,13 @@ export default function registerTeammateExtension(
       const activeAgent: ActiveAgent = {
         agent: agentLabel,
         name: isMultiTask ? undefined : singleTask.name,
+        ...(isMultiTask ? {} : { task: singleTask.prompt }),
         correlationId,
         startedAt: Date.now(),
         abortController,
         ...(isMultiTask ? { graphAbortController: abortController } : {}),
         ownsChildProcess: !isMultiTask,
+        ...(isMultiTask ? {} : { initialMessageProvenance: initialTaskProvenanceByCorrelationId.get(correlationId) }),
         inbox: [],
         outputLog: [],
         lastActivityAt: Date.now(),
@@ -2918,6 +4546,7 @@ export default function registerTeammateExtension(
           : { cwd: resolvedRunLocation(singleTask.cwd ?? params.cwd, state.baseCwd || ctx.cwd) }),
       };
       state.activeRuns.set(correlationId, activeAgent);
+      refreshAgentRuntimeProjection(activeAgent);
 
       // Background/detached dispatches promise a teammate-complete notification
       // on settle; mark them so a stall (which is not a terminal state and
@@ -2963,11 +4592,13 @@ export default function registerTeammateExtension(
           const childAgent: ActiveAgent = {
             agent: task.agent,
             name: task.name,
+            task: task.prompt,
             correlationId: childId,
             startedAt: Date.now(),
             abortController: taskAbortControllers[index],
             graphAbortController: abortController,
             ownsChildProcess: true,
+            initialMessageProvenance: initialTaskProvenanceByCorrelationId.get(childId),
             inbox: [],
             outputLog: [],
             lastActivityAt: Date.now(),
@@ -2990,6 +4621,7 @@ export default function registerTeammateExtension(
             ...(task.todos ? { todos: [...task.todos] } : {}),
           };
           state.activeRuns.set(childId, childAgent);
+          refreshAgentRuntimeProjection(childAgent);
           if (task.name) bindAgentName(state, task.name, childId);
         });
         // Register the whole graph before emitting any started event: a
@@ -2998,18 +4630,14 @@ export default function registerTeammateExtension(
         // the active-agent budget against a partial tally (P4).
         normalizedTasks.forEach((task, index) => {
           const childAgent = state.activeRuns.get(taskCorrelationIds[index]);
-          if (childAgent) emitTeammateStarted(pi, childAgent);
+          if (childAgent) emitCurrentTeammateStarted(childAgent);
         });
       }
 
       if (!isMultiTask && singleTask.name) {
         bindAgentName(state, singleTask.name, correlationId);
       }
-      if (monitorSessionDispatch) {
-        bindMonitorSessionDispatch?.(id, activeAgent);
-      }
-
-      emitTeammateStarted(pi, activeAgent, { id });
+      emitCurrentTeammateStarted(activeAgent, { id });
 
       let dispatchLifecyclePending = false;
       let singlePublishedResult: SingleResult | undefined;
@@ -3019,7 +4647,13 @@ export default function registerTeammateExtension(
       let singleCompletionDelivered = false;
       const coldRestarting = new Set<string>();
       const publicationCountByCorrelation = new Map<string, number>();
+      const knownWarningsByCorrelation = new Map<string, Set<string>>();
+      const additionalNotificationByResult = new WeakMap<SingleResult, boolean>();
       const additionalCompletionSeeds = new Map<string, CompletionDispatchSeed>();
+      const publishedResultsByCorrelation = new Map<string, {
+        result: SingleResult;
+        resourceAcknowledged: boolean;
+      }>();
       const isLogicallyWakeable = (result: SingleResult): boolean => {
         const target = state.activeRuns.get(result.correlationId);
         return result.wakeable !== false || Boolean(target?.restart && target.sessionFile);
@@ -3039,7 +4673,7 @@ export default function registerTeammateExtension(
             originCwd: result.originCwd ?? baseCwd,
             ...(result.name ? { name: result.name } : {}),
             agent: result.agent,
-            summary: displayMessageForResult(result).replace(/\s+/g, " ").trim().slice(0, 4_096),
+            summary: truncateUtf8Head(displayMessageForResult(result).replace(/\s+/g, " ").trim(), 4_096),
             outcome,
           };
         });
@@ -3062,56 +4696,109 @@ export default function registerTeammateExtension(
         results: readonly SingleResult[],
       ): Promise<boolean> => {
         if (!completionDurable || !completionSeed) return false;
-        await completionCoordinator.publishCompletion({
+        const publishResult = await completionCoordinator.publishCompletion({
           dispatchId: completionSeed.dispatchId,
           reservationId: completionSeed.reservationId,
           kind,
           outcome,
-          summary: summary.slice(0, 4_096),
+          summary: truncateUtf8Head(summary, 4_096),
           resources: durableResources(results),
           finalizedAt: Date.now(),
         });
-        return true;
+        return publishResult.finalized;
+      };
+      const failureResult = (
+        task: NormalizedTask | undefined,
+        taskCorrelationId: string,
+        agent: string,
+        message: string,
+      ): SingleResult => ({
+        agent,
+        ...(task?.name ? { name: task.name } : {}),
+        task: task?.prompt ?? singleTask.prompt,
+        exitCode: 1,
+        messages: [{ role: "assistant", content: message }],
+        usage: {
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          cost: 0,
+          turns: 0,
+        },
+        model: task?.model ?? "",
+        correlationId: taskCorrelationId,
+        publicationId: randomUUID(),
+        originCwd: task?.cwd ?? baseCwd,
+        durationMs: Date.now() - activeAgent.startedAt,
+        wakeable: false,
+        terminalStatus: "failed",
+        completionDispatchId: completionSeed?.dispatchId,
+        completionReservationId: completionSeed?.reservationId,
+        completionOutcome: "failed",
+      });
+      const publishCanonicalFailureResult = async (result: SingleResult): Promise<void> => {
+        const publication = await emitTeammateResultPublished(pi, result, result.originCwd ?? baseCwd);
+        publishedResultsByCorrelation.set(result.correlationId, {
+          result,
+          resourceAcknowledged: publication.resourceAcknowledged,
+        });
+        if (!publication.resourceAcknowledged) {
+          throw publication.captureError ?? new Error(
+            `Canonical teammate result ${result.correlationId} was not durably acknowledged.`,
+          );
+        }
       };
       const publishDurableFailure = async (
         agent: string,
         error: unknown,
+        graphWide = false,
       ): Promise<boolean> => {
         if (!completionDurable || !completionSeed) return false;
         const message = error instanceof Error ? error.message : String(error);
-        const result: SingleResult = {
-          agent,
-          task: singleTask.prompt,
-          exitCode: 1,
-          messages: [{ role: "assistant", content: message }],
-          usage: {
-            inputTokens: 0,
-            outputTokens: 0,
-            cacheReadTokens: 0,
-            cacheWriteTokens: 0,
-            cost: 0,
-            turns: 0,
-          },
-          model: "",
-          correlationId,
-          publicationId: randomUUID(),
-          originCwd: baseCwd,
-          durationMs: Date.now() - activeAgent.startedAt,
-          wakeable: false,
-          terminalStatus: "failed",
-          completionDispatchId: completionSeed.dispatchId,
-          completionReservationId: completionSeed.reservationId,
-          completionOutcome: "failed",
-        };
-        await emitTeammateResultPublished(pi, result, baseCwd);
-        return publishDurableCompletion("failure", "failed", message, [result]);
+        let failureResults: SingleResult[];
+        if (!graphWide) {
+          const result = failureResult(undefined, correlationId, agent, message);
+          await publishCanonicalFailureResult(result);
+          failureResults = [result];
+        } else {
+          failureResults = [];
+          for (let index = 0; index < taskCorrelationIds.length; index += 1) {
+            const taskCorrelationId = taskCorrelationIds[index]!;
+            const existing = publishedResultsByCorrelation.get(taskCorrelationId);
+            if (existing?.resourceAcknowledged && existing.result.publicationId) {
+              failureResults.push(existing.result);
+              continue;
+            }
+            const task = normalizedTasks[index];
+            const result = failureResult(task, taskCorrelationId, task?.agent ?? agent, message);
+            await publishCanonicalFailureResult(result);
+            failureResults.push(result);
+          }
+        }
+        const summary = graphWide
+          ? `${message}\n${failureResults.map((result) => displayMessageForResult(result)).join("\n")}`
+          : message;
+        return publishDurableCompletion("failure", "failed", summary, failureResults);
       };
-      const notifyFailureWithFallback = (agent: string, error: unknown): void => {
-        void publishDurableFailure(agent, error).then((durable) => {
-          if (!durable) notifyBackgroundFailure(pi, id, agent, correlationId, error, state);
-        }).catch((durabilityError) => {
-          console.warn("[pi-maestro-teammate] durable failure publication failed; using direct delivery:", durabilityError);
-          notifyBackgroundFailure(pi, id, agent, correlationId, error, state);
+      const notifyFailureWithFallback = (agent: string, error: unknown, graphWide = false): void => {
+        void deliverDurableFailureWithFallback({
+          publishDurableFailure: () => publishDurableFailure(agent, error, graphWide),
+          ownsDispatchGeneration,
+          fallback: () => notifyBackgroundFailure(
+            pi,
+            id,
+            agent,
+            correlationId,
+            error,
+            state,
+            dispatchProjection,
+          ),
+          onDurabilityError: (durabilityError) => {
+            logDiagnosticWarn("[pi-maestro-teammate] durable failure publication failed; using direct delivery:", durabilityError);
+          },
+        }).catch((deliveryError) => {
+          logDiagnosticWarn("[pi-maestro-teammate] direct failure delivery failed:", deliveryError);
         });
       };
       const deliverSingleCompletion = (): void => {
@@ -3120,11 +4807,6 @@ export default function registerTeammateExtension(
           return;
         }
         if (singleCompletionDelivered) return;
-        if (activeAgent.name === MONITOR_SESSION_NAME) {
-          if (!singlePublishedResult && !singleTerminalResult) return;
-          singleCompletionDelivered = true;
-          return;
-        }
         // DEL-001: For background/detached tasks (notification requested), the
         // published result is the consumable boundary — deliver immediately
         // instead of gating on lifecycle settlement (agent_settled / close /
@@ -3148,6 +4830,7 @@ export default function registerTeammateExtension(
             isLogicallyWakeable(terminal),
             status === "terminated",
             toStructuredResults([terminal], baseCwd),
+            dispatchProjection,
           );
           // DEL-002: Use the published result for the notification content.
           // The terminal result may carry lifecycle diagnostics (e.g. "never
@@ -3155,6 +4838,7 @@ export default function registerTeammateExtension(
           // actual answer.
           const lastMessage = displayMessageForResult(singlePublishedResult ?? terminal);
           const fallbackDelivery = (): void => {
+            if (!ownsDispatchGeneration()) return;
             const delivered = safeSendMessage(
               pi,
               {
@@ -3179,7 +4863,7 @@ export default function registerTeammateExtension(
           ).then((durable) => {
             if (!durable) fallbackDelivery();
           }).catch((error) => {
-            console.warn("[pi-maestro-teammate] durable single completion failed; using direct delivery:", error);
+            logDiagnosticWarn("[pi-maestro-teammate] durable single completion failed; using direct delivery:", error);
             fallbackDelivery();
           });
         } else {
@@ -3196,6 +4880,7 @@ export default function registerTeammateExtension(
             isLogicallyWakeable(singleTerminalResult),
             singleTerminalStatus === "terminated",
             toStructuredResults([singleTerminalResult], baseCwd),
+            dispatchProjection,
           );
         }
       };
@@ -3251,9 +4936,11 @@ export default function registerTeammateExtension(
           graphPublication.wakeable,
           terminalStatus === "terminated",
           toStructuredResults(graphPublication.results, baseCwd),
+          dispatchProjection,
         );
         if (graphCompletionNotificationRequested) {
           const fallbackDelivery = (): void => {
+            if (!ownsDispatchGeneration()) return;
             const delivered = safeSendMessage(
               pi,
               {
@@ -3279,7 +4966,7 @@ export default function registerTeammateExtension(
           ).then((durable) => {
             if (!durable) fallbackDelivery();
           }).catch((error) => {
-            console.warn("[pi-maestro-teammate] durable graph completion failed; using direct delivery:", error);
+            logDiagnosticWarn("[pi-maestro-teammate] durable graph completion failed; using direct delivery:", error);
             fallbackDelivery();
           });
         }
@@ -3296,11 +4983,10 @@ export default function registerTeammateExtension(
       const publishAdditionalTurnCompletion = (
         result: SingleResult,
         terminalStatus: AgentTerminalStatus,
+        notifyModel: boolean,
       ): void => {
         if (!ownsDispatchGeneration() || coldRestarting.has(result.correlationId)) return;
         const target = state.activeRuns.get(result.correlationId);
-        if (target?.name === MONITOR_SESSION_NAME
-          || (result.correlationId === activeAgent.correlationId && activeAgent.name === MONITOR_SESSION_NAME)) return;
         const wakeable = isLogicallyWakeable(result);
         emitComplete(
           pi,
@@ -3312,9 +4998,12 @@ export default function registerTeammateExtension(
           wakeable,
           terminalStatus === "terminated",
           toStructuredResults([result], baseCwd),
+          dispatchProjection,
         );
+        if (!notifyModel) return;
         const lastMessage = displayMessageForResult(result);
         const fallbackDelivery = (): void => {
+          if (!ownsDispatchGeneration()) return;
           if (!safeSendMessage(
             pi,
             {
@@ -3339,25 +5028,87 @@ export default function registerTeammateExtension(
           reservationId: additionalSeed.reservationId,
           kind: "additional",
           outcome: terminalStatus === "terminated" ? "terminated" : result.exitCode === 0 ? "completed" : "failed",
-          summary: lastMessage,
+          summary: truncateUtf8Head(lastMessage, 4_096),
           resources: durableResources([result]),
           finalizedAt: Date.now(),
-        }).catch((error) => {
-          console.warn("[pi-maestro-teammate] durable additional completion failed; using direct delivery:", error);
+        }).then((publishResult) => {
+          if (!ownsDispatchGeneration()) return;
+          if (!publishResult.finalized) fallbackDelivery();
+        }, (error) => {
+          if (!ownsDispatchGeneration()) return;
+          logDiagnosticWarn("[pi-maestro-teammate] durable additional completion failed before finalization; using direct delivery:", error);
           fallbackDelivery();
+        }).catch((error) => {
+          logDiagnosticWarn("[pi-maestro-teammate] post-finalize additional delivery handler failed; durable recovery retained:", error);
         });
       };
 
       const parentSessionFile = ctx.sessionManager?.getSessionFile?.() ?? undefined;
+      const forkRequested = normalizedTasks.some((task) => task.context === "fork");
+      let forkSnapshotPath: string | undefined;
+      let forkSnapshotDirectory: string | undefined;
+      let forkSnapshotCleaned = false;
+      const cleanupForkSnapshot = (): void => {
+        if (forkSnapshotCleaned) return;
+        forkSnapshotCleaned = true;
+        if (forkSnapshotDirectory) rmSync(forkSnapshotDirectory, { recursive: true, force: true });
+      };
+      const dispatchParentSessionFile = (): string | undefined => {
+        if (!forkRequested) return parentSessionFile;
+        if (forkSnapshotPath) return forkSnapshotPath;
+        if (!parentSessionFile) {
+          throw new Error("fork-snapshot-invalid (source-read-failed): parent session file is unavailable");
+        }
+        const snapshot = createForkSnapshot({
+          sourcePath: parentSessionFile,
+          spawningToolCallId: id,
+          destination: { kind: "temp" },
+        });
+        if (!snapshot.ok) {
+          throw new Error(
+            `${snapshot.diagnostic.kind} (${snapshot.diagnostic.code}): ${snapshot.diagnostic.message}`,
+          );
+        }
+        forkSnapshotPath = snapshot.snapshotPath;
+        forkSnapshotDirectory = snapshot.temporaryDirectory;
+        if (snapshot.injectedCompactionBoundary) {
+          logDiagnosticWarn(
+            "[pi-maestro-teammate] fork context truncated: injected a compaction boundary into the fork snapshot because the parent session history exceeded the fork compaction threshold; the child sees only recent retained context plus a summary instead of the full fork-parent history.",
+          );
+        }
+        return forkSnapshotPath;
+      };
       let progressFlushGate: ProgressFlushGate | undefined;
 
       const makeOptions = (): RunTeammateOptions => {
+        const turnFence = captureRootSessionFence();
+        const fabricRouteResolverBinding = getFabricRouteResolverProviderBinding();
+        const turnTarget = state.activeRuns.get(correlationId) ?? activeAgent;
+        const initialTurnContext: AgentTurnTriggerContextV1 | undefined = isSingle
+          ? {
+              version: AGENT_TURN_VERSION,
+              turnId: randomUUID(),
+              correlationId: turnTarget.correlationId,
+              runtimeGeneration: turnTarget.runtimeGeneration ?? 0,
+              promptSeq: turnTarget.promptSeq ?? 1,
+              trigger: normalizeMessageProvenanceV1(turnTarget.initialMessageProvenance),
+            }
+          : undefined;
         const options: RunTeammateOptions = {
           baseCwd: state.baseCwd || ctx.cwd,
+          // Dispatch-level steering-queue drain mode override; omitted keeps the
+          // child's inherited Pi settings (default one-at-a-time).
+          ...(params.steeringMode ? { steeringMode: params.steeringMode } : {}),
           // Lazy: taking the Monitor term throws when there is none, and a
           // purely local dispatch must not pay for that. Only loading a remote
           // registration reaches this.
           remoteManagerOf: () => ensureRemoteMonitorBinding().port.port,
+          // Lazy for the same reason: only loading a Fabric registration reaches
+          // this, and a dispatch with no Fabric wiring must refuse a placed task
+          // by name rather than run it here.
+          ...(fabricRouteResolverBinding === undefined
+            ? {}
+            : { fabricRouteResolverOf: fabricRouteResolverBinding }),
           modelCapabilities: dispatchModelCatalog.models,
           ...(dispatchModelRegistryAuthority === undefined
             ? {}
@@ -3369,12 +5120,12 @@ export default function registerTeammateExtension(
           maxDispatchDepth: childMaxDispatchDepth,
           signal: abortController.signal,
           runtimeGeneration: activeAgent.runtimeGeneration,
+          initialMessageProvenance: activeAgent.initialMessageProvenance,
+          initialMessageProvenanceOf: (childId) => state.activeRuns.get(childId)?.initialMessageProvenance,
+          ...(initialTurnContext ? { initialTurnContext } : {}),
+          recordTurnEvent: (event) => recordAgentTurnEvent(event, turnFence),
           ...(isMultiTask ? { taskSignals: taskAbortControllers.map((controller) => controller.signal) } : {}),
-          parentSessionFile,
-          ...(monitorSessionDispatch ? {
-            sessionDir: join(state.baseCwd || ctx.cwd, MONITOR_SESSION_RELATIVE_DIR, correlationId),
-            childEnvironment: { [MONITOR_SESSION_ENV_VAR]: "1" },
-          } : {}),
+          parentSessionFile: dispatchParentSessionFile(),
           initialLeaseToken: (childId: string) => {
           const target = state.activeRuns.get(childId) ?? activeAgent;
           return target.lease ? leaseToken(target.lease) : undefined;
@@ -3437,14 +5188,37 @@ export default function registerTeammateExtension(
           onReclamationOutcome: (childId, outcome) => {
             recordChildReclamationOutcome(state, childId, outcome);
           },
-          onResultPublished: activeAgent.name === MONITOR_SESSION_NAME
-            ? undefined
-            : async (result, originCwd) => {
+          onResultPublished: async (result, originCwd) => {
                 const publicationCount = (publicationCountByCorrelation.get(result.correlationId) ?? 0) + 1;
                 publicationCountByCorrelation.set(result.correlationId, publicationCount);
-                let resultCompletionSeed = publicationCount === 1 ? completionSeed : undefined;
-                let resultCompletionDurable = publicationCount === 1 ? completionDurable : false;
-                if (publicationCount > 1 && completionSeed && result.publicationId) {
+                const knownWarnings = knownWarningsByCorrelation.get(result.correlationId) ?? new Set<string>();
+                knownWarningsByCorrelation.set(result.correlationId, knownWarnings);
+                const notifyAdditional = publicationCount === 1
+                  ? true
+                  : shouldPublishAdditionalTurn(result, knownWarnings);
+                if (publicationCount === 1) {
+                  for (const warning of result.warnings ?? []) {
+                    const normalized = warning.trim();
+                    if (normalized) knownWarnings.add(normalized);
+                  }
+                }
+                additionalNotificationByResult.set(result, notifyAdditional);
+                const previousPublication = publishedResultsByCorrelation.get(result.correlationId);
+                const retriesMainPublication = publicationCount > 1
+                  && completionDurable
+                  && completionSeed !== undefined
+                  && previousPublication?.resourceAcknowledged === false;
+                let resultCompletionSeed = publicationCount === 1 || retriesMainPublication
+                  ? completionSeed
+                  : undefined;
+                let resultCompletionDurable = publicationCount === 1 || retriesMainPublication
+                  ? completionDurable
+                  : false;
+                if (publicationCount > 1
+                  && !retriesMainPublication
+                  && notifyAdditional
+                  && completionSeed
+                  && result.publicationId) {
                   const additionalSeed: CompletionDispatchSeed = {
                     ...completionSeed,
                     dispatchId: result.publicationId,
@@ -3473,7 +5247,18 @@ export default function registerTeammateExtension(
                     ? "terminated"
                     : result.exitCode === 0 ? "completed" : "failed";
                 }
-                return emitTeammateResultPublished(pi, result, originCwd);
+                const publication = await emitTeammateResultPublished(pi, result, originCwd);
+                const isMainPublication = resultCompletionSeed?.dispatchId === completionSeed?.dispatchId;
+                if (!previousPublication || (!previousPublication.resourceAcknowledged && isMainPublication)) {
+                  publishedResultsByCorrelation.set(result.correlationId, {
+                    result,
+                    resourceAcknowledged: publication.resourceAcknowledged,
+                  });
+                }
+                // A durable dispatch must fail closed when canonical capture is
+                // rejected. Observer errors are already separated by the
+                // publication API and never reach this branch as a rejection.
+                return resultCompletionDurable ? publication : undefined;
               },
           onTurnComplete: (result: SingleResult, terminalStatus?: AgentTerminalStatus) => {
             const canonicalStatus = terminalStatusForResult(result, terminalStatus);
@@ -3482,9 +5267,6 @@ export default function registerTeammateExtension(
             target.resolvedModel = target.resolvedModel ?? displayResolvedModel(result);
             if (result.attemptedModels) target.attemptedModels = [...result.attemptedModels];
             setAgentStructuredOutput(target, result.structuredOutput);
-            if (!isMultiTask && target.name === MONITOR_SESSION_NAME) {
-              publishMonitorSessionTurn?.(target, result);
-            }
             const lastMessage = displayMessageForResult(result);
             const settle = isMultiTask ? settleGraphTaskAgent : settleAgent;
             settle(
@@ -3507,7 +5289,15 @@ export default function registerTeammateExtension(
               singleTerminalStatus = canonicalStatus;
               deliverSingleCompletion();
             }
-            if (repeatedTurn) publishAdditionalTurnCompletion(result, canonicalStatus);
+            if (repeatedTurn) publishAdditionalTurnCompletion(
+              result,
+              canonicalStatus,
+              additionalNotificationByResult.get(result)
+                ?? shouldPublishAdditionalTurn(
+                  result,
+                  knownWarningsByCorrelation.get(result.correlationId) ?? new Set<string>(),
+                ),
+            );
           },
           onProgress: (() => {
           const UPDATE_INTERVAL = 300; // ms — throttle TUI updates
@@ -3527,6 +5317,7 @@ export default function registerTeammateExtension(
           let latestPendingProgress: AgentProgress | undefined;
 
           const processProgress = (data: AgentProgress) => {
+            if (!ownsDispatchGeneration()) return;
             activeAgent.lastActivityAt = Date.now();
             const progressKey = data.taskIndex ?? 0;
             const existing = progressState.get(progressKey);
@@ -3601,6 +5392,11 @@ export default function registerTeammateExtension(
                 childAgent.status = nextStatus;
                 if (entry.status === "running") childAgent.retry = undefined;
               }
+            }
+            if (childAgent) {
+              refreshAgentRuntimeProjection(childAgent);
+              entry.runtime = childAgent.runtime;
+              entry.turn = childAgent.turn;
             }
 
             const shortId = entry.correlationId.slice(0, 8);
@@ -3689,16 +5485,19 @@ export default function registerTeammateExtension(
           };
 
           const publishProgress = (data: AgentProgress) => {
+            if (!ownsDispatchGeneration()) return;
             const progressKey = data.taskIndex ?? 0;
             const entry = progressState.get(progressKey);
             if (!entry) return;
             const currentProgress = progressSnapshot();
             activeAgent.progress = currentProgress;
             activeAgent.phase = aggregateAgentRunPhase(currentProgress) ?? activeAgent.phase;
+            refreshAgentRuntimeProjection(activeAgent);
 
             // Broadcast the complete graph snapshot so overlays can switch views reliably.
             pi.events.emit(TEAMMATE_MESSAGE_EVENT, {
               correlationId,
+              ...(dispatchProjection ? { projection: dispatchProjection } : {}),
               agent: data.agent,
               name: data.name,
               taskCorrelationId: entry.correlationId,
@@ -3710,6 +5509,8 @@ export default function registerTeammateExtension(
               recentTools: data.recentTools,
               lastMessage: data.lastMessage,
               lastActivityAt: data.lastActivityAt,
+              runtime: entry.runtime,
+              turn: entry.turn,
               progress: currentProgress,
             });
 
@@ -3730,13 +5531,19 @@ export default function registerTeammateExtension(
           };
 
           const flushGate = createProgressFlushGate(() => {
+            if (!ownsDispatchGeneration()) {
+              pendingByTask.clear();
+              latestPendingProgress = undefined;
+              return;
+            }
             const latest = latestPendingProgress;
             latestPendingProgress = undefined;
             flushProgressBatch(pendingByTask, latest, processProgress, publishProgress);
-          }, UPDATE_INTERVAL);
+          }, UPDATE_INTERVAL, ownsDispatchGeneration);
           progressFlushGate = flushGate;
 
           return (data: AgentProgress) => {
+            if (!ownsDispatchGeneration()) return;
             activeAgent.lastActivityAt = Date.now();
             const targetId = data.correlationId ?? taskCorrelationIds[data.taskIndex ?? 0] ?? correlationId;
             if (data.resultReadyAt !== undefined) {
@@ -3756,15 +5563,20 @@ export default function registerTeammateExtension(
           })(),
           onChildRequest: (event: Record<string, unknown>, reply: (msg: unknown) => void) => {
           if (!ownsDispatchGeneration()) {
-            reply({
-              type: "teammate_proxy_result",
-              requestId: event.requestId,
-              result: {
-                content: [{ type: "text", text: "Parent session generation changed; stale child request rejected." }],
-                isError: true,
-                details: { mode: "single", results: [] },
-              },
-            });
+            const error = new Error("Parent session generation changed; stale child request rejected.");
+            if (event.type === "teammate_interaction_request" || event.type === "teammate_rpc_ui_request") {
+              replyChildRequestFailure(event, reply, error);
+            } else {
+              reply({
+                type: "teammate_proxy_result",
+                requestId: event.requestId,
+                result: {
+                  content: [{ type: "text", text: error.message }],
+                  isError: true,
+                  details: { mode: "single", results: [] },
+                },
+              });
+            }
             return;
           }
           if (event.type === "teammate_interaction_request" || event.type === "teammate_rpc_ui_request") {
@@ -3772,17 +5584,14 @@ export default function registerTeammateExtension(
             return;
           }
           if (event.type === "teammate_proxy_cancel" && typeof event.requestId === "string") {
+            interactionQueue.cancelByRequest(
+              event.requestId,
+              "The requesting teammate cancelled this interaction.",
+            );
             cancelProxyDispatch(state, event.requestId);
             return;
           }
-          const proxyMonitorIdentityCurrent = (): boolean =>
-            ownsMonitorSessionAuthority?.(activeAgent) === true;
-          const proxyMonitorCapture = proxyMonitorIdentityCurrent()
-            ? captureMonitorCommunication()
-            : undefined;
-          const proxyCanCrossSession = (): boolean =>
-            proxyMonitorIdentityCurrent()
-            && ownsMonitorCommunication(proxyMonitorCapture);
+          const proxyCanCrossSession = (): boolean => false;
           void handleProxyRequest(
             pi,
             state,
@@ -3799,13 +5608,14 @@ export default function registerTeammateExtension(
                 ? (request) => activeMailboxHost.rollout.deliver(request).then((r) => ({ path: r.path, result: r.result }))
                 : undefined;
             })(),
-            async (target, message, mode) => {
+            async (target, message, mode, provenance) => {
               const monitorAuthority = proxyCanCrossSession();
               const delivered = await routeSessionMessage({
                 selector: target,
                 message,
                 mode,
                 source: monitorAuthority ? "monitor" : "system",
+                provenance,
                 signal: activeAgent.abortController.signal,
               });
               return delivered.delivered && (!monitorAuthority || proxyCanCrossSession());
@@ -3852,7 +5662,7 @@ export default function registerTeammateExtension(
         task: NormalizedTask,
         taskIndex?: number,
       ): void => {
-        target.restart = (message: string): boolean => {
+        target.restart = (message: string, provenance?: MessageProvenanceV1): boolean => {
           const checkpoint = target.sessionFile;
           if (
             target.restartPending
@@ -3864,6 +5674,8 @@ export default function registerTeammateExtension(
           const generation = (target.runtimeGeneration ?? 0) + 1;
           const controller = new AbortController();
           target.runtimeGeneration = generation;
+          target.promptSeq = (target.promptSeq ?? 0) + 1;
+          target.loopSeq = 0;
           target.abortController = controller;
           target.lease = createChildLease();
           target.status = "running";
@@ -3872,7 +5684,23 @@ export default function registerTeammateExtension(
           target.failedAt = undefined;
           target.resultReadyAt = undefined;
           target.lastActivityAt = Date.now();
+          target.initialMessageProvenance = normalizeMessageProvenanceV1(provenance, {
+            messageId: provenance?.messageId ?? randomUUID(),
+            messageKind: "message",
+            deliveryMode: "prompt",
+          });
           coldRestarting.add(target.correlationId);
+
+          let restartDeliverySettled = false;
+          let settleRestartDelivery!: (accepted: boolean) => void;
+          const restartDelivery = new Promise<boolean>((resolve) => {
+            settleRestartDelivery = (accepted) => {
+              if (restartDeliverySettled) return;
+              restartDeliverySettled = true;
+              resolve(accepted);
+            };
+          });
+          target.restartDelivery = restartDelivery;
 
           const ownsRuntime = (): boolean =>
             state.activeRuns.get(target.correlationId) === target
@@ -3884,11 +5712,21 @@ export default function registerTeammateExtension(
           options.signal = controller.signal;
           options.resumeSessionFile = checkpoint;
           options.runtimeGeneration = generation;
+          options.initialMessageProvenance = target.initialMessageProvenance;
+          options.initialTurnContext = {
+            version: AGENT_TURN_VERSION,
+            turnId: randomUUID(),
+            correlationId: target.correlationId,
+            runtimeGeneration: generation,
+            promptSeq: target.promptSeq ?? 1,
+            trigger: normalizeMessageProvenanceV1(target.initialMessageProvenance),
+          };
 
           const onChildSpawned = options.onChildSpawned;
           options.onChildSpawned = (stdin, sendControl, sessionDir, childId, callbackGeneration) => {
             if (!ownsRuntime()) return;
             onChildSpawned?.(stdin, sendControl, sessionDir, childId ?? target.correlationId, callbackGeneration);
+            settleRestartDelivery(true);
           };
           const onChildEvent = options.onChildEvent;
           options.onChildEvent = (event) => {
@@ -3922,10 +5760,6 @@ export default function registerTeammateExtension(
           let delivered = false;
           const deliverRestartCompletion = (): void => {
             if (delivered || !ownsRuntime() || !publishedResult || !terminalResult) return;
-            if (target.name === MONITOR_SESSION_NAME) {
-              delivered = true;
-              return;
-            }
             delivered = true;
             const status = terminalStatusForResult(terminalResult, terminalStatus);
             emitComplete(
@@ -3938,6 +5772,7 @@ export default function registerTeammateExtension(
               true,
               status === "terminated",
               toStructuredResults([terminalResult], baseCwd),
+              dispatchProjection,
             );
             const content = displayMessageForResult(terminalResult);
             if (!safeSendMessage(
@@ -3966,7 +5801,7 @@ export default function registerTeammateExtension(
             timeoutMs: task.timeoutMs,
             reply_to: params.reply_to,
           });
-          target.restartPending = runWithProgressFlushCleanup(
+          target.restartPending = trackAgentSettlement(state, runWithProgressFlushCleanup(
             () => runSingleTeammate(restartParams, options),
             progressFlushGate,
           ).then((result) => {
@@ -3983,7 +5818,9 @@ export default function registerTeammateExtension(
             target.outputLog.push(`[${new Date().toISOString().slice(11, 19)}] ! cold resume failed: ${text}`);
             trimAgentBuffers(target, true);
           }).finally(() => {
+            settleRestartDelivery(false);
             coldRestarting.delete(target.correlationId);
+            if (target.restartDelivery === restartDelivery) target.restartDelivery = undefined;
             if (!ownsRuntime()) return;
             if (target.status === "failed" && existsSync(checkpoint)) {
               target.status = "sleeping";
@@ -3992,7 +5829,7 @@ export default function registerTeammateExtension(
               target.sleptAt = Date.now();
             }
             target.restartPending = undefined;
-          });
+          }));
           return true;
         };
       };
@@ -4009,10 +5846,10 @@ export default function registerTeammateExtension(
           const activeGraphMode = inferGraphMode(normalizedTasks);
           const executeGraph = async () => {
             const options = makeOptions();
-            const results = await runWithProgressFlushCleanup(
+            const results = await trackAgentSettlement(state, runWithProgressFlushCleanup(
               () => runGraph(normalizedTasks, params.concurrency ?? 4, options),
               progressFlushGate,
-            );
+            ).finally(cleanupForkSnapshot));
 
             const hasError = results.some(resultIsError);
             const totalDur = activeGraphMode === "chain"
@@ -4070,7 +5907,7 @@ export default function registerTeammateExtension(
               settleGraphTaskAgent(state, taskId, 1, message, false, "terminated");
             });
             settleGraphContainerAgent(state, correlationId, 1, message, false);
-            notifyFailureWithFallback(activeGraphMode, error);
+            notifyFailureWithFallback(activeGraphMode, error, true);
           };
 
           const completeGraphInBackground = (
@@ -4155,6 +5992,9 @@ export default function registerTeammateExtension(
             // Manual and timed detach share the same background completion path.
             await requireDurableNotification("graph");
             detached = true;
+            // Stop forwarding the caller tool-call signal abort into the graph
+            // run so background model candidates survive the tool-call teardown.
+            signal.removeEventListener("abort", abortForward);
             completeGraphInBackground(graphPromise);
             const detachText = race.reason === "timeout"
               ? `${normalizedTasks.length} tasks (${activeGraphMode}) moved to background after ${waitMs}ms.`
@@ -4200,10 +6040,10 @@ export default function registerTeammateExtension(
               : null;
             deadline = createForegroundDeadline(waitMs);
             const options = makeOptions();
-            runPromise = runWithProgressFlushCleanup(
+            runPromise = trackAgentSettlement(state, runWithProgressFlushCleanup(
               () => runSingleTeammate(singleRunParams, options),
               progressFlushGate,
-            );
+            ).finally(cleanupForkSnapshot));
             race = await Promise.race([
               runPromise.then((result) => ({ done: true as const, result, reason: undefined })),
               detachPromise.then((reason) => ({ done: false as const, result: null, reason })),
@@ -4241,6 +6081,12 @@ export default function registerTeammateExtension(
           await requireDurableNotification("single");
           markStallNotification();
           detached = true;
+          // Detaching hands the run to background. The caller's tool-call signal
+          // is about to be torn down when this tool call returns; stop forwarding
+          // its abort into the run so a still-in-flight model candidate in the
+          // background run is not cancelled (which would settle as `unknown` /
+          // externalReplayRisk and freeze the result behind the replay fence).
+          signal.removeEventListener("abort", abortForward);
           runPromise.then((result) => {
             if (!ownsDispatchGeneration()) return;
             publishSingleResult(result, true);
@@ -4272,10 +6118,10 @@ export default function registerTeammateExtension(
         await requireDurableNotification("single");
         markStallNotification();
         const options = makeOptions();
-        const bgPromise = runWithProgressFlushCleanup(
+        const bgPromise = trackAgentSettlement(state, runWithProgressFlushCleanup(
           () => runSingleTeammate(singleRunParams, options),
           progressFlushGate,
-        );
+        ).finally(cleanupForkSnapshot));
 
         bgPromise.then((result) => {
           if (!ownsDispatchGeneration()) return;
@@ -4304,7 +6150,7 @@ export default function registerTeammateExtension(
         foregroundUpdateOpen = false;
         if (completionDurable && completionSeed && !completionNotificationRequired) {
           await completionCoordinator.abandon(completionSeed, "dispatch ended without a notification requirement").catch((error) => {
-            console.warn("[pi-maestro-teammate] completion dispatch cleanup failed:", error);
+            logDiagnosticWarn("[pi-maestro-teammate] completion dispatch cleanup failed:", error);
           });
         }
         if (params.background === false && !detached) {
@@ -4313,7 +6159,7 @@ export default function registerTeammateExtension(
             killAgent(state, correlationId, undefined, "failed");
           }
         }
-        if (foregroundToolRuns.delete(correlationId)) updateAgentWidget();
+        if (foregroundToolRuns.delete(correlationId)) scheduleAgentWidgetUpdate();
         signal.removeEventListener("abort", abortForward);
       }
     },
@@ -4331,7 +6177,10 @@ export default function registerTeammateExtension(
   // Tool 2: teammate-send — send message to named agent
   // =========================================================================
 
-  const sendTool: ToolDefinition<typeof TeammateSendParams, { delivered: boolean }> = {
+  const sendTool: ToolDefinition<
+    typeof TeammateSendParams,
+    { delivered: boolean; provenance?: MessageProvenanceV1 }
+  > = {
     name: "teammate-send",
     label: "Teammate Send",
     renderShell: "self",
@@ -4345,9 +6194,10 @@ export default function registerTeammateExtension(
       id: string,
       params: { to: string; message?: string; mode?: RpcMessageMode; kind?: SessionMessageKind },
       signal: AbortSignal,
-    ): Promise<TeammateToolResult<{ delivered: boolean }>> {
-      const requestedMode = params.mode ?? "follow_up";
-      const messageKind = params.kind ?? "coordination";
+    ): Promise<TeammateToolResult<{ delivered: boolean; provenance?: MessageProvenanceV1 }>> {
+      const requestedMode = params.mode ?? "steer";
+      const requestedMessageKind = params.kind ?? "coordination";
+      const messageKind = normalizeSessionMessageKind(requestedMessageKind) ?? "coordination";
       const message = params.message ?? "";
       if (!message && requestedMode !== "abort") {
         return {
@@ -4357,13 +6207,21 @@ export default function registerTeammateExtension(
         };
       }
 
-      const mode = requestedMode === "steer" || requestedMode === "abort" ? requestedMode : "follow_up";
-      const cid = resolveAgentCorrelationId(state, params.to);
+      const mode = requestedMode === "steer" || requestedMode === "abort" || requestedMode === "interrupt" ? requestedMode : "follow_up";
+      const localRootTarget = params.to === "root" || params.to === "@root";
+      const cid = localRootTarget ? undefined : resolveAgentCorrelationId(state, params.to);
       const monitorCapture = cid ? undefined : captureMonitorCommunication();
       if (!cid && params.to.startsWith("remote:")) {
         if (mode === "abort") {
           return {
             content: [{ type: "text", text: "Cross-target teammate-send does not support abort for remote workers; use remote-worker close." }],
+            isError: true,
+            details: { delivered: false },
+          };
+        }
+        if (mode === "interrupt") {
+          return {
+            content: [{ type: "text", text: "Cross-target teammate-send does not support interrupt for remote workers; use steer (queued) or remote-worker close." }],
             isError: true,
             details: { delivered: false },
           };
@@ -4376,9 +6234,13 @@ export default function registerTeammateExtension(
             details: { delivered: false },
           };
         }
-        const routedMode = messageKind === "status" ? "follow_up" : mode;
+        // Remote workers reached this point only after abort/interrupt were
+        // rejected above, so the effective mode is a remote-compatible steer or
+        // follow_up. Narrowing here keeps the remote history mode honest.
+        const remoteMode: RemoteHistoryMode = mode === "steer" ? "steer" : "follow_up";
+        const routedMode = messageKind === "status" ? "follow_up" : remoteMode;
         try {
-          const receipt = await binding.session.send(params.to, routedMode, message, messageKind, id, mode);
+          const receipt = await binding.session.send(params.to, routedMode, message, messageKind, id, remoteMode);
           if (!ownsMonitorCommunication(monitorCapture)) {
             return {
               content: [{ type: "text", text: "Monitor mode ended during remote message delivery; the stale receipt was not published." }],
@@ -4423,7 +6285,7 @@ export default function registerTeammateExtension(
       const agent = cid ? state.activeRuns.get(cid) : undefined;
       if (agent && !LIVE_AGENT_STATUSES.has(agent.status)) {
         return {
-          content: [{ type: "text", text: `Agent "${params.to}" is already ${agent.status} and cannot receive commands.` }],
+          content: [{ type: "text", text: formatNoRestorableRuntimeError(params.to, agent.status) }],
           isError: true,
           details: { delivered: false },
         };
@@ -4435,6 +6297,15 @@ export default function registerTeammateExtension(
       // discovered in Monitor mode or carried by an incoming workspace
       // message (the reply path for non-Monitor windows).
       const monitorAuthority = !cid && ownsMonitorCommunication(monitorCapture);
+      const provenance = createVerifiedProvenance({
+        messageId: id,
+        source: monitorAuthority ? "monitor" : "session-router",
+        messageKind,
+        deliveryMode: routedMode,
+        sender: monitorAuthority
+          ? { kind: "system", ownerId: currentRootOwnerId(), label: "monitor" }
+          : { kind: "root-agent", ownerId: currentRootOwnerId(), label: "main" },
+      });
       const delivery = await routeSessionMessage({
         selector: params.to,
         targetCorrelationId: cid,
@@ -4442,6 +6313,7 @@ export default function registerTeammateExtension(
         mode: routedMode,
         source: monitorAuthority ? "monitor" : "system",
         messageKind,
+        provenance,
         ...(!cid && monitorCapture ? { authorize: () => ownsMonitorCommunication(monitorCapture) } : {}),
         signal,
       });
@@ -4463,13 +6335,23 @@ export default function registerTeammateExtension(
         return {
           content: [{ type: "text", text: error ?? `Failed to send message to "${params.to}".` }],
           isError: true,
-          details: { delivered: false },
+          details: { delivered: false, provenance },
         };
       }
 
       if (!cid) {
         const deliveryStage = delivery.receipt?.deliveryStage ?? "queued";
         const effectiveMode = delivery.receipt?.effectiveMode ?? mode;
+        if (delivery.transport === "local-root") {
+          const disposition = delivery.receipt?.contextDeferred
+            ? "stored as context without starting a root turn"
+            : deliveryStage;
+          return {
+            content: [{ type: "text", text: `Message ${disposition} for the root session (kind ${messageKind}, requested ${mode}, effective ${effectiveMode}).` }],
+            isError: false,
+            details: { delivered: true, provenance },
+          };
+        }
         const queuedHint = deliveryStage === "queued"
           ? " The message is queued and may not yet be consumed; do not resend it. The peer's reply will be injected after this turn ends; end the turn to receive it."
           : "";
@@ -4479,7 +6361,7 @@ export default function registerTeammateExtension(
             text: `Message ${deliveryStage} for workspace target "${params.to}" (kind ${messageKind}, requested ${mode}, effective ${effectiveMode}).${queuedHint}`,
           }],
           isError: false,
-          details: { delivered: true },
+          details: { delivered: true, provenance },
         };
       }
       if (mode === "abort") {
@@ -4490,32 +6372,30 @@ export default function registerTeammateExtension(
             text: `Agent "${params.to}" aborted; terminated ${terminatedCount} agent${terminatedCount === 1 ? "" : "s"} in its subtree.`,
           }],
           isError: false,
-          details: { delivered: true },
+          details: { delivered: true, provenance },
         };
       }
 
-      const modeLabel = delivery.receipt?.wasSleeping
-        ? "woken up + prompt"
-        : delivery.receipt?.mode === "steer" ? "active turn cancelled + prompt injected" : "queued until AgentSession would otherwise stop (tool return is not a delivery boundary)";
+      const modeLabel = delivery.receipt?.contextDeferred
+        ? "stored as context for the next substantive turn"
+        : delivery.receipt?.wasSleeping
+          ? "woken up + prompt"
+          : delivery.receipt?.mode === "interrupt" ? "active turn cancelled + prompt injected"
+          : delivery.receipt?.mode === "steer" ? "queued for turn-boundary injection (does not interrupt tool calls)"
+          : "queued until AgentSession would otherwise stop (tool return is not a delivery boundary)";
       return {
         content: [{ type: "text", text: `Message ${modeLabel} for "${params.to}".${delivery.receipt?.wasSleeping ? " Agent woken up." : ""}` }],
         isError: false,
-        details: { delivered: true },
+        details: { delivered: true, provenance },
       };
     },
 
     renderCall(args, theme, context) {
-      if (context.isPartial === false) return new Text("", 0, 0);
-      const mode = typeof args.mode === "string" ? args.mode : "follow_up";
-      return renderQuietTeammateAux("teammate-send", `@${String(args.to ?? "?")} · ${mode}`, "running", theme)
-        ?? auxToolCallFallback("teammate-send", theme);
+      return renderTeammateSendCall(args, theme, context);
     },
 
-    renderResult(result, options, theme) {
-      if (options.isPartial) return new Text("", 0, 0);
-      const failed = (result as { isError?: boolean }).isError === true || result.details?.delivered !== true;
-      return renderQuietTeammateAux("teammate-send", failed ? "delivery failed" : "delivered", failed ? "failure" : "success", theme)
-        ?? auxToolResultFallback(result, theme);
+    renderResult(result, options, theme, context) {
+      return renderTeammateSendResult(result, options, theme, context.args, context.isError);
     },
   };
 
@@ -4535,8 +6415,8 @@ export default function registerTeammateExtension(
 
     async execute(
       _id: string,
-      params: WindowInboxQuery & { view?: TeammateListView },
-      _signal: AbortSignal,
+      params: WindowInboxQuery & { view?: TeammateListView; scope?: "local" | "remote" | "all" },
+      signal: AbortSignal,
       _onUpdate: unknown,
       ctx: ExtensionContext,
     ): Promise<TeammateToolResult<{ agents: unknown[] }>> {
@@ -4586,17 +6466,56 @@ export default function registerTeammateExtension(
       }
       if (view === "windows") {
         if (!ownsMonitorCommunication(monitorCapture)) return monitorOnly();
-        await workspacePeerLifecycle;
-        await refreshWorkspacePeerOwners();
-        if (!ownsMonitorCommunication(monitorCapture)) return monitorOnly();
-        const entries = workspacePeerWindowListings().map((window) => ({
-          kind: "window" as const,
-          ...window,
-        }));
-        const text = formatWorkspacePeerWindowListings(entries);
+        const scope = params.scope ?? "local";
+        const localEntries: Array<{ kind: "window" } & WorkspacePeerWindowListing> = [];
+        if (scope !== "remote") {
+          await workspacePeerLifecycle;
+          await refreshWorkspacePeerOwners();
+          if (!ownsMonitorCommunication(monitorCapture)) return monitorOnly();
+          localEntries.push(...workspacePeerWindowListings().map((window) => ({
+            kind: "window" as const,
+            ...window,
+          })));
+        }
+        if (scope === "local") {
+          const entries = localEntries;
+          const text = formatWorkspacePeerWindowListings(entries);
+          return {
+            content: [{ type: "text", text }],
+            isError: false,
+            details: { agents: entries },
+          };
+        }
+        let remoteEntries: Array<{ kind: "ssh-window" } & RemoteWindowMonitorListing> = [];
+        let remoteDiagnostics: Array<{ workspaceRef: string; code: string; message: string }> = [];
+        try {
+          const binding = ensureRemoteMonitorBinding();
+          const listed = await binding.windows.list(signal);
+          if (!currentRemoteMonitorBinding(binding) || !ownsMonitorCommunication(monitorCapture)) return monitorOnly();
+          remoteEntries = listed.windows.map((window) => ({ kind: "ssh-window" as const, ...window }));
+          remoteDiagnostics = listed.diagnostics.map((diagnostic) => ({ ...diagnostic }));
+          refreshSessionEndpointDirectory(true);
+        } catch (error) {
+          if (!ownsMonitorCommunication(monitorCapture)) return monitorOnly();
+          remoteDiagnostics = [{
+            workspaceRef: "configured",
+            code: "transport",
+            message: sanitizeRemoteMonitorError(error, "window discovery"),
+          }];
+        }
+        const entries = [...localEntries, ...remoteEntries];
+        const localText = localEntries.length > 0 ? formatWorkspacePeerWindowListings(localEntries) : "";
+        const remoteText = remoteEntries.map((window) =>
+          `${window.target} · ${window.status} · ${window.agentCount} agents · workspace ${window.workspaceRef} · cancel=false`
+        ).join("\n");
+        const diagnosticText = remoteDiagnostics.map((diagnostic) =>
+          `[${diagnostic.workspaceRef}] ${diagnostic.code}: ${diagnostic.message}`
+        ).join("\n");
+        const text = [localText, remoteText, diagnosticText].filter(Boolean).join("\n")
+          || "No available compatible remote Pi windows.";
         return {
           content: [{ type: "text", text }],
-          isError: false,
+          ...(scope === "remote" && remoteEntries.length === 0 && remoteDiagnostics.length > 0 ? { isError: true } : { isError: false }),
           details: { agents: entries },
         };
       }
@@ -4669,8 +6588,8 @@ export default function registerTeammateExtension(
       return renderTeammateListCall(args, theme, context);
     },
 
-    renderResult(result, options, theme) {
-      return renderTeammateListResult(result, options, theme);
+    renderResult(result, options, theme, context) {
+      return renderTeammateListResult(result, options, theme, context.args, context.isError);
     },
   };
 
@@ -4688,8 +6607,8 @@ export default function registerTeammateExtension(
     renderCall(args, theme, context) {
       return renderTeammateListCall(args, theme, context);
     },
-    renderResult(result, options, theme) {
-      return renderTeammateListResult(result, options, theme);
+    renderResult(result, options, theme, context) {
+      return renderTeammateListResult(result, options, theme, context.args, context.isError);
     },
   };
 
@@ -4801,254 +6720,6 @@ export default function registerTeammateExtension(
   // Monitor — persistent observation mode (user-entered) + LLM query tools
   // ---------------------------------------------------------------------------
 
-  const monitorEngine = createEngineState();
-  let monitorController: MonitorController | undefined;
-  /** Effective monitor configuration (`.pi/settings.json` `monitor` + env). */
-  let monitorConfig: MonitorEngineConfig = { ...DEFAULT_MONITOR_CONFIG };
-  /** Ledger root — the real session cwd once known. */
-  let monitorLedgerRoot: string | undefined;
-  /** In-memory ledger read-model cache for status/doctor output. */
-  let monitorLedgerState: MonitorLedgerState | undefined;
-  let monitorLedgerWarnings: string[] = [];
-  /** In-flight ledger appends (flushed before binding exits release leases). */
-  const monitorLedgerWrites: Promise<unknown>[] = [];
-
-  const monitorSessionAgent = (): ActiveAgent | undefined => {
-    const correlationId = state.namedAgents.get(MONITOR_SESSION_NAME);
-    return correlationId ? state.activeRuns.get(correlationId) : undefined;
-  };
-
-  function monitorSessionStatus(): string {
-    const agent = monitorSessionAgent();
-    if (!agent) return monitorController?.running ? "starting" : "stopped";
-    return agent.status;
-  }
-
-  function recordMonitorLedger(record: MonitorLedgerRecord): void {
-    const root = monitorLedgerRoot ?? state.baseCwd;
-    if (!root || !monitorConfig.ledgerEnabled) return;
-    const write = appendMonitorLedgerRecord(root, record)
-      .then(() => { void refreshMonitorLedgerState(); })
-      .catch((error) => {
-        console.error("[pi-maestro-teammate] monitor ledger append failed:", error);
-      })
-      .finally(() => {
-        const index = monitorLedgerWrites.indexOf(write);
-        if (index >= 0) monitorLedgerWrites.splice(index, 1);
-      });
-    monitorLedgerWrites.push(write);
-  }
-
-  interface PendingMonitorTurn {
-    requestId: string;
-    invocation?: MonitorSessionInvocation;
-    invocationPromise: Promise<MonitorSessionInvocation>;
-    resolveInvocation: (invocation: MonitorSessionInvocation) => void;
-    rejectInvocation: (error: Error) => void;
-    resultPromise: Promise<MonitorSessionTurnResult>;
-    resolveResult: (result: MonitorSessionTurnResult) => void;
-    rejectResult: (error: Error) => void;
-  }
-
-  interface MonitorSessionAuthority {
-    correlationId: string;
-    runtimeGeneration: number;
-    rootFence: RootSessionFence;
-  }
-
-  const pendingMonitorTurns = new Map<string, PendingMonitorTurn>();
-  const monitorSessionAuthorities = new WeakMap<ActiveAgent, MonitorSessionAuthority>();
-
-  authorizeMonitorSessionDispatch = (toolCallId) => {
-    const pending = pendingMonitorTurns.get(toolCallId);
-    return pending !== undefined && pending.invocation === undefined;
-  };
-
-  ownsMonitorSessionAuthority = (agent) => {
-    const authority = monitorSessionAuthorities.get(agent);
-    return authority !== undefined
-      && authority.correlationId === agent.correlationId
-      && authority.runtimeGeneration === (agent.runtimeGeneration ?? 0)
-      && authority.rootFence.sessionId !== null
-      && ownsRootSessionFence(authority.rootFence)
-      && state.activeRuns.get(agent.correlationId) === agent
-      && [...pendingMonitorTurns.values()].some((pending) =>
-        pending.invocation?.correlationId === authority.correlationId
-        && pending.invocation.sessionIdentity === agent,
-      );
-  };
-
-  const createPendingMonitorTurn = (requestId: string): PendingMonitorTurn => {
-    let resolveInvocation!: (invocation: MonitorSessionInvocation) => void;
-    let rejectInvocation!: (error: Error) => void;
-    let resolveResult!: (result: MonitorSessionTurnResult) => void;
-    let rejectResult!: (error: Error) => void;
-    const pending: PendingMonitorTurn = {
-      requestId,
-      invocationPromise: new Promise((resolve, reject) => {
-        resolveInvocation = resolve;
-        rejectInvocation = reject;
-      }),
-      resolveInvocation: (invocation) => resolveInvocation(invocation),
-      rejectInvocation: (error) => rejectInvocation(error),
-      resultPromise: new Promise((resolve, reject) => {
-        resolveResult = resolve;
-        rejectResult = reject;
-      }),
-      resolveResult: (result) => resolveResult(result),
-      rejectResult: (error) => rejectResult(error),
-    };
-    void pending.invocationPromise.catch(() => undefined);
-    void pending.resultPromise.catch(() => undefined);
-    pendingMonitorTurns.set(requestId, pending);
-    return pending;
-  };
-
-  const rejectPendingMonitorTurn = (pending: PendingMonitorTurn, error: Error): void => {
-    pending.rejectInvocation(error);
-    pending.rejectResult(error);
-    if (pendingMonitorTurns.get(pending.requestId) === pending) pendingMonitorTurns.delete(pending.requestId);
-  };
-
-  bindMonitorSessionDispatch = (toolCallId, agent) => {
-    const pending = pendingMonitorTurns.get(toolCallId);
-    if (!pending || pending.invocation) return;
-    monitorSessionAuthorities.set(agent, {
-      correlationId: agent.correlationId,
-      runtimeGeneration: agent.runtimeGeneration ?? 0,
-      rootFence: captureRootSessionFence(),
-    });
-    const invocation: MonitorSessionInvocation = {
-      requestId: toolCallId,
-      correlationId: agent.correlationId,
-      promptSequence: agent.promptSeq ?? 1,
-      sessionIdentity: agent,
-    };
-    pending.invocation = invocation;
-    pending.resolveInvocation(invocation);
-  };
-
-  publishMonitorSessionTurn = (agent, result) => {
-    for (const pending of pendingMonitorTurns.values()) {
-      const invocation = pending.invocation;
-      if (!invocation
-        || invocation.sessionIdentity !== agent
-        || invocation.correlationId !== result.correlationId
-        || invocation.promptSequence !== (agent.promptSeq ?? invocation.promptSequence)) continue;
-      pending.resolveResult({
-        ...invocation,
-        structuredOutput: result.structuredOutput,
-        text: displayMessageForResult(result),
-      });
-      return;
-    }
-  };
-
-  const monitorSessionHost: MonitorSessionHost = {
-    async invoke(request, prompt, outputSchema, signal) {
-      if (pendingMonitorTurns.has(request.requestId)) {
-        throw new Error(`Monitor evaluation ${request.requestId} is already pending.`);
-      }
-      const pending = createPendingMonitorTurn(request.requestId);
-      const existing = monitorSessionAgent();
-      if (existing) {
-        if (existing.status !== "sleeping" && !existing.restart) {
-          rejectPendingMonitorTurn(pending, new Error("Monitor evaluator session is not wakeable."));
-          return pending.invocationPromise;
-        }
-        const delivery = await routeSessionMessage({
-          selector: existing.correlationId,
-          message: prompt,
-          mode: "follow_up",
-          source: "monitor",
-          signal,
-        });
-        if (!delivery.delivered) {
-          rejectPendingMonitorTurn(pending, new Error(delivery.error ?? "Monitor evaluator could not be resumed."));
-          return pending.invocationPromise;
-        }
-        const invocation: MonitorSessionInvocation = {
-          requestId: request.requestId,
-          correlationId: existing.correlationId,
-          promptSequence: existing.promptSeq ?? 1,
-          sessionIdentity: existing,
-        };
-        pending.invocation = invocation;
-        pending.resolveInvocation(invocation);
-        return invocation;
-      }
-
-      const ctx = widgetCtx;
-      if (!ctx) {
-        rejectPendingMonitorTurn(pending, new Error("Monitor evaluator requires an active extension session."));
-        return pending.invocationPromise;
-      }
-      void tool.execute(
-        request.requestId,
-        {
-          tasks: [{
-            agent: "general",
-            name: MONITOR_SESSION_NAME,
-            prompt,
-            context: "fresh",
-            outputSchema,
-          }],
-          background: true,
-          cwd: ctx.cwd,
-          maxNestingDepth: 0,
-        },
-        signal,
-        undefined,
-        ctx,
-      ).then(() => {
-        if (!pending.invocation && pendingMonitorTurns.get(request.requestId) === pending) {
-          rejectPendingMonitorTurn(pending, new Error("Monitor evaluator did not publish a session identity."));
-        }
-      }).catch((error) => {
-        rejectPendingMonitorTurn(pending, error instanceof Error ? error : new Error(String(error)));
-      });
-      return pending.invocationPromise;
-    },
-
-    async waitForResult(invocation, signal, isCurrent) {
-      const pending = pendingMonitorTurns.get(invocation.requestId);
-      if (!pending || pending.invocation !== invocation) throw new Error("Monitor evaluation invocation is no longer current.");
-      if (signal.aborted || !isCurrent()) throw new Error("Monitor evaluation was cancelled before result wait.");
-      let removeAbort: (() => void) | undefined;
-      const aborted = new Promise<never>((_resolve, reject) => {
-        const onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("Monitor evaluation was cancelled."));
-        signal.addEventListener("abort", onAbort, { once: true });
-        removeAbort = () => signal.removeEventListener("abort", onAbort);
-      });
-      try {
-        return await Promise.race([pending.resultPromise, aborted]);
-      } finally {
-        removeAbort?.();
-        if (pendingMonitorTurns.get(invocation.requestId) === pending) pendingMonitorTurns.delete(invocation.requestId);
-      }
-    },
-
-    async stop(signal) {
-      const agent = monitorSessionAgent();
-      if (agent && !signal.aborted) {
-        await routeSessionMessage({
-          selector: agent.correlationId,
-          message: "",
-          mode: "abort",
-          source: "monitor",
-          signal,
-        });
-      }
-      const error = new Error("Monitor evaluator stopped.");
-      for (const pending of [...pendingMonitorTurns.values()]) rejectPendingMonitorTurn(pending, error);
-    },
-  };
-
-  const monitorLeases = new MonitorLeaseAdapter({
-    getIdentity: () => workspacePeerPublisher?.identity,
-    getSessionName: () => workspacePeerSessionName,
-  });
-  const monitorEvaluator = new MonitorSessionEvaluator(monitorSessionHost);
   const monitorRegistry = sessionHostRegistry;
   if (!monitorRegistry) throw new Error("Session host registry must exist before Monitor initialization.");
 
@@ -5059,20 +6730,26 @@ export default function registerTeammateExtension(
     return binding.session.list();
   };
 
-  const syncMonitorInteractionStatus = (runtimeStatus?: string): void => {
+  const syncMonitorInteractionStatus = (): void => {
     if (!widgetCtx?.ui || typeof widgetCtx.ui.setStatus !== "function") return;
     const remoteCount = currentRemoteMonitorRuns().length;
     widgetCtx.ui.setStatus(
       MONITOR_STATUS_KEY,
       monitorInteractionModeActive
-        ? runtimeStatus ?? `MONITOR · ${monitorEngine.bindings.size} window${monitorEngine.bindings.size === 1 ? "" : "s"} · ${remoteCount} remote`
+        ? `MONITOR · root control · ${remoteCount} remote`
         : undefined,
     );
   };
 
   const enterMonitorInteractionMode = (): void => {
-    monitorToolExposure?.enter();
+    const wasActive = monitorInteractionModeActive;
     monitorInteractionModeActive = true;
+    try {
+      monitorToolExposure?.enter();
+    } catch (error) {
+      monitorInteractionModeActive = wasActive;
+      throw error;
+    }
     if (widgetCtx) refreshModelCatalog(widgetCtx);
     syncMonitorInteractionStatus();
   };
@@ -5082,7 +6759,7 @@ export default function registerTeammateExtension(
     monitorToolExposure?.exit();
     if (widgetCtx) refreshModelCatalog(widgetCtx);
     void shutdownRemoteMonitorBinding().catch((error) => {
-      console.error("[pi-maestro-teammate] remote Monitor generation shutdown failed:", sanitizeRemoteMonitorError(error, "shutdown"));
+      logDiagnosticError("[pi-maestro-teammate] remote Monitor generation shutdown failed:", sanitizeRemoteMonitorError(error, "shutdown"));
     });
     monitorRegistry.setViewMode("agents");
     syncMonitorInteractionStatus();
@@ -5140,115 +6817,16 @@ export default function registerTeammateExtension(
     disposer?.();
   };
 
-  const currentMonitorEndpoint = (endpoint: SessionEndpoint): boolean => {
-    const current = monitorRegistry.directory.get(endpoint.id);
-    return current?.kind === "root"
-      && current.scope === "workspace-peer"
-      && current.ownerId === endpoint.ownerId
-      && current.ownerNonce === endpoint.ownerNonce;
-  };
-
-  const syncMonitorRegistryBindings = (): void => {
-    const endpointIds = [...monitorEngine.bindings.keys()].flatMap((key) => {
-      const resolution = monitorRegistry.resolve(key);
-      return resolution.code === "resolved" && resolution.endpoint?.kind === "root"
-        ? [resolution.endpoint.id]
-        : [];
-    });
-    monitorRegistry.setMonitoredEndpointIds(endpointIds);
-    if (endpointIds.length > 0 && !monitorInteractionExitInProgress) enterMonitorInteractionMode();
-    syncMonitorInteractionStatus();
-  };
-
-  const monitorControllerInstance = new MonitorController({
-    engine: monitorEngine,
-    leases: monitorLeases,
-    endpointIsCurrent: currentMonitorEndpoint,
-    flushLedger: (emit) => flushPendingMonitorLedger(monitorEngine, emit),
-    awaitLedger: async () => {
-      await Promise.allSettled([...monitorLedgerWrites]);
-      monitorLedgerWrites.splice(0, monitorLedgerWrites.length);
-    },
-    onBindingsChanged: syncMonitorRegistryBindings,
-    runtime: {
-      config: () => monitorConfig,
-      registry: monitorRegistry,
-      evaluator: monitorEvaluator,
-      captureTarget(key, binding) {
-        const resolution = monitorRegistry.resolve(key);
-        const endpoint = resolution.endpoint;
-        if (resolution.code !== "resolved" || !endpoint || !currentMonitorEndpoint(endpoint)) return undefined;
-        const owner = workspacePeerOwners.find((candidate) =>
-          candidate.ownerId === endpoint.ownerId && candidate.ownerNonce === endpoint.ownerNonce
-        );
-        if (!owner) return undefined;
-        const latestActivityAt = owner.agents.reduce(
-          (latest, agent) => Math.max(latest, agent.lastActivityAt),
-          owner.publishedAt,
-        );
-        const outputTail = owner.agents.flatMap((agent) =>
-          agent.outputTail?.length ? agent.outputTail : agent.summary ? [agent.summary] : []
-        ).slice(-20);
-        const objective = owner.agents.map((agent) => agent.objective).find((value): value is string => Boolean(value))
-          ?? owner.sessionName
-          ?? binding.displayName;
-        const activeBackgroundJobs = (owner.backgroundJobs ?? [])
-          .filter((job) => job.status === "running" || job.status === "stopping")
-          .map((job) => `${job.id}: ${job.command}`);
-        return {
-          endpoint,
-          info: {
-            correlationId: key,
-            name: binding.displayName,
-            status: owner.agents.some((agent) => agent.status === "running")
-              ? "running"
-              : "sleeping",
-            idleSeconds: Math.max(0, Math.round((Date.now() - latestActivityAt) / 1000)),
-            outputTail,
-            objective,
-            hasPendingInteractions: owner.agents.some((agent) => (agent.pendingInteractions ?? 0) > 0),
-            ...(owner.contextPressure === undefined ? {} : { contextPressure: owner.contextPressure }),
-            kind: "window",
-          },
-          ...(activeBackgroundJobs.length ? { activeBackgroundJobs } : {}),
-        };
-      },
-      async loadGoalContext(binding) {
-        if (!binding.goalId) return "";
-        const root = monitorLedgerRoot ?? state.baseCwd;
-        if (!root) return "";
-        const context = await loadPeerGoalContext(root, binding.goalId);
-        return context ? buildGoalContextBlock(context) : "";
-      },
-      onStatusUpdate(status) {
-        syncMonitorInteractionStatus(status);
-      },
-      notifyMain(message, target) {
-        safeSendMessage(pi, {
-          customType: "teammate-message",
-          content: message,
-          display: true,
-          details: { source: "monitor", ...(target ? { target } : {}) },
-        }, { triggerTurn: false });
-      },
-      recordLedger: recordMonitorLedger,
-      async postGoalObjection(goalId, summary, peerId) {
-        const root = monitorLedgerRoot ?? state.baseCwd;
-        if (root) await appendPeerGoalObjection(root, goalId, { peerId, summary });
-      },
-      onEvaluationError(reason) {
-        console.error(`[pi-maestro-teammate] monitor evaluation rejected: ${reason}`);
-      },
-    },
-  });
-  monitorController = monitorControllerInstance;
-
   // ---------------------------------------------------------------------------
   // Turn-level advisor (quality review of THIS session on agent_end)
   // ---------------------------------------------------------------------------
 
   let advisorConfig: AdvisorConfig = { ...DEFAULT_ADVISOR_CONFIG };
-  const advisorState: AdvisorState = createAdvisorState(advisorConfig);
+  let advisorState: AdvisorState = createAdvisorState(advisorConfig);
+  let advisorEnabledOverride: boolean | undefined;
+  let advisorReviewAbort: AbortController | undefined;
+  let advisorOwnershipGeneration = 0;
+  let advisorRuntimeLease: AdvisorRuntimeLease | undefined;
 
   /** Load `.pi/settings.json` → `monitor.advisor` (or top-level `advisor`). */
   function loadAdvisorConfigForRoot(root: string): AdvisorConfig {
@@ -5260,17 +6838,80 @@ export default function registerTeammateExtension(
         section = parsed?.monitor?.advisor ?? parsed?.advisor;
       }
     } catch (error) {
-      console.error("[pi-maestro-teammate] failed to read advisor settings:", error);
+      logDiagnosticError("[pi-maestro-teammate] failed to read advisor settings:", error);
     }
     return normalizeAdvisorConfig(section);
   }
 
+  function refreshAdvisorConfig(root: string): void {
+    advisorConfig = loadAdvisorConfigForRoot(root);
+    advisorState.enabled = advisorEnabledOverride ?? advisorConfig.enabled;
+  }
+
+  function abortAdvisorReview(reason: string): void {
+    advisorOwnershipGeneration += 1;
+    const controller = advisorReviewAbort;
+    advisorReviewAbort = undefined;
+    controller?.abort(new Error(reason));
+  }
+
+  function resetAdvisorSession(root: string): void {
+    abortAdvisorReview("Advisor session changed before the review completed.");
+    advisorEnabledOverride = undefined;
+    advisorConfig = loadAdvisorConfigForRoot(root);
+    advisorState = createAdvisorState(advisorConfig);
+  }
+
+  function handleAdvisorOwnershipChanged(owned: boolean): void {
+    abortAdvisorReview("Advisor runtime ownership changed before the review completed.");
+    if (owned && state.baseCwd) advisorConfig = loadAdvisorConfigForRoot(state.baseCwd);
+    advisorState = createAdvisorState({
+      ...advisorConfig,
+      enabled: owned && (advisorEnabledOverride ?? advisorConfig.enabled),
+    });
+  }
+
+  async function handleAdvisorCommand(args: string, ctx: ExtensionCommandContext): Promise<void> {
+    refreshAdvisorConfig(state.baseCwd || ctx.cwd);
+    const command = args.trim().toLowerCase();
+    if (command === "on") {
+      advisorEnabledOverride = true;
+      advisorState.enabled = true;
+      ctx.ui.notify("Advisor enabled — turn-level quality reviews on agent_end (cooldown-gated).", "info");
+      return;
+    }
+    if (command === "off") {
+      advisorEnabledOverride = false;
+      advisorState.enabled = false;
+      abortAdvisorReview("Advisor was disabled before the review completed.");
+      ctx.ui.notify("Advisor disabled.", "info");
+      return;
+    }
+    const lines = [
+      `ADVISOR ${advisorState.enabled ? "enabled" : "disabled"} · ${advisorState.reviews}/${advisorConfig.maxReviewsPerSession} reviews · cooldown ${Math.round(advisorConfig.cooldownMs / 1000)}s`,
+      ...(advisorState.lastVerdict
+        ? [`  last: ${advisorState.lastVerdict.status}${advisorState.lastVerdict.reason ? ` — ${advisorState.lastVerdict.reason.slice(0, 80)}` : ""}`]
+        : ["  last: no review yet"]),
+    ];
+    ctx.ui.notify(lines.join("\n"), "info");
+  }
+
+  advisorRuntimeLease = registerAdvisorRuntime({
+    id: "pi-maestro-teammate/advisor",
+    priority: 10,
+    handleCommand: handleAdvisorCommand,
+    onOwnershipChanged: handleAdvisorOwnershipChanged,
+  });
+  ensureAdvisorCommandRegistered(pi);
+
   /** Low-frequency turn review on agent_end (best-effort, never blocks). */
   async function runAdvisorReview(event: { messages?: unknown[] }, ctx: ExtensionContext): Promise<void> {
+    const lease = advisorRuntimeLease;
+    if (!lease?.isOwner() || advisorReviewAbort) return;
     const fence = captureRootSessionFence();
-    const root = monitorLedgerRoot ?? state.baseCwd ?? ctx.cwd;
-    advisorConfig = loadAdvisorConfigForRoot(root);
-    if (!shouldReview(advisorState, advisorConfig, Date.now())) return;
+    const root = state.baseCwd || ctx.cwd;
+    refreshAdvisorConfig(root);
+    if (!lease.isOwner() || !shouldReview(advisorState, advisorConfig, Date.now())) return;
     const messages = Array.isArray(event.messages) ? event.messages as AdvisorMessageSlice[] : [];
     if (messages.length === 0) return;
     const { objective, transcript } = extractAdvisorTranscript(messages, {
@@ -5279,121 +6920,72 @@ export default function registerTeammateExtension(
     });
     if (transcript.length === 0) return;
 
-    const evaluation = await runSupervisedEvaluation<AdvisorVerdict>(
-      ({ task, signal, timeoutMs, outputSchema }) =>
-        runSingleTeammate(
-          { agent: "analyst", task, thinking: "low", timeoutMs, outputSchema },
-          { baseCwd: root, depth: 0, signal },
-        ),
-      {
-        task: buildAdvisorPrompt(objective, transcript),
-        timeoutMs: 30_000,
-        outputSchema: ADVISOR_VERDICT_SCHEMA,
-        fallbackTextParser: parseAdvisorVerdict,
-        signal: undefined,
-      },
-    );
+    const controller = new AbortController();
+    const ownershipGeneration = advisorOwnershipGeneration;
+    advisorReviewAbort = controller;
+    try {
+      if (!lease.isOwner() || ownershipGeneration !== advisorOwnershipGeneration) return;
+      const evaluation = await runSupervisedEvaluation<AdvisorVerdict>(
+        ({ task, signal, timeoutMs, outputSchema }) =>
+          runSingleTeammate(
+            { agent: "analyst", task, thinking: "low", timeoutMs, outputSchema },
+            { baseCwd: root, depth: 0, signal },
+          ),
+        {
+          task: buildAdvisorPrompt(objective, transcript),
+          timeoutMs: 30_000,
+          outputSchema: ADVISOR_VERDICT_SCHEMA,
+          fallbackTextParser: parseAdvisorVerdict,
+          signal: controller.signal,
+        },
+      );
 
-    if (!ownsRootSessionFence(fence)) return;
-    advisorState.lastReviewAt = Date.now();
-    advisorState.reviews += 1;
-    const verdict = evaluation.ok && evaluation.verdict ? evaluation.verdict : undefined;
-    advisorState.lastVerdict = verdict;
-    if (!verdict || verdict.status === "on-track") return;
+      if (advisorRuntimeLease !== lease
+        || !lease.isOwner()
+        || ownershipGeneration !== advisorOwnershipGeneration
+        || controller.signal.aborted
+        || !ownsRootSessionFence(fence)) return;
+      advisorState.lastReviewAt = Date.now();
+      advisorState.reviews += 1;
+      const verdict = evaluation.ok && evaluation.verdict ? evaluation.verdict : undefined;
+      advisorState.lastVerdict = verdict;
+      if (!verdict || verdict.status === "on-track") return;
 
-    // DeliveryGate: cooldown + dedup — the same frequency-control strategy
-    // as the fleet Monitor.
-    const guidance = verdict.guidance ?? verdict.reason ?? "review the last turn";
-    if (advisorState.gate.gate("advisor", guidance, "notify") === undefined) return;
-    safeSendMessage(pi, {
-      customType: "teammate-message",
-      content: `[advisor] ${verdict.status === "blocker" ? "⚠ " : ""}${guidance}`,
-      display: true,
-      details: { source: "advisor", severity: verdict.status },
-    }, { triggerTurn: false });
-    if (monitorConfig.ledgerEnabled) {
-      void appendMonitorLedgerRecord(root, {
-        kind: "review",
-        action: "verdict",
-        status: verdict.status,
-        reason: verdict.reason,
-        message: guidance,
-        metadata: { source: "advisor" },
-      }).then(() => { void refreshMonitorLedgerState(); }).catch((error) => {
-        console.error("[pi-maestro-teammate] advisor ledger append failed:", error);
+      // DeliveryGate: cooldown + dedup — the same frequency-control strategy
+      // as the fleet Monitor.
+      const guidance = verdict.guidance ?? verdict.reason ?? "review the last turn";
+      if (advisorState.gate.gate("advisor", guidance, "notify") === undefined) return;
+      const provenance = createVerifiedProvenance({
+        source: "advisor",
+        messageKind: "status",
+        deliveryMode: "notify",
+        sender: { kind: "system", ownerId: currentRootOwnerId(), label: "advisor" },
       });
+      safeSendMessage(pi, {
+        customType: "teammate-message",
+        content: `[advisor] ${verdict.status === "blocker" ? "⚠ " : ""}${guidance}`,
+        display: true,
+        details: { source: "advisor", severity: verdict.status, provenance },
+      }, { triggerTurn: false });
+    } finally {
+      if (advisorReviewAbort === controller) advisorReviewAbort = undefined;
     }
-  }
-
-  const monitorBindingRequest = (
-    owner: WorkspaceOwnerSnapshot,
-    mode: MonitorSupervisionMode,
-    customPrompt?: string,
-    options: { goalId?: string; resumed?: boolean } = {},
-  ): MonitorControllerBindingRequest | undefined => {
-    const resolution = monitorRegistry.resolve(`owner:${owner.ownerId}`);
-    const endpoint = resolution.endpoint;
-    if (resolution.code !== "resolved" || !endpoint || !currentMonitorEndpoint(endpoint)) return undefined;
-    return {
-      key: `owner:${owner.ownerId}`,
-      endpoint,
-      displayName: owner.sessionName ?? `window:${owner.ownerId.slice(0, 6)}`,
-      mode,
-      ...(customPrompt ? { customPrompt } : {}),
-      ...(options.goalId ? { goalId: options.goalId } : {}),
-      ...(options.resumed ? { resumed: true } : {}),
-    };
-  };
-
-  /** Release every supervision lease held by this session. */
-  async function releaseAllMonitorLeases(): Promise<void> {
-    await monitorControllerInstance.leases.releaseAll();
   }
 
   monitorRegistry.setControls({
     async requestWindowMode(action) {
+      const fence = captureRootSessionFence();
+      if (!ownsRootSessionFence(fence)) throw new Error("Monitor session changed before window-mode request.");
       if (action === "enter") {
         await refreshWorkspacePeerOwners();
-        refreshSessionEndpointDirectory(true);
+        if (!ownsRootSessionFence(fence)) throw new Error("Monitor session changed during window discovery.");
         enterMonitorInteractionMode();
+        refreshSessionEndpointDirectory(true);
         monitorRegistry.setViewMode("windows");
         return;
       }
-      monitorInteractionExitInProgress = true;
       exitMonitorInteractionMode();
-      try {
-        await monitorControllerInstance.exit("user-exit");
-        syncMonitorRegistryBindings();
-      } finally {
-        monitorInteractionExitInProgress = false;
-      }
-    },
-    async setMonitored(endpointId, enabled, options = {}) {
-      await refreshWorkspacePeerOwners();
       refreshSessionEndpointDirectory(true);
-      const endpoint = monitorRegistry.directory.get(endpointId);
-      if (!endpoint || !currentMonitorEndpoint(endpoint)) throw new Error("Window endpoint is no longer current.");
-      const key = `owner:${endpoint.ownerId}`;
-      if (!enabled) {
-        await monitorControllerInstance.remove(key, "user-removed");
-        syncMonitorRegistryBindings();
-        return;
-      }
-      const owner = workspacePeerOwners.find((candidate) =>
-        candidate.ownerId === endpoint.ownerId && candidate.ownerNonce === endpoint.ownerNonce
-      );
-      if (!owner) throw new Error("Window endpoint is no longer discoverable.");
-      const request = monitorBindingRequest(
-        owner,
-        options.mode === "custom" ? "custom" : "auto",
-        options.customPrompt,
-        { ...(options.goalId ? { goalId: options.goalId } : {}) },
-      );
-      if (!request) throw new Error("Window endpoint changed before monitor binding.");
-      const result = await monitorControllerInstance.bind([request]);
-      if (result.bound.length === 0) throw new Error(result.errors[0]?.error ?? "Monitor binding failed.");
-      syncMonitorRegistryBindings();
-      monitorRegistry.setViewMode("windows");
     },
   });
 
@@ -5405,19 +6997,32 @@ export default function registerTeammateExtension(
   // ---------------------------------------------------------------------------
 
   type ManagedWindowPresentation = "interactive" | "headless";
+  type ManagedWindowProvider = "native" | "herdr";
 
   interface WorkspaceWindowToolParams {
     action: "create" | "list" | "close";
     name?: string;
     objective?: string;
+    provider?: ManagedWindowProvider;
+    herdrSession?: string;
     presentation?: ManagedWindowPresentation;
   }
+
+  type ManagedWindowRuntime =
+    | {
+        provider: "native";
+        child: ChildProcess;
+        termination?: ChildTerminationController;
+      }
+    | {
+        provider: "herdr";
+        capture: HerdrWindowCapture;
+      };
 
   interface ManagedWindow {
     name: string;
     sessionName: string;
-    child: ChildProcess;
-    termination?: ChildTerminationController;
+    runtime: ManagedWindowRuntime;
     startedAt: number;
     cwd: string;
     objective: string;
@@ -5427,19 +7032,43 @@ export default function registerTeammateExtension(
     ownerNonce?: string;
     pid?: number;
     launchError?: string;
+    terminationRequested?: boolean;
+    completionHandle?: WorkspaceWindowCompletionHandle;
+    terminalResult?: WorkspaceWindowTerminalResult;
+    settled: boolean;
+    terminalPublished: boolean;
+    terminalDeadlineAt?: number;
+    terminalCloseRequested?: boolean;
+    terminalFallbackTimer?: ReturnType<typeof setTimeout>;
+    runtimeDeathObservedAt?: number;
   }
 
   const MAX_MANAGED_WINDOWS = 8;
+  /** Terminal requests remain bounded without imposing an ordinary tool-call timeout on worker work. */
+  const MANAGED_WINDOW_TERMINAL_DEADLINE_MS = 24 * 60 * 60_000;
+  const MANAGED_WINDOW_TERMINAL_ENVELOPE_GRACE_MS = 5_000;
   /** Headless admission window — a cold pi process usually publishes within this. */
   const MANAGED_WINDOW_HANDSHAKE_TIMEOUT_MS = 30_000;
   /** Interactive admission window — terminal launch + cold start regularly exceeds 15s. */
   const MANAGED_WINDOW_HANDSHAKE_TIMEOUT_INTERACTIVE_MS = 60_000;
   const MANAGED_WINDOW_HANDSHAKE_POLL_MS = 250;
   const managedWindows = new Map<string, ManagedWindow>();
+  const managedWindowLaunchReservations = new Map<string, string>();
 
   function managedWindowSessionName(name: string): string {
     const token = randomUUID().replace(/-/g, "");
     return `mw-${token}-${name.slice(0, 27)}`;
+  }
+
+  function managedWindowHerdrAgentName(): string {
+    return `mw-${randomUUID().replace(/-/g, "").slice(0, 29)}`;
+  }
+
+  interface ManagedWindowSpawnOptions {
+    provider?: ManagedWindowProvider;
+    herdrSession?: string;
+    authorize?: () => boolean;
+    signal?: AbortSignal;
   }
 
   function managedWindowDelay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -5466,63 +7095,171 @@ export default function registerTeammateExtension(
     sessionName = name,
     forkSessionFile?: string,
     management: "monitor" | "delegation" = "monitor",
+    options: ManagedWindowSpawnOptions = {},
   ): Promise<{ ok: boolean; window?: ManagedWindow; error?: string }> {
-    if (managedWindows.has(name)) return { ok: false, error: `window "${name}" is already spawned` };
-    if (managedWindows.size >= MAX_MANAGED_WINDOWS) {
+    const provider = options.provider ?? "native";
+    if (managedWindows.has(name) || managedWindowLaunchReservations.has(name)) {
+      return { ok: false, error: `window "${name}" is already spawned` };
+    }
+    if (managedWindows.size + managedWindowLaunchReservations.size >= MAX_MANAGED_WINDOWS) {
       return { ok: false, error: `managed window limit reached (${MAX_MANAGED_WINDOWS})` };
     }
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) {
       return { ok: false, error: "window name must start alphanumeric and use [A-Za-z0-9._-]" };
     }
     if (!objective.trim()) return { ok: false, error: "window objective is required" };
+    if (provider === "herdr" && presentation !== "interactive") {
+      return { ok: false, error: "Herdr windows support interactive presentation only." };
+    }
+    if (provider === "herdr" && management !== "monitor") {
+      return { ok: false, error: "Herdr windows are available only to the Monitor lifecycle." };
+    }
 
-    const cwd = monitorLedgerRoot ?? state.baseCwd ?? cwdFallback;
-    const forkArgs = forkSessionFile ? ["--fork", forkSessionFile] : [];
-    const piArgs = presentation === "interactive"
-      ? [...forkArgs, "--name", sessionName, objective]
-      : [...forkArgs, "-p", objective, "--name", sessionName];
-    const piCommand = getPiSpawnCommand(piArgs);
+    const cwd = state.baseCwd ?? cwdFallback;
+    if (provider === "herdr") {
+      const reservation = randomUUID().replace(/-/g, "");
+      managedWindowLaunchReservations.set(name, reservation);
+      const ownsReservation = (): boolean => managedWindowLaunchReservations.get(name) === reservation
+        && managedWindows.get(name) === undefined;
+      const authorize = (): boolean => ownsReservation() && (options.authorize?.() ?? true);
+      const startedAt = Date.now();
+      try {
+        const created = await createHerdrWindow({
+          herdrSession: options.herdrSession ?? "default",
+          cwd,
+          agentName: managedWindowHerdrAgentName(),
+          sessionName,
+          piArgs: buildManagedWindowPiArgs({ sessionName, presentation: "interactive", forkSessionFile }),
+          authorize,
+          signal: options.signal,
+        });
+        if (!authorize()) throw new Error(`Herdr window "${name}" lost its creation authority.`);
+        const window: ManagedWindow = {
+          name,
+          sessionName,
+          runtime: { provider: "herdr", capture: created.capture },
+          startedAt,
+          cwd,
+          objective,
+          presentation,
+          management,
+          settled: false,
+          terminalPublished: false,
+        };
+        managedWindows.set(name, window);
+        return { ok: true, window };
+      } catch (error) {
+        if (error instanceof HerdrRollbackError && ownsReservation()) {
+          const window: ManagedWindow = {
+            name,
+            sessionName,
+            runtime: { provider: "herdr", capture: error.capture },
+            startedAt,
+            cwd,
+            objective,
+            presentation,
+            management,
+            launchError: error.message,
+            settled: false,
+            terminalPublished: false,
+          };
+          managedWindows.set(name, window);
+        }
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      } finally {
+        if (managedWindowLaunchReservations.get(name) === reservation) {
+          managedWindowLaunchReservations.delete(name);
+        }
+      }
+    }
+
+    const piCommand = getPiSpawnCommand(
+      buildManagedWindowPiArgs({ sessionName, presentation, forkSessionFile }),
+    );
+    const env = managedWindowSpawnEnv();
     const launch = presentation === "interactive"
-      ? getInteractiveTerminalLaunchSpec(piCommand, cwd, { title: `Pi worker · ${name}` })
+      ? getInteractiveTerminalLaunchSpec(piCommand, cwd, { title: `Pi worker · ${name}`, env })
       : { command: piCommand.command, args: piCommand.args, cwd };
     const child = crossSpawn(launch.command, launch.args, {
       cwd: launch.cwd,
-      stdio: "ignore",
+      env,
+      stdio: presentation === "headless" ? ["pipe", "ignore", "ignore"] : "ignore",
       shell: false,
       windowsHide: presentation === "interactive",
     });
+    const termination = presentation === "headless" ? createChildTerminationController(child) : undefined;
     const window: ManagedWindow = {
       name,
       sessionName,
-      child,
-      ...(presentation === "headless" ? { termination: createChildTerminationController(child) } : {}),
+      runtime: { provider: "native", child, ...(termination ? { termination } : {}) },
       startedAt: Date.now(),
       cwd,
       objective,
       presentation,
       management,
+      settled: false,
+      terminalPublished: false,
     };
     managedWindows.set(name, window);
 
     const setup = new Promise<void>((resolve, reject) => {
-      child.once("spawn", resolve);
+      child.once("spawn", () => {
+        if (presentation === "headless") {
+          const stdin = child.stdin;
+          if (!stdin || stdin.destroyed || !stdin.writable) {
+            reject(new Error(`Headless window "${name}" has no writable RPC input.`));
+            return;
+          }
+          try {
+            stdin.write(`${JSON.stringify({
+              id: `managed-window-bootstrap-${randomUUID().replace(/-/g, "")}`,
+              type: "get_state",
+            })}\n`);
+          } catch (error) {
+            reject(error);
+            return;
+          }
+        }
+        resolve();
+      });
       child.once("error", reject);
     });
     child.once("exit", (code, signal) => {
       if (presentation === "headless") {
-        window.termination?.cleanup();
+        termination?.cleanup();
+        if (window.management === "monitor"
+          && window.completionHandle
+          && window.terminalDeadlineAt !== undefined
+          && !window.terminalPublished) {
+          armManagedWindowTerminalFallback(window, window.terminalCloseRequested
+            ? {
+                outcome: "cancelled",
+                error: `Workspace window ${name} was closed by its Monitor owner.`,
+              }
+            : {
+                outcome: "failed",
+                error: `Workspace worker runtime exited without a canonical terminal envelope (code ${code ?? "?"}, signal ${signal ?? "none"}).`,
+              });
+        }
         if (managedWindows.get(name) === window) managedWindows.delete(name);
       } else if (code !== 0 && managedWindows.get(name) === window && !window.ownerId) {
         window.launchError = `terminal launcher exited (code ${code ?? "?"}, signal ${signal ?? "none"})`;
       }
-      console.error(`[pi-maestro-teammate] managed window ${name} launcher exited (code ${code ?? "?"}, signal ${signal ?? "none"})`);
+      if (!window.terminationRequested && (code !== 0 || signal !== null)) {
+        logDiagnosticError(`[pi-maestro-teammate] managed window ${name} launcher exited unexpectedly (code ${code ?? "?"}, signal ${signal ?? "none"})`);
+      }
     });
 
     try {
       await setup;
       return { ok: true, window };
     } catch (error) {
-      window.termination?.cleanup();
+      if (presentation === "headless" && child.exitCode === null && child.signalCode === null) {
+        window.terminationRequested = true;
+        termination?.terminate();
+        await termination?.outcome;
+      }
+      termination?.cleanup();
       if (managedWindows.get(name) === window) managedWindows.delete(name);
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -5598,10 +7335,25 @@ export default function registerTeammateExtension(
     );
   }
 
-  async function terminateManagedWindowProcess(window: ManagedWindow): Promise<"stopped" | "already-exited"> {
+  async function terminateManagedWindowProcess(
+    window: ManagedWindow,
+    authorize: () => boolean,
+    onTerminationStarted?: () => void,
+  ): Promise<"stopped" | "already-exited"> {
+    if (window.runtime.provider === "herdr") {
+      window.terminationRequested = true;
+      const outcome = await closeHerdrWindowExact(window.runtime.capture, {
+        authorize,
+        onCloseStarted: onTerminationStarted,
+      });
+      return outcome.status === "closed" ? "stopped" : "already-exited";
+    }
+
     if (window.presentation === "headless") {
-      const termination = window.termination;
+      const termination = window.runtime.termination;
       if (!termination) throw new Error(`Headless window "${window.name}" has no termination controller.`);
+      window.terminationRequested = true;
+      onTerminationStarted?.();
       termination.terminate();
       const outcome = await termination.outcome;
       termination.cleanup();
@@ -5613,8 +7365,9 @@ export default function registerTeammateExtension(
 
     const owner = exactManagedWindowOwner(window);
     if (!owner) throw new Error(`Interactive window "${window.name}" has no fresh authenticated owner; ownership record retained.`);
-    await terminateProcessTreeByPid(owner.pid);
-    return "stopped";
+    window.terminationRequested = true;
+    onTerminationStarted?.();
+    return terminateProcessTreeByPid(owner.pid);
   }
 
   function managedWindowPidIsAlive(pid: number): boolean {
@@ -5626,60 +7379,198 @@ export default function registerTeammateExtension(
     }
   }
 
-  async function stopManagedWindow(name: string): Promise<{ ok: boolean; status?: string; error?: string }> {
-    const window = managedWindows.get(name);
-    if (!window) return { ok: false, error: `No managed window "${name}".` };
+  async function finalizeManagedWindowTerminal(
+    window: ManagedWindow,
+    draft: WorkspaceWindowTerminalResultDraft,
+  ): Promise<boolean> {
+    const handle = window.completionHandle;
+    if (!handle) return false;
+    if (window.terminalPublished) return true;
+    const inflight = workspaceTerminalCompletionPublications.get(handle.publicationId);
+    if (inflight) return inflight;
+    const request = sessionHostRegistry?.thread.get(handle.requestMessageId, "outgoing");
+    if (!request || request.terminalResultRequested !== true) {
+      logDiagnosticWarn(
+        `[pi-maestro-teammate] terminal fallback for ${window.name} has no session-scoped outgoing request ${handle.requestMessageId}.`,
+      );
+      return false;
+    }
+    if (window.terminalFallbackTimer) {
+      clearTimeout(window.terminalFallbackTimer);
+      window.terminalFallbackTimer = undefined;
+    }
+    const terminalResult = createWorkspaceWindowTerminalResult({
+      requestMessageId: handle.requestMessageId,
+      ...draft,
+    });
+    const published = await publishWorkspaceTerminalCompletion(request, terminalResult);
+    if (published) {
+      window.settled = true;
+      window.terminalResult = terminalResult;
+      window.terminalPublished = true;
+    }
+    return published;
+  }
 
+  function armManagedWindowTerminalFallback(
+    window: ManagedWindow,
+    draft: WorkspaceWindowTerminalResultDraft,
+  ): void {
+    if (window.management !== "monitor"
+      || !window.completionHandle
+      || window.terminalDeadlineAt === undefined
+      || window.terminalPublished
+      || window.terminalFallbackTimer) return;
+    window.runtimeDeathObservedAt = Date.now();
+    window.terminalFallbackTimer = setTimeout(() => {
+      void finalizeManagedWindowTerminal(window, draft);
+    }, MANAGED_WINDOW_TERMINAL_ENVELOPE_GRACE_MS);
+    window.terminalFallbackTimer.unref?.();
+  }
+
+  async function reconcileWorkspaceWindowTerminalRequests(): Promise<void> {
+    const now = Date.now();
+    const requests = sessionHostRegistry?.thread.list().filter((entry) =>
+      entry.direction === "outgoing"
+      && entry.terminalResultRequested === true
+      && entry.messageKind === "request"
+      && entry.targetCorrelationId === WORKSPACE_MAIN_SESSION_MARKER
+    ) ?? [];
+    for (const request of requests) {
+      const publicationId = workspaceWindowTerminalPublicationId(request.messageId);
+      if (workspaceTerminalCompletionPublications.has(publicationId)) continue;
+      const window = [...managedWindows.values()].find((candidate) =>
+        candidate.completionHandle?.requestMessageId === request.messageId
+      );
+      if (now >= request.createdAt + MANAGED_WINDOW_TERMINAL_DEADLINE_MS) {
+        await publishWorkspaceTerminalCompletion(request, createWorkspaceWindowTerminalResult({
+          requestMessageId: request.messageId,
+          outcome: "failed",
+          error: `Workspace worker did not publish a canonical terminal envelope within ${MANAGED_WINDOW_TERMINAL_DEADLINE_MS}ms.`,
+          settledAt: now,
+        }));
+        continue;
+      }
+      if (!window?.pid || managedWindowPidIsAlive(window.pid)) {
+        if (window) window.runtimeDeathObservedAt = undefined;
+        continue;
+      }
+      window.runtimeDeathObservedAt ??= now;
+      if (now - window.runtimeDeathObservedAt < MANAGED_WINDOW_TERMINAL_ENVELOPE_GRACE_MS) continue;
+      await finalizeManagedWindowTerminal(window, {
+        outcome: window.terminalCloseRequested ? "cancelled" : "failed",
+        error: window.terminalCloseRequested
+          ? `Workspace window ${window.name} was closed by its Monitor owner.`
+          : `Workspace worker runtime died without publishing a canonical terminal envelope (pid ${window.pid}).`,
+      });
+    }
+  }
+
+  async function stopExactManagedWindow<Authority>(
+    window: ManagedWindow,
+    authorization: MonitorWindowStopAuthorization<Authority>,
+  ): Promise<MonitorWindowStopResult> {
+    const name = window.name;
+    let terminationStarted = false;
+    const assertAuthorized = (phase: string): void => {
+      if (!authorization.authorize()) {
+        throw new Error(`Lifecycle authority changed ${phase} window "${name}" termination.`);
+      }
+    };
     try {
-      if (window.presentation === "interactive") {
+      assertAuthorized("before");
+      if (managedWindows.get(name) !== window) throw new Error(`managed window "${name}" was replaced`);
+      if (window.runtime.provider === "native" && window.presentation === "interactive") {
         const owners = await refreshWorkspacePeerOwnersStrict();
+        assertAuthorized("during");
         if (managedWindows.get(name) !== window) throw new Error(`managed window "${name}" was replaced`);
         const owner = captureManagedWindowOwner(window, owners);
-        if (!owner) {
+        if (!owner && window.runtime.provider === "native") {
           const exited = window.pid !== undefined && !managedWindowPidIsAlive(window.pid);
           if (window.launchError || exited) {
-            if (window.ownerId) {
-              await monitorControllerInstance.remove(`owner:${window.ownerId}`, "managed-window-gone");
-              syncMonitorRegistryBindings();
-            }
             if (managedWindows.get(name) === window) managedWindows.delete(name);
-            return { ok: true, status: "already-exited" };
+            return { ok: true, terminationStarted, status: "already-exited" };
           }
           throw new Error(`Interactive window "${name}" has no fresh authenticated owner; ownership record retained for reconciliation.`);
         }
       }
 
-      // Reclamation happens while the binding is still active. This avoids a
-      // retained-but-unsupervised record if the exact-owner kill fails.
-      const status = await terminateManagedWindowProcess(window);
-      if (window.ownerId) {
-        await monitorControllerInstance.remove(`owner:${window.ownerId}`, "managed-window-close");
-        syncMonitorRegistryBindings();
-      }
+      assertAuthorized("before");
+      const status = await terminateManagedWindowProcess(
+        window,
+        authorization.authorize,
+        () => { terminationStarted = true; },
+      );
+      assertAuthorized("during");
       if (managedWindows.get(name) === window) managedWindows.delete(name);
-      return { ok: true, status };
+      return { ok: true, terminationStarted, status };
     } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      return { ok: false, terminationStarted, error: error instanceof Error ? error.message : String(error) };
     }
+  }
+
+  async function stopManagedWindow(name: string): Promise<MonitorWindowStopResult> {
+    const window = managedWindows.get(name);
+    if (!window) return { ok: false, terminationStarted: false, error: `No managed window "${name}".` };
+    return stopExactManagedWindow(window, {
+      scope: "exact-resource",
+      authority: window,
+      authorize: () => managedWindows.get(name) === window,
+    });
+  }
+
+  async function completeManagedWindowTerminalCommand(
+    request: WindowThreadEntry,
+    terminal: WorkspaceWindowTerminalResult,
+  ): Promise<boolean> {
+    const window = [...managedWindows.values()].find((candidate) =>
+      candidate.completionHandle?.requestMessageId === request.messageId
+    );
+    if (window) {
+      window.settled = true;
+      window.terminalResult = terminal;
+    }
+
+    const published = await publishWorkspaceTerminalCompletion(request, terminal);
+    if (!published) return false;
+    if (!window) return true;
+
+    window.terminalPublished = true;
+    window.runtimeDeathObservedAt = undefined;
+    if (window.terminalFallbackTimer) {
+      clearTimeout(window.terminalFallbackTimer);
+      window.terminalFallbackTimer = undefined;
+    }
+    if (window.presentation === "headless" && managedWindows.get(window.name) === window) {
+      const stopped = await stopManagedWindow(window.name);
+      if (!stopped.ok) {
+        logDiagnosticError(
+          `[pi-maestro-teammate] canonical terminal completion published but headless window ${window.name} was not reclaimed: ${stopped.error ?? "unknown error"}`,
+        );
+      }
+    }
+    return true;
   }
 
   async function stopAllManagedWindows(): Promise<void> {
     const snapshot = [...managedWindows.values()];
-    const hasInteractiveWindows = snapshot.some((window) => window.presentation === "interactive");
-    let strictDiscoveryReady = !hasInteractiveWindows;
-    if (hasInteractiveWindows) {
+    const hasNativeInteractiveWindows = snapshot.some((window) =>
+      window.runtime.provider === "native" && window.presentation === "interactive"
+    );
+    let strictDiscoveryReady = !hasNativeInteractiveWindows;
+    if (hasNativeInteractiveWindows) {
       try {
         await refreshWorkspacePeerOwnersStrict();
         strictDiscoveryReady = true;
       } catch (error) {
-        console.error("[pi-maestro-teammate] managed-window shutdown discovery failed; interactive windows will not be killed from stale PID data:", error);
+        logDiagnosticError("[pi-maestro-teammate] managed-window shutdown discovery failed; native interactive windows will not be killed from stale PID data:", error);
       }
     }
 
     await Promise.allSettled(snapshot.map(async (window) => {
-      if (window.presentation === "interactive" && !strictDiscoveryReady) return;
+      if (window.runtime.provider === "native" && window.presentation === "interactive" && !strictDiscoveryReady) return;
       try {
-        if (window.presentation === "interactive") {
+        if (window.runtime.provider === "native" && window.presentation === "interactive") {
           if (window.management === "delegation") {
             try {
               const record = await loadDelegationRecord(state.baseCwd || window.cwd, window.name);
@@ -5689,18 +7580,21 @@ export default function registerTeammateExtension(
               window.ownerNonce = owner.ownerNonce;
               window.pid = owner.pid;
             } catch (error) {
-              console.error(`[pi-maestro-teammate] failed to reconcile delegation ${window.name} before shutdown:`, error);
+              logDiagnosticError(`[pi-maestro-teammate] failed to reconcile delegation ${window.name} before shutdown:`, error);
               if (!exactManagedWindowOwner(window)) return;
             }
           } else if (!exactManagedWindowOwner(window)) {
             return;
           }
         }
-        await terminateManagedWindowProcess(window);
+        await terminateManagedWindowProcess(
+          window,
+          () => managedWindows.get(window.name) === window,
+        );
         await closeDelegationRecordAfterTermination(window);
         if (managedWindows.get(window.name) === window) managedWindows.delete(window.name);
       } catch (error) {
-        console.error(`[pi-maestro-teammate] managed window ${window.name} was not reclaimed during shutdown:`, error);
+        logDiagnosticError(`[pi-maestro-teammate] managed window ${window.name} was not reclaimed during shutdown:`, error);
       }
     }));
   }
@@ -5718,7 +7612,7 @@ export default function registerTeammateExtension(
       || state.currentSessionId !== ctx.sessionManager.getSessionId()) {
       throw new Error("Current Pi session changed during delegation setup.");
     }
-    if (source.workspaceId !== workspaceIdForCwd(ctx.cwd)) {
+    if (!workspaceIdentityMatchesCwd(source.workspaceId, ctx.cwd)) {
       throw new Error("Delegation source belongs to a different workspace.");
     }
     const currentSessionFile = ctx.sessionManager.getSessionFile();
@@ -5932,7 +7826,7 @@ export default function registerTeammateExtension(
       expectedRevision: record.revision,
       expectedStatuses: [record.status],
     }).catch((recordError) => {
-      console.error("[pi-maestro-teammate] failed to persist delegation rollback:", recordError);
+      logDiagnosticError("[pi-maestro-teammate] failed to persist delegation rollback:", recordError);
     });
     return cleanupText;
   }
@@ -5979,7 +7873,7 @@ export default function registerTeammateExtension(
       throw new Error(`Delegation ${initialRecord.id} is ${initialRecord.status} and cannot be sent.`);
     }
     const generation = state.sessionGeneration;
-    if (initialRecord.source.workspaceId !== workspaceIdForCwd(ctx.cwd)) {
+    if (!workspaceIdentityMatchesCwd(initialRecord.source.workspaceId, ctx.cwd)) {
       throw new Error("Delegation source belongs to a different workspace.");
     }
     if (initialRecord.workerContext === "fork") {
@@ -6212,14 +8106,7 @@ export default function registerTeammateExtension(
       if (!stopped.ok) throw new Error(stopped.error ?? `Failed to stop ${record.id}.`);
       status = stopped.status ?? "stopped";
     } else if (owner) {
-      await terminateProcessTreeByPid(owner.pid);
-      try {
-        await monitorControllerInstance.remove(`owner:${owner.ownerId}`, "delegation-window-close");
-        syncMonitorRegistryBindings();
-      } catch (error) {
-        console.error("[pi-maestro-teammate] delegated window monitor cleanup failed:", error);
-      }
-      status = "stopped";
+      status = await terminateProcessTreeByPid(owner.pid);
     } else if (record.window && !managedWindowPidIsAlive(record.window.pid)) {
       status = "already-exited";
     } else {
@@ -6256,111 +8143,8 @@ export default function registerTeammateExtension(
         };
       });
     } catch (error) {
-      console.error(`[pi-maestro-teammate] failed to close delegation record ${window.name}:`, error);
+      logDiagnosticError(`[pi-maestro-teammate] failed to close delegation record ${window.name}:`, error);
     }
-  }
-
-  /** Load `.pi/settings.json` → `monitor` section, merged with env. */
-  function loadMonitorConfigForRoot(root: string): MonitorEngineConfig {
-    let section: unknown;
-    try {
-      const settingsPath = join(root, ".pi", "settings.json");
-      if (existsSync(settingsPath)) {
-        const parsed = JSON.parse(readFileSync(settingsPath, "utf8")) as { monitor?: unknown };
-        section = parsed?.monitor;
-      }
-    } catch (error) {
-      console.error("[pi-maestro-teammate] failed to read monitor settings:", error);
-    }
-    return normalizeMonitorConfig(section);
-  }
-
-  /** Refresh the in-memory ledger read-model (best-effort). */
-  async function refreshMonitorLedgerState(): Promise<void> {
-    const root = monitorLedgerRoot;
-    if (!root || !monitorConfig.ledgerEnabled) {
-      monitorLedgerState = undefined;
-      return;
-    }
-    try {
-      const loaded = await loadMonitorLedger(root);
-      monitorLedgerWarnings = loaded.warnings;
-      monitorLedgerState = deriveMonitorLedgerState(loaded.records);
-    } catch (error) {
-      console.error("[pi-maestro-teammate] monitor ledger load failed:", error);
-    }
-  }
-
-  /**
-   * Session-start reconciliation: restore active ledger bindings when
-   * autoResume is enabled, then mark ledger-active bindings without a live
-   * in-process owner as disconnected (pi-peer reconcile semantics).
-   */
-  async function reconcileMonitorLedgerAtStart(ctx: ExtensionContext): Promise<void> {
-    const root = monitorLedgerRoot;
-    if (!root) return;
-    try {
-      const loaded = await loadMonitorLedger(root);
-      const state = deriveMonitorLedgerState(loaded.records);
-      if (state.activeBindings.length === 0) {
-        monitorLedgerWarnings = loaded.warnings;
-        return;
-      }
-      if (monitorConfig.autoResume) {
-        const restored = await resumeMonitorBindings(ctx);
-        if (restored > 0) monitorRegistry.setViewMode("windows");
-      }
-      const live = new Set([...monitorEngine.bindings.keys()]);
-      const reconciled = await reconcileMonitorLedger(root, { liveTargets: [...live], nowMs: Date.now() });
-      if (reconciled.records.length > 0 || reconciled.warnings.length > 0) {
-        monitorLedgerWarnings = reconciled.warnings;
-        await refreshMonitorLedgerState();
-      }
-    } catch (error) {
-      console.error("[pi-maestro-teammate] monitor ledger reconcile failed:", error);
-    }
-  }
-
-  /**
-   * Restore active bindings from the durable ledger (auto-resume / /monitor
-   * resume). Returns the number of restored bindings.
-   */
-  async function resumeMonitorBindings(_ctx: ExtensionContext): Promise<number> {
-    const root = monitorLedgerRoot;
-    if (!root || !monitorConfig.ledgerEnabled) return 0;
-    let loaded;
-    try {
-      loaded = await loadMonitorLedger(root);
-    } catch (error) {
-      console.error("[pi-maestro-teammate] monitor ledger load failed:", error);
-      return 0;
-    }
-    await refreshWorkspacePeerOwners();
-    refreshSessionEndpointDirectory(true);
-    const ledgerState = deriveMonitorLedgerState(loaded.records);
-    const requests: MonitorControllerBindingRequest[] = [];
-    for (const binding of ledgerState.activeBindings) {
-      if (!binding.target.startsWith("owner:") || monitorEngine.bindings.has(binding.target)) continue;
-      const ownerId = binding.target.slice("owner:".length);
-      const owner = workspacePeerOwners.find((candidate) => candidate.ownerId === ownerId);
-      if (!owner) {
-        console.error(`[pi-maestro-teammate] monitor resume skipped ${binding.target}: window not found`);
-        continue;
-      }
-      const request = monitorBindingRequest(
-        owner,
-        binding.mode === "custom" ? "custom" : "auto",
-        binding.customPrompt,
-        { ...(binding.goalId ? { goalId: binding.goalId } : {}), resumed: true },
-      );
-      if (request) requests.push(request);
-    }
-    const result = await monitorControllerInstance.bind(requests);
-    syncMonitorRegistryBindings();
-    for (const failure of result.errors) {
-      console.error(`[pi-maestro-teammate] monitor resume skipped ${failure.key}: ${failure.error}`);
-    }
-    return result.bound.length;
   }
 
   /** Resolve a single target name into a compact MonitorTargetSnapshot. */
@@ -6424,7 +8208,8 @@ export default function registerTeammateExtension(
     const detail = options.detail;
     const lines = options.lines;
     const monitored = resolveMonitorTarget(id, lines, detail !== "summary");
-    if (!monitored.found) {
+    const canonicalAgent = resolveRuntimeReadAgent(id);
+    if (!monitored.found && !canonicalAgent) {
       return {
         target: { kind: "teammate", id },
         found: false,
@@ -6442,7 +8227,7 @@ export default function registerTeammateExtension(
     const output = resolved.match
       ? buildWatchOutput(resolved.match, lines)
       : monitored.summary ? [monitored.summary] : [];
-    const nativeStatus = monitored.agentStatus ?? monitored.waitStatus ?? "unknown";
+    const nativeStatus = canonicalAgent?.status ?? monitored.agentStatus ?? monitored.waitStatus ?? "unknown";
     const settled = nativeStatus === "completed"
       || nativeStatus === "failed"
       || nativeStatus === "terminated"
@@ -6452,8 +8237,13 @@ export default function registerTeammateExtension(
     // retained terminal outcome for outcome/terminalStatus so a failed run is
     // never masked as success by its sleeping activity state.
     const liveAgent = resolved.match?.kind === "agent" ? resolved.match.agent : undefined;
+    const graphTaskProgress = resolved.match?.kind === "graph-task" ? resolved.match.progress : undefined;
     const settledRecord = resolved.match ? undefined : findSettledAgent(state, id);
-    const terminal = monitored.waitStatus
+    const terminal = canonicalAgent?.lastOutcome?.status
+      ?? (canonicalAgent?.status === "failed" || canonicalAgent?.status === "terminated" || canonicalAgent?.status === "completed"
+        ? canonicalAgent.status
+        : undefined)
+      ?? monitored.waitStatus
       ?? liveAgent?.lastOutcome?.status
       ?? settledRecord?.status;
     const outcome = terminal === "failed"
@@ -6467,6 +8257,57 @@ export default function registerTeammateExtension(
       ? liveAgent.structuredOutput
       : settledRecord?.structuredOutput;
     const lastResult = liveAgent?.lastResult ?? settledRecord?.lastResult;
+    let detailOutput = settledRecord?.task
+      ? ["--- task ---", ...settledRecord.task.split("\n").slice(0, lines), "--- activity ---", ...output]
+      : output;
+    const transcriptAgent = liveAgent ?? settledRecord;
+    if (detail === "full" && transcriptAgent) {
+      const load = await loadTranscript({
+        correlationId: transcriptAgent.correlationId,
+        sessionFile: transcriptAgent.sessionFile,
+        parentSessionFile: state.mainSessionFile ?? undefined,
+        lastResult: transcriptAgent.lastResult,
+        outputLog: transcriptAgent.outputLog,
+      });
+      const conversation = boundedTranscriptDetail(load.rows, lines, "tail");
+      if (conversation.length > 0) {
+        detailOutput = [
+          ...detailOutput,
+          `--- recent conversation${load.source === "memory" ? " (memory fallback)" : ""} ---`,
+          ...conversation,
+        ];
+      }
+    }
+    const diagnosis = !options.diagnose
+      ? undefined
+      : canonicalAgent
+        ? diagnoseAgentRuntime({
+            status: canonicalAgent.status,
+            phase: canonicalAgent.phase,
+            resultReadyAt: canonicalAgent.resultReadyAt,
+            lastActivityAt: canonicalAgent.lastActivityAt,
+            turn: canonicalAgent.turn,
+            previousOutcome: canonicalAgent.lastOutcome,
+          })
+        : liveAgent
+        ? diagnoseAgentRuntime({
+            status: liveAgent.status,
+            phase: liveAgent.phase,
+            resultReadyAt: liveAgent.resultReadyAt,
+            lastActivityAt: liveAgent.lastActivityAt,
+            pendingInteractions: liveAgent.pendingInteractions?.size,
+            turn: liveAgent.turn,
+            previousOutcome: liveAgent.lastOutcome,
+          })
+        : graphTaskProgress
+          ? diagnoseAgentRuntime({
+              status: graphTaskProgress.status,
+              phase: graphTaskProgress.phase,
+              resultReadyAt: graphTaskProgress.resultReadyAt,
+              lastActivityAt: graphTaskProgress.lastActivityAt,
+              turn: graphTaskProgress.turn,
+            })
+          : undefined;
     return {
       target: { kind: "teammate", id },
       found: true,
@@ -6479,25 +8320,60 @@ export default function registerTeammateExtension(
       ...(includeResult && structuredOutput !== undefined
         ? { structuredOutput: structuredClone(structuredOutput) }
         : {}),
-      summary: monitored.summary || output.at(-1) || nativeStatus,
-      ...(includeResult ? { detail: output } : {}),
+      ...(diagnosis ? { diagnosis } : {}),
+      summary: (canonicalAgent?.lastMessage ?? monitored.summary) || output.at(-1) || nativeStatus,
+      ...(includeResult ? { detail: detailOutput } : {}),
       updatedAt: Date.now(),
       capabilities: teammateObservationCapabilities,
     };
   }
 
-  /** One transcript row → one flat text line for observe view="turns". */
-  function formatTurnRow(row: TranscriptRow): string {
-    const text = row.text.replace(/\r?\n/g, " ");
+  const OBSERVE_TRANSCRIPT_LINE_CHARS = 4_000;
+
+  function transcriptRowLabel(row: TranscriptRow): string {
     switch (row.kind) {
-      case "user": return `[user] ${text}`;
-      case "assistant": return `[assistant] ${text}`;
-      case "thinking": return `[thinking] ${text}`;
-      case "tool": return `[tool] ${row.toolName ?? "?"} ${text.slice(0, 200)}`;
-      case "tool_result": return `[result]${row.isError ? " !" : ""} ${row.toolName ?? ""} ${text.slice(0, 300)}`;
-      case "meta": return `[meta] ${text}`;
-      default: return `[${row.role}] ${text}`;
+      case "user": return "[user]";
+      case "assistant": return "[assistant]";
+      case "thinking": return "[thinking]";
+      case "tool": return `[tool] ${row.toolName ?? "?"}`;
+      case "tool_result": return `[result]${row.isError ? " !" : ""}${row.toolName ? ` ${row.toolName}` : ""}`;
+      case "meta": return "[meta]";
+      default: return `[${row.role}]`;
     }
+  }
+
+  /** Preserve physical conversation lines while bounding any single unbroken line. */
+  function formatTurnRow(row: TranscriptRow): string[] {
+    const label = transcriptRowLabel(row);
+    const physical = row.text.replace(/\r\n/g, "\n").split("\n");
+    return (physical.length > 0 ? physical : [""]).map((line, index) => {
+      const clipped = line.length > OBSERVE_TRANSCRIPT_LINE_CHARS
+        ? `${line.slice(0, OBSERVE_TRANSCRIPT_LINE_CHARS - 1)}…`
+        : line;
+      return index === 0 ? `${label} ${clipped}`.trimEnd() : `  ${clipped}`;
+    });
+  }
+
+  function boundedTranscriptDetail(
+    rows: readonly TranscriptRow[],
+    maxLines: number,
+    mode: "head-tail" | "tail" = "head-tail",
+  ): string[] {
+    const all = rows.flatMap(formatTurnRow);
+    const budget = Math.max(1, maxLines);
+    if (all.length <= budget) return all;
+    if (mode === "tail") {
+      if (budget === 1) return [`… ${all.length} conversation line(s); increase lines to inspect`];
+      return [`… ${all.length - budget + 1} earlier conversation line(s) omitted`, ...all.slice(-(budget - 1))];
+    }
+    if (budget === 1) return [`… ${all.length} conversation line(s); increase lines to inspect`];
+    const head = Math.max(1, Math.floor((budget - 1) / 2));
+    const tail = Math.max(0, budget - head - 1);
+    return [
+      ...all.slice(0, head),
+      `… ${all.length - head - tail} conversation line(s) omitted; increase lines to inspect`,
+      ...(tail > 0 ? all.slice(-tail) : []),
+    ];
   }
 
   async function teammateTurnsSnapshot(
@@ -6525,10 +8401,10 @@ export default function registerTeammateExtension(
     }
     const load = await loadTranscript({
       correlationId: agent?.correlationId ?? id,
-      sessionFile: liveAgent?.sessionFile,
+      sessionFile: liveAgent?.sessionFile ?? settledRecord?.sessionFile,
       parentSessionFile: state.mainSessionFile ?? undefined,
       lastResult: agent?.lastResult,
-      outputLog: liveAgent?.outputLog,
+      outputLog: liveAgent?.outputLog ?? settledRecord?.outputLog,
     });
     const turns = groupTranscriptTurns(load.rows);
     const nativeStatus = monitored.agentStatus ?? monitored.waitStatus ?? agent?.status ?? "unknown";
@@ -6557,18 +8433,26 @@ export default function registerTeammateExtension(
         found: true,
         nativeStatus,
         phase: settled ? "settled" : "active",
-        summary: `Turn ${turn.index} · ${turn.userText.slice(0, 60)} · ${turn.rowCount} rows · ${turn.toolCallCount} tools`,
-        detail: turn.rows.map(formatTurnRow),
+        summary: `Turn ${turn.index} · ${turn.userText.slice(0, 100)} · ${turn.rowCount} rows · ${turn.toolCallCount} tools`,
+        detail: boundedTranscriptDetail(turn.rows, options.lines),
         updatedAt: Date.now(),
         capabilities: teammateObservationCapabilities,
       };
     }
     const listLines = turns.length === 0
-      ? ["No session turns recorded."]
+      ? (load.source === "memory"
+        ? [
+          "No persisted session transcript found for this agent (memory fallback).",
+          "view=turns reads the agent's on-disk session file; when none is available it",
+          "falls back to the bounded in-memory output log, which is empty here.",
+          "Use view=live (or detail=full) for the live snapshot with recent output, or",
+          "wait for the agent to settle and retry to read its captured result.",
+        ]
+        : ["No session turns recorded."])
       : turns.map((turn) => {
           const tools = turn.toolCallCount > 0 ? ` · ${turn.toolCallCount} tools` : "";
           const chars = turn.textLength > 0 ? ` · ${turn.textLength} chars` : "";
-          return `Turn ${turn.index} · ${turn.userText.slice(0, 60)} · ${turn.rowCount} rows${tools}${chars}`;
+          return `Turn ${turn.index} · ${turn.userText.slice(0, 100)} · ${turn.rowCount} rows${tools}${chars}`;
         });
     return {
       target: { kind: "teammate", id },
@@ -6642,9 +8526,9 @@ export default function registerTeammateExtension(
   registerObservationProvider(teammateObservationProvider);
 
   const unavailableMonitorObservation = (
-    kind: "workspace" | "remote",
+    kind: "workspace" | "remote" | "ssh-window",
     id: string,
-    message = `${kind === "workspace" ? "Workspace" : "Remote"} observation requires active Monitor mode.`,
+    message = `${kind === "workspace" ? "Workspace" : kind === "ssh-window" ? "Remote window" : "Remote"} observation requires active Monitor mode.`,
   ): ObservationSnapshot => ({
     target: { kind, id },
     found: false,
@@ -6665,7 +8549,11 @@ export default function registerTeammateExtension(
     fence: RootSessionFence = captureRootSessionFence(),
     monitorCapture: MonitorCommunicationCapture | undefined = captureMonitorCommunication(),
   ): Promise<ObservationSnapshot> => {
-    const target = { kind: "workspace", id };
+    const target: ObservationTarget = {
+      kind: "workspace",
+      id,
+      ...(options.cursor ? { cursor: options.cursor } : {}),
+    };
     if (!ownsMonitorCommunication(monitorCapture)) return unavailableMonitorObservation("workspace", id);
     await refreshWorkspacePeerOwners();
     if (!ownsRootSessionFence(fence)) {
@@ -6696,6 +8584,12 @@ export default function registerTeammateExtension(
         updatedAt: Date.now(),
         error: "owner-unavailable",
       };
+    }
+    if (options.view === "session") {
+      return workspaceSessionObservationSnapshot(owner, target, detail, lines, options.cursor);
+    }
+    if (options.view === "todos") {
+      return workspaceTodosObservationSnapshot(owner, target, detail, lines);
     }
     if (options.view === "turns") return workspaceTurnsSnapshot(owner, target, detail, lines, options);
     const backgroundJobs = owner.backgroundJobs ?? [];
@@ -6728,99 +8622,22 @@ export default function registerTeammateExtension(
         waitStatus: "completed" as const,
         terminalStatus: "completed",
       } : {}),
+      // The window's own account of its last finished run. `lifecycle.settled`
+      // is inferred from agent counts and idle time, so on its own it cannot
+      // distinguish "finished what it was asked" from "has not started yet";
+      // this is the run saying so, with what it said.
+      ...(owner.mainLastSettle?.lastResult === undefined ? {} : { lastResult: owner.mainLastSettle.lastResult }),
       summary: output[0] ?? observationStatus,
       ...(detail === "summary" ? {} : { detail: output.slice(-Math.max(lines, 1) * 4) }),
       updatedAt: Date.now(),
       capabilities: { inspect: true, wait: true, cancel: false, message: true, supervise: true },
     };
   };
-
-  const workspaceTurnsSnapshot = (
-    owner: WorkspaceOwnerSnapshot,
-    target: ObservationTarget,
-    detail: "summary" | "tail" | "full",
-    lines: number,
-    options: ObservationReadOptions,
-  ): ObservationSnapshot => {
-    const runs: Array<{
-      index: number;
-      name: string;
-      status: string;
-      summary: string;
-      outputTail: readonly string[];
-      startedAt: number;
-      result?: string;
-    }> = [
-      ...owner.agents.map((agent, index) => ({
-        index: index + 1,
-        name: agent.name ?? agent.correlationId.slice(0, 8),
-        status: agent.status,
-        summary: agent.summary ?? "",
-        outputTail: agent.outputTail ?? [],
-        startedAt: agent.startedAt,
-      })),
-      ...owner.settled.map((record, index) => ({
-        index: owner.agents.length + index + 1,
-        name: record.name ?? record.correlationId.slice(0, 8),
-        status: record.status,
-        summary: record.summary ?? record.status,
-        outputTail: [],
-        startedAt: record.settledAt,
-        ...(record.result === undefined ? {} : { result: record.result }),
-      })),
-    ];
-    const windowName = owner.sessionName ?? `window:${owner.ownerId.slice(0, 8)}`;
-    if (options.turn !== undefined) {
-      const run = runs.find((candidate) => candidate.index === options.turn);
-      if (!run) {
-        return {
-          target,
-          found: true,
-          nativeStatus: "unknown",
-          phase: "unknown",
-          summary: `Run ${options.turn} not found (${runs.length} run${runs.length === 1 ? "" : "s"}).`,
-          detail: runs.map((candidate) =>
-            `Run ${candidate.index} · @${candidate.name} ${candidate.status}${candidate.summary ? ` · ${candidate.summary.slice(0, 60)}` : ""}`
-          ),
-          updatedAt: Date.now(),
-          capabilities: { inspect: true, wait: true, cancel: false, message: true, supervise: true },
-        };
-      }
-      const detailLines = [
-        `@${run.name} ${run.status} · started ${new Date(run.startedAt).toISOString()}`,
-        ...(run.summary ? [run.summary] : []),
-        ...(detail !== "summary" ? run.outputTail.slice(-lines) : []),
-        ...(detail !== "summary" && run.result
-          ? [`-- result --`, ...run.result.split("\n").slice(0, Math.max(lines, 1))]
-          : []),
-      ];
-      return {
-        target,
-        found: true,
-        nativeStatus: run.status,
-        phase: run.status === "completed" || run.status === "failed" ? "settled" : "active",
-        summary: `Run ${run.index} · @${run.name} ${run.status}`,
-        ...(detail !== "summary" && detailLines.length > 1 ? { detail: detailLines } : {}),
-        updatedAt: Date.now(),
-        capabilities: { inspect: true, wait: true, cancel: false, message: true, supervise: true },
-      };
-    }
-    const listLines = runs.length === 0
-      ? ["No window activity recorded in the peer snapshot."]
-      : runs.map((run) =>
-        `Run ${run.index} · @${run.name} ${run.status}${run.summary ? ` · ${run.summary.slice(0, 80)}` : ""}`
-      );
-    return {
-      target,
-      found: true,
-      nativeStatus: "unknown",
-      phase: "unknown",
-      summary: `${windowName} · ${runs.length} run${runs.length === 1 ? "" : "s"} · snapshot-limited (workspace peers do not publish full turns)`,
-      detail: listLines,
-      updatedAt: Date.now(),
-      capabilities: { inspect: true, wait: true, cancel: false, message: true, supervise: true },
-    };
-  };
+  // Workspace peer view="turns" projection is extracted to a testable module:
+  // it groups the peer's bounded mainProgress event ring into turns (assistant
+  // text, tool calls, tool results, lifecycle) and supports turn=<n> expansion.
+  // Falls back to a run-list view when the peer published no session progress.
+  const workspaceTurnsSnapshot = workspaceTurnsSnapshotFn;
 
   const waitForWorkspaceObservation = async (
     id: string,
@@ -6885,6 +8702,99 @@ export default function registerTeammateExtension(
     capabilities: { inspect: true, wait: true, cancel: false, message: true, supervise: true },
     snapshot: (id, options) => workspaceObservationSnapshot(id, options.detail, options.lines, options),
     wait: waitForWorkspaceObservation,
+  });
+
+  const remoteWindowObservationSnapshot = async (
+    id: string,
+    options: ObservationReadOptions,
+    fence: RootSessionFence = captureRootSessionFence(),
+    monitorCapture: MonitorCommunicationCapture | undefined = captureMonitorCommunication(),
+  ): Promise<ObservationSnapshot> => {
+    const target: ObservationTarget = { kind: "ssh-window", id };
+    if (!ownsMonitorCommunication(monitorCapture)) return unavailableMonitorObservation("ssh-window", id);
+    const binding = remoteMonitorBinding;
+    if (!currentRemoteMonitorBinding(binding) || !binding.windows.capture(id)) {
+      return {
+        target,
+        found: false,
+        nativeStatus: "not-found",
+        phase: "unknown",
+        outcome: "failure",
+        waitStatus: "not-found",
+        summary: `Remote Pi window ${id} is unavailable to the current Monitor session.`,
+        updatedAt: Date.now(),
+        error: "remote-window-unavailable",
+        capabilities: { inspect: true, wait: true, cancel: false, message: true, supervise: true },
+      };
+    }
+    try {
+      const observed = await binding.windows.observe(id);
+      if (!ownsRootSessionFence(fence) || !currentRemoteMonitorBinding(binding) || !ownsMonitorCommunication(monitorCapture)) {
+        return unavailableMonitorObservation("ssh-window", id, "Remote window observation was fenced because Monitor ownership changed.");
+      }
+      const owner = observed.owner;
+      const lifecycle = workspaceWindowLifecycle(owner);
+      const lines = [
+        `${owner.sessionName ?? id} · ${lifecycle.status} · ${owner.agents.length} agents · cancel=false`,
+        ...owner.agents.map((agent) => {
+          const idle = Math.max(0, Math.round((Date.now() - agent.lastActivityAt) / 1000));
+          return `@${agent.name ?? agent.correlationId.slice(0, 8)} ${agent.status} · idle ${idle}s${agent.summary ? ` · ${agent.summary}` : ""}`;
+        }),
+      ];
+      if (options.detail !== "summary") {
+        for (const agent of owner.agents) {
+          if (agent.outputTail?.length) lines.push(`-- @${agent.name ?? agent.correlationId.slice(0, 8)} --`, ...agent.outputTail.slice(-options.lines));
+        }
+      }
+      return {
+        target,
+        found: true,
+        nativeStatus: lifecycle.status,
+        phase: lifecycle.settled ? "settled" : "active",
+        ...(lifecycle.settled ? { outcome: "success" as const, waitStatus: "completed" as const, terminalStatus: "completed" } : {}),
+        ...(owner.mainLastSettle?.lastResult === undefined ? {} : { lastResult: owner.mainLastSettle.lastResult }),
+        summary: lines[0] ?? id,
+        ...(options.detail === "summary" ? {} : { detail: lines }),
+        updatedAt: observed.observedAt,
+        revision: `${observed.capture.gatewayInstanceNonce}:${owner.ownerNonce}:${owner.publishedAt}`,
+        capabilities: { inspect: true, wait: true, cancel: false, message: true, supervise: true },
+      };
+    } catch (error) {
+      if (!ownsRootSessionFence(fence) || !currentRemoteMonitorBinding(binding) || !ownsMonitorCommunication(monitorCapture)) {
+        return unavailableMonitorObservation("ssh-window", id, "Remote window observation was fenced because Monitor ownership changed.");
+      }
+      return {
+        target,
+        found: false,
+        nativeStatus: "failed",
+        phase: "unknown",
+        outcome: "failure",
+        waitStatus: "failed",
+        summary: sanitizeRemoteMonitorError(error, "window observation"),
+        updatedAt: Date.now(),
+        error: "remote-window-observation-failed",
+        capabilities: { inspect: true, wait: true, cancel: false, message: true, supervise: true },
+      };
+    }
+  };
+
+  registerObservationProvider({
+    kind: "ssh-window",
+    capabilities: { inspect: true, wait: true, cancel: false, message: true, supervise: true },
+    snapshot: (id, options) => remoteWindowObservationSnapshot(id, options),
+    wait: async (id, options) => {
+      const fence = captureRootSessionFence();
+      const monitorCapture = captureMonitorCommunication();
+      let last = await remoteWindowObservationSnapshot(id, options, fence, monitorCapture);
+      while (last.found && last.phase !== "settled") {
+        if (options.signal.aborted) return { ...last, outcome: "aborted", waitStatus: "aborted" };
+        const remaining = options.deadline - Date.now();
+        if (remaining <= 0) return { ...last, waitStatus: "timeout" };
+        await new Promise((resolve) => setTimeout(resolve, Math.min(250, remaining)));
+        last = await remoteWindowObservationSnapshot(id, options, fence, monitorCapture);
+      }
+      return last;
+    },
   });
 
   const unavailableRemoteObservation = (id: string): ObservationSnapshot => ({
@@ -6982,29 +8892,16 @@ export default function registerTeammateExtension(
       };
     },
     renderCall(args, theme, context) {
-      if (context.isPartial === false) return new Text("", 0, 0);
-      const action = String(args.action ?? "status");
-      const count = Array.isArray(args.targets) ? args.targets.length : 0;
-      const targetLabel = `${count} target${count === 1 ? "" : "s"}`;
-      return renderQuietTeammateAux("observe", `${action} · ${targetLabel}`, "running", theme)
-        ?? auxToolCallFallback("observe", theme);
+      return renderObserveCall(args, theme, context);
     },
-    renderResult(result, options, theme) {
-      if (options.isPartial) return new Text("", 0, 0);
-      const observed = result.details?.result;
-      const failed = (result as { isError?: boolean }).isError === true;
-      const rest = observed
-        ? observed.action === "status"
-          ? `${observed.observations.length} target${observed.observations.length === 1 ? "" : "s"}`
-          : `${observed.reason} · ${observed.observations.filter((item) => item.waitStatus !== undefined).length}/${observed.observations.length} settled`
-        : failed ? "failed" : "completed";
-      return renderQuietTeammateAux("observe", rest, failed ? "failure" : "success", theme)
-        ?? auxToolResultFallback(result, theme);
+    renderResult(result, options, theme, context) {
+      return renderObserveResult(result, options, theme, context.isError);
     },
   };
 
   const localObserveTool: ToolDefinition<typeof LocalObserveParams, { output: string[]; result: ObserveResult }> = {
     ...observeTool,
+    prepareArguments: undefined,
     description: LOCAL_OBSERVE_DESCRIPTION,
     promptSnippet: LOCAL_OBSERVE_SNIPPET,
     promptGuidelines: LOCAL_OBSERVE_GUIDELINES,
@@ -7030,7 +8927,439 @@ export default function registerTeammateExtension(
     },
   };
 
-  // --- LLM tool: teammate-monitor (status + wait only) ---
+  // --- LLM tool: monitor (normalized window state; Monitor-exclusive) ---
+
+  const captureMonitorQueryAuthority = (): MonitorQueryAuthorityFence | undefined => {
+    const root = captureRootSessionFence();
+    const monitor = captureMonitorCommunication();
+    if (!root.sessionId || !root.workspaceId || !root.sourceId || !monitor
+      || !ownsRootSessionFence(root) || !ownsMonitorCommunication(monitor)) return undefined;
+    return Object.freeze({
+      rootGeneration: root.generation,
+      sessionId: root.sessionId,
+      workspaceId: root.workspaceId,
+      sourceId: root.sourceId,
+      monitorGeneration: monitor.generation,
+    });
+  };
+
+  const ownsMonitorQueryAuthority = (capture: MonitorQueryAuthorityFence): boolean =>
+    ownsRootSessionFence({
+      generation: capture.rootGeneration,
+      sessionId: capture.sessionId,
+      workspaceId: capture.workspaceId,
+      sourceId: capture.sourceId,
+    })
+    && ownsMonitorCommunication({ generation: capture.monitorGeneration });
+
+  const monitorIdentityForEndpoint = (endpoint: SessionEndpoint): MonitorWindowIdentityV1 => ({
+    workspaceId: endpoint.workspaceId,
+    ownerId: endpoint.ownerId,
+    ownerNonce: endpoint.ownerNonce,
+    endpointId: endpoint.id,
+  });
+
+  const sameMonitorWindowIdentity = (
+    left: MonitorWindowIdentityV1,
+    right: MonitorWindowIdentityV1,
+  ): boolean => left.workspaceId === right.workspaceId
+    && left.ownerId === right.ownerId
+    && left.ownerNonce === right.ownerNonce
+    && left.endpointId === right.endpointId;
+
+  const boundedMonitorTimelineText = (value: string, maximum = 512): string => {
+    const normalized = value.replace(/\s+/g, " ").trim();
+    return normalized.length > maximum ? `${normalized.slice(0, maximum - 1)}…` : normalized;
+  };
+
+  const monitorTimelineForWindow = (
+    owner: WorkspaceOwnerSnapshot | undefined,
+    thread: readonly WindowThreadEntry[],
+  ): MonitorQueryTimelineGroup[] => {
+    const groups: MonitorQueryTimelineGroup[] = [];
+    if (owner?.mainProgress?.events.length) {
+      groups.push({
+        group: "root-session",
+        entries: owner.mainProgress.events.map((event) => event.kind === "assistant"
+          ? { at: event.at, label: "assistant", detail: boundedMonitorTimelineText(event.text) }
+          : event.kind === "tool"
+            ? { at: event.at, label: `tool ${event.toolName}`, detail: event.status }
+            : { at: event.at, label: "lifecycle", detail: event.phase }),
+      });
+    }
+    if (owner?.agents.length) {
+      groups.push({
+        group: "agents",
+        entries: owner.agents.map((agent) => ({
+          at: agent.lastActivityAt,
+          label: agent.name ?? agent.correlationId,
+          detail: boundedMonitorTimelineText([agent.agent, agent.status, agent.summary].filter(Boolean).join(" · ")),
+        })),
+      });
+    }
+    if (thread.length) {
+      groups.push({
+        group: "delivery",
+        entries: thread.map((entry) => ({
+          at: entry.updatedAt,
+          label: `${entry.direction} ${entry.status}`,
+          detail: boundedMonitorTimelineText(entry.body),
+        })),
+      });
+    }
+    return groups;
+  };
+
+  const buildMonitorQuerySnapshot = async (
+    authority: MonitorQueryAuthorityFence,
+    signal: AbortSignal,
+  ): Promise<MonitorQuerySnapshot> => {
+    if (!ownsMonitorQueryAuthority(authority)) throw new Error("Monitor query authority is stale before refresh.");
+    await workspacePeerLifecycle;
+    if (!ownsMonitorQueryAuthority(authority)) throw new Error("Monitor query authority changed during workspace lifecycle wait.");
+    const publisher = workspacePeerPublisher;
+    if (!publisher) throw new Error("Workspace peer discovery is unavailable.");
+    const ownsWorkspaceCapture = (): boolean =>
+      workspacePeerPublisher === publisher && ownsMonitorQueryAuthority(authority);
+    const workspaceDiscovery = await discoverWorkspacePeers(publisher.identity, {
+      cleanupStale: true,
+      includeSelf: true,
+    });
+    if (!ownsWorkspaceCapture()) throw new Error("Monitor query authority changed during workspace refresh.");
+    const workspaceOwners = workspaceDiscovery.peers;
+    workspacePeerOwners = workspaceOwners.filter((owner) => owner.ownerId !== publisher.identity.ownerId);
+    reconcileManagedWindowOwners();
+    refreshSessionEndpointDirectory();
+
+    let remoteBinding = currentRemoteMonitorBinding(remoteMonitorBinding) ? remoteMonitorBinding : undefined;
+    try {
+      remoteBinding ??= ensureRemoteMonitorBinding();
+      await remoteBinding.windows.list(signal);
+      if (!currentRemoteMonitorBinding(remoteBinding) || !ownsWorkspaceCapture()) {
+        throw new Error("Monitor query authority changed during remote window refresh.");
+      }
+    } catch (error) {
+      if (!ownsWorkspaceCapture()) throw error;
+      logDiagnosticWarn("[pi-maestro-teammate] monitor remote window refresh degraded:", sanitizeRemoteMonitorError(error, "monitor query"));
+      remoteBinding = currentRemoteMonitorBinding(remoteBinding) ? remoteBinding : undefined;
+    }
+    refreshSessionEndpointDirectory(true);
+
+    const endpoints = [...selectMonitorVisibleRootEndpoints(
+      monitorRegistry.listEndpoints(),
+      publisher.identity,
+      workspaceOwners,
+    )];
+    const remoteRunByEndpoint = new Map<string, RemoteMonitorRunListing>();
+    for (const [index, run] of currentRemoteMonitorRuns().entries()) {
+      const endpointId = `monitor-remote-run/v1/${encodeURIComponent(run.targetId)}/${encodeURIComponent(run.runId)}/${run.generation}`;
+      const status: SessionEndpoint["status"] = run.status === "waiting"
+        ? "sleeping"
+        : run.status === "completed" || run.status === "failed" || run.status === "cancelled" || run.status === "lost"
+          ? "settled"
+          : "running";
+      const contentRevision = createHash("sha256").update(JSON.stringify({
+        status: run.status,
+        sequence: run.lastSequence,
+        summary: run.summary,
+      }), "utf8").digest("hex");
+      const endpoint: SessionEndpoint = {
+        version: SESSION_ENDPOINT_VERSION,
+        id: endpointId,
+        kind: "root",
+        scope: "ssh-window",
+        transport: "remote-workspace-rpc-v1",
+        status,
+        capabilities: ["inspect", "message", "steer", "follow_up"],
+        ordinal: endpoints.length + index,
+        contentRevision,
+        workspaceId: authority.workspaceId,
+        ownerId: run.workerId,
+        ownerNonce: run.instanceNonce,
+        sourceId: run.workerId,
+        generation: run.generation,
+        workspaceRef: run.targetId,
+        target: run.target,
+        routeAuthority: { kind: "ssh", authorityId: run.targetId, instanceNonce: run.instanceNonce },
+        ...(run.name === undefined ? {} : { name: run.name, sessionName: run.name }),
+        ...(run.summary === undefined ? {} : { summary: run.summary }),
+      };
+      endpoints.push(endpoint);
+      remoteRunByEndpoint.set(endpointId, run);
+    }
+    const capturedOwners = new Map<string, WorkspaceOwnerSnapshot>();
+    const capturedRemoteWindows = new Map<string, RemoteWindowCapture>();
+    for (const endpoint of endpoints) {
+      if (endpoint.scope !== "local" && endpoint.scope !== "workspace-peer") continue;
+      const owner = workspaceOwners.find((candidate) =>
+        candidate.workspaceId === endpoint.workspaceId
+        && candidate.ownerId === endpoint.ownerId
+        && candidate.ownerNonce === endpoint.ownerNonce
+      );
+      if (owner) capturedOwners.set(endpoint.id, owner);
+    }
+
+    if (remoteBinding) {
+      await Promise.all(endpoints.filter((endpoint) =>
+        endpoint.scope === "ssh-window" && !remoteRunByEndpoint.has(endpoint.id)
+      ).map(async (endpoint) => {
+        const target = endpoint.target;
+        if (!target) return;
+        try {
+          const observed = await remoteBinding!.windows.observe(target);
+          if (!currentRemoteMonitorBinding(remoteBinding) || !ownsWorkspaceCapture()) {
+            throw new Error("Monitor query authority changed during remote owner read.");
+          }
+          if (observed.owner.workspaceId === endpoint.workspaceId
+            && observed.owner.ownerId === endpoint.ownerId
+            && observed.owner.ownerNonce === endpoint.ownerNonce
+            && observed.capture.workspaceRef === endpoint.workspaceRef
+            && observed.capture.authorityId === endpoint.routeAuthority?.authorityId
+            && observed.capture.gatewayWorkerId === endpoint.sourceId
+            && observed.capture.gatewayInstanceNonce === endpoint.routeAuthority?.instanceNonce
+            && observed.capture.generation === endpoint.generation) {
+            capturedOwners.set(endpoint.id, observed.owner);
+            capturedRemoteWindows.set(endpoint.id, observed.capture);
+          }
+        } catch (error) {
+          if (!ownsWorkspaceCapture()) throw error;
+          logDiagnosticWarn(`[pi-maestro-teammate] monitor owner facet degraded for ${target}:`, sanitizeRemoteMonitorError(error, "owner read"));
+        }
+      }));
+    }
+    if (!ownsWorkspaceCapture()) throw new Error("Monitor query authority changed during owner reads.");
+
+    const threadSnapshot = [...monitorRegistry.thread.list()];
+    const reductionItems: MonitorWindowReductionItemV1[] = [];
+    const facetTargets: MonitorWindowFacetTargetV1[] = [];
+    const targetMetadata: Array<{
+      endpoint: SessionEndpoint;
+      identity: MonitorWindowIdentityV1;
+      target: string;
+      aliases: string[];
+      owner?: WorkspaceOwnerSnapshot;
+      thread: WindowThreadEntry[];
+      workRef?: { kind: string; id: string };
+      timeline?: MonitorQueryTimelineGroup[];
+    }> = [];
+
+    for (const endpoint of endpoints) {
+      const identity = monitorIdentityForEndpoint(endpoint);
+      const owner = capturedOwners.get(endpoint.id);
+      const remoteRun = remoteRunByEndpoint.get(endpoint.id);
+      const exactThread = remoteRun ? [] : threadSnapshot.filter((entry) =>
+        entry.workspaceId === identity.workspaceId
+        && entry.peerOwnerId === identity.ownerId
+        && entry.peerOwnerNonce === identity.ownerNonce
+      );
+      const managedWindow = remoteRun ? undefined : [...managedWindows.values()].find((candidate) =>
+        candidate.ownerId === identity.ownerId && candidate.ownerNonce === identity.ownerNonce
+      );
+      const latestOutgoing = [...exactThread].reverse().find((entry) => entry.direction === "outgoing");
+      const messageId = managedWindow?.completionHandle?.requestMessageId ?? latestOutgoing?.messageId;
+      const workRef = remoteRun
+        ? { kind: "remote-run", id: remoteRun.runId }
+        : messageId ? { kind: "message", id: messageId } : undefined;
+      const target = endpoint.scope === "ssh-window" ? (endpoint.target ?? endpoint.id) : `owner:${identity.ownerId}`;
+      const aliases = [endpoint.id, identity.ownerId, endpoint.sessionName, managedWindow?.name, remoteRun?.name]
+        .filter((value): value is string => Boolean(value) && value !== target);
+      const managed: MonitorManagedWindowEvidenceV1 | undefined = remoteRun
+        ? {
+            target: { identity },
+            metadata: {
+              name: remoteRun.name ?? remoteRun.target,
+              sessionName: remoteRun.name ?? remoteRun.target,
+              ...(remoteRun.objective === undefined ? {} : { objective: remoteRun.objective }),
+              presentation: "headless",
+              management: "monitor",
+              startedAt: remoteRun.createdAt,
+            },
+          }
+        : managedWindow
+          ? {
+              target: { identity },
+              metadata: {
+                name: managedWindow.name,
+                sessionName: managedWindow.sessionName,
+                objective: managedWindow.objective,
+                presentation: managedWindow.presentation,
+                management: managedWindow.management,
+                ...(managedWindow.pid === undefined ? {} : { pid: managedWindow.pid }),
+                startedAt: managedWindow.startedAt,
+                ...(managedWindow.launchError === undefined ? {} : { launchError: managedWindow.launchError }),
+              },
+            }
+          : undefined;
+      const delivery: MonitorWindowThreadEvidenceV1[] = workRef && !remoteRun
+        ? exactThread.map((entry) => ({ target: { identity, workRef }, entry }))
+        : [];
+      const completion: MonitorWindowCompletionEvidenceV1[] = remoteRun && workRef
+        && (remoteRun.status === "completed" || remoteRun.status === "failed" || remoteRun.status === "cancelled" || remoteRun.status === "lost")
+        ? [{
+            target: { identity, workRef },
+            source: "exact-report",
+            outcome: remoteRun.status === "completed" ? "completed" : remoteRun.status === "cancelled" ? "cancelled" : "failed",
+            revision: `${remoteRun.generation}:${remoteRun.lastSequence}:${remoteRun.status}`,
+            completedAt: remoteRun.updatedAt,
+            ...(remoteRun.summary === undefined ? {} : { summary: remoteRun.summary }),
+          }]
+        : managedWindow?.terminalResult && workRef
+          ? [{
+              target: { identity, workRef },
+              source: "canonical-completion",
+              outcome: managedWindow.terminalResult.outcome,
+              revision: workspaceWindowTerminalPublicationId(managedWindow.terminalResult.requestMessageId),
+              completedAt: managedWindow.terminalResult.settledAt,
+              ...((managedWindow.terminalResult.finalText ?? managedWindow.terminalResult.error) === undefined
+                ? {}
+                : { summary: managedWindow.terminalResult.finalText ?? managedWindow.terminalResult.error }),
+            }]
+          : [];
+      const remoteTimeline: MonitorQueryTimelineGroup[] | undefined = remoteRun && remoteBinding
+        ? [{
+            group: "remote-run",
+            entries: (remoteBinding.session.observation(remoteRun.target, { detail: "full", lines: 200 }).detail ?? [])
+              .map((line) => ({ label: boundedMonitorTimelineText(line) })),
+          }]
+        : undefined;
+      reductionItems.push({ endpoint, owner, managed, workRef, delivery, completion });
+      facetTargets.push({ identity });
+      if (workRef) facetTargets.push({ identity, workRef });
+      targetMetadata.push({ endpoint, identity, target, aliases, owner, thread: exactThread, workRef, timeline: remoteTimeline });
+    }
+
+    const facets = await readMonitorWindowFacets({
+      version: MONITOR_WINDOW_STATE_VERSION,
+      targets: facetTargets,
+    }, (message) => logDiagnosticWarn(`[pi-maestro-teammate] ${message}`), {
+      signal,
+      timeoutMs: MONITOR_WINDOW_FACET_READ_TIMEOUT_MS,
+    });
+    if (!ownsWorkspaceCapture()) throw new Error("Monitor query authority changed during facet reads.");
+
+    const remoteWindowRevalidationTargets = reductionItems.flatMap((item) => {
+      if (item.endpoint.scope !== "ssh-window" || remoteRunByEndpoint.has(item.endpoint.id)) return [];
+      const target = item.endpoint.target;
+      const startingCapture = capturedRemoteWindows.get(item.endpoint.id);
+      // Initial SSH observe is fail-soft: only a successfully captured window
+      // participates in the final fail-closed rotation sweep.
+      if (!target || !startingCapture) return [];
+      return [{ endpointId: item.endpoint.id, target, startingCapture }];
+    });
+    const finalRemoteBinding = remoteWindowRevalidationTargets.length > 0 ? remoteBinding : undefined;
+    if (remoteWindowRevalidationTargets.length > 0 && !finalRemoteBinding) {
+      throw new Error("Remote Monitor binding changed during snapshot reduction.");
+    }
+    const [remoteWindowObservations, finalWorkspaceDiscovery] = await Promise.all([
+      finalRemoteBinding
+        ? observeMonitorRemoteWindowsForRevalidation(
+            remoteWindowRevalidationTargets,
+            {
+              observe: (target) => finalRemoteBinding.windows.observe(target),
+              isCurrent: () => currentRemoteMonitorBinding(finalRemoteBinding) && ownsWorkspaceCapture(),
+            },
+          )
+        : Promise.resolve([]),
+      discoverWorkspacePeers(publisher.identity, { includeSelf: true }),
+    ]);
+    if (!ownsWorkspaceCapture()
+      || (finalRemoteBinding !== undefined && !currentRemoteMonitorBinding(finalRemoteBinding))) {
+      throw new Error("Monitor query authority changed during final owner revalidation.");
+    }
+    if (finalRemoteBinding) {
+      revalidateMonitorRemoteWindowCaptures(
+        remoteWindowObservations,
+        (target) => finalRemoteBinding.windows.capture(target),
+      );
+    }
+    const finalVisibleWorkspaceEndpoints = new Map(selectMonitorVisibleRootEndpoints(
+      monitorRegistry.listEndpoints(),
+      publisher.identity,
+      finalWorkspaceDiscovery.peers,
+    ).filter((endpoint) => endpoint.scope === "local" || endpoint.scope === "workspace-peer")
+      .map((endpoint) => [endpoint.id, endpoint] as const));
+
+    for (const item of reductionItems) {
+      const identity = monitorIdentityForEndpoint(item.endpoint);
+      const remoteRun = remoteRunByEndpoint.get(item.endpoint.id);
+      if (remoteRun) {
+        const binding = remoteBinding;
+        const current = binding && currentRemoteMonitorBinding(binding) ? binding.session.capture(remoteRun.target) : undefined;
+        if (!current
+          || current.workerId !== remoteRun.workerId
+          || current.instanceNonce !== remoteRun.instanceNonce
+          || current.generation !== remoteRun.generation
+          || current.monitorOwnerNonce !== binding?.session.monitorOwnerNonce) {
+          throw new Error(`Remote Monitor run ${remoteRun.target} changed owner during snapshot reduction.`);
+        }
+      } else if (item.endpoint.scope !== "ssh-window") {
+        const current = monitorRegistry.directory.get(item.endpoint.id);
+        const finalEndpoint = finalVisibleWorkspaceEndpoints.get(item.endpoint.id);
+        if (!current
+          || !finalEndpoint
+          || !sameMonitorRootSessionClaim(item.endpoint, finalEndpoint)
+          || !sameMonitorRootSessionClaim(finalEndpoint, current)
+          || !sameMonitorWindowIdentity(identity, monitorIdentityForEndpoint(current))) {
+          throw new Error(`Monitor window ${item.endpoint.id} changed owner during snapshot reduction.`);
+        }
+      }
+      item.facets = facets.filter((facet) => sameMonitorWindowIdentity(facet.target.identity, identity));
+    }
+    if (!ownsWorkspaceCapture()) throw new Error("Monitor query authority changed during snapshot reduction.");
+
+    const stateSnapshot = reduceMonitorWindowStateV1({ observedAt: Date.now(), windows: reductionItems });
+    return {
+      state: stateSnapshot,
+      targets: targetMetadata.map((metadata) => ({
+        target: metadata.target,
+        aliases: metadata.aliases,
+        identity: metadata.identity,
+        timeline: metadata.timeline ?? monitorTimelineForWindow(metadata.owner, metadata.thread),
+      })),
+    };
+  };
+
+  const monitorQueryDependencies = {
+    captureAuthority: captureMonitorQueryAuthority,
+    isAuthorityCurrent: ownsMonitorQueryAuthority,
+    read: buildMonitorQuerySnapshot,
+  };
+  const executeMonitorQuery = (params: Parameters<typeof runMonitorQuery>[0], signal: AbortSignal) =>
+    runMonitorQuery(params, monitorQueryDependencies, signal);
+
+  const windowMonitorTool: ToolDefinition<typeof MonitorQueryParams, ReturnType<typeof runMonitorQuery> extends Promise<infer Result> ? Result : never> = {
+    name: "monitor",
+    label: "Monitor Windows",
+    renderShell: "self",
+    description: `Read normalized window-domain state in the active root Monitor generation.
+
+Use list for an attention-first overview, get for one complete normalized window card, and wait for one window's change, attention, or settled condition. This read-only tool does not expose provider transcripts or multi-target barriers. Use observe when you need raw provider snapshots, turns/todos/diagnose views, or an all/any/count barrier.`,
+    promptSnippet: "List, inspect, or wait on normalized Monitor window state.",
+    promptGuidelines: [
+      "Use monitor for ordinary window status and attention; use observe only for provider-level diagnostics or multi-target barriers.",
+      "Retain the exact target and cursor returned by monitor; stale results mean the owner or Monitor generation changed and must be listed again.",
+      "Queued or accepted delivery is not model consumption; only injected or replied state proves consumption.",
+    ],
+    parameters: MonitorQueryParams,
+    async execute(_id: string, params, signal: AbortSignal) {
+      const query = await executeMonitorQuery(params, signal);
+      const output = formatMonitorQueryResult(query);
+      return {
+        content: [{ type: "text", text: output.join("\n") }],
+        isError: query.status !== "ok",
+        details: query,
+      };
+    },
+    renderCall(_args, theme, context) {
+      if (context.isPartial === false) return new Text("", 0, 0);
+      return auxToolCallFallback("monitor", theme);
+    },
+    renderResult(result, options, theme, context) {
+      return renderMonitorResult(result, options, theme, context.isError);
+    },
+  };
+
+  // --- LLM tool: teammate-monitor (legacy status + wait only) ---
 
   const monitorTool: ToolDefinition<typeof TeammateMonitorParams, { output: string[] }> = {
     name: "teammate-monitor",
@@ -7118,37 +9447,130 @@ export default function registerTeammateExtension(
 
   interface WorkspaceWindowToolWindow {
     name: string;
+    provider: ManagedWindowProvider;
+    herdrSession?: string;
     presentation: ManagedWindowPresentation;
     status: "launching" | "running" | "disconnected" | "failed";
     objective: string;
     owner?: string;
     pid?: number;
+    handle?: WorkspaceWindowCompletionHandle;
   }
 
   interface WorkspaceWindowToolDetails {
     action: WorkspaceWindowToolParams["action"];
     windows: WorkspaceWindowToolWindow[];
+    handle?: WorkspaceWindowCompletionHandle;
   }
 
   function workspaceWindowSnapshots(): WorkspaceWindowToolWindow[] {
     return [...managedWindows.values()].map((window) => {
       const owner = exactManagedWindowOwner(window);
+      const nativeHeadlessRunning = window.runtime.provider === "native"
+        && window.presentation === "headless"
+        && window.runtime.child.exitCode === null;
       const status: WorkspaceWindowToolWindow["status"] = window.launchError
         ? "failed"
-        : owner || (window.presentation === "headless" && window.child.exitCode === null)
+        : owner || nativeHeadlessRunning
           ? "running"
           : window.ownerId
             ? "disconnected"
             : "launching";
       return {
         name: window.name,
+        provider: window.runtime.provider,
+        ...(window.runtime.provider === "herdr" ? { herdrSession: window.runtime.capture.herdrSession } : {}),
         presentation: window.presentation,
         status,
         objective: window.objective,
         ...(owner ? { owner: `owner:${owner.ownerId}`, pid: owner.pid } : {}),
+        ...(window.completionHandle ? { handle: window.completionHandle } : {}),
       };
     });
   }
+
+  const monitorWindowLifecycle = new MonitorWindowLifecycleService<
+    MonitorQueryAuthorityFence,
+    ManagedWindow,
+    WorkspaceOwnerSnapshot,
+    WorkspaceWindowCompletionHandle,
+    SessionMessageResult
+  >({
+    captureAuthority: captureMonitorQueryAuthority,
+    isAuthorityCurrent: ownsMonitorQueryAuthority,
+    createHandle: () => workspaceWindowCompletionHandle(randomUUID().replace(/-/g, "")),
+    spawn: (
+      request: MonitorWindowCreateRequest,
+      authority: MonitorQueryAuthorityFence,
+      signal: AbortSignal,
+    ) => spawnManagedWindow(
+      request.name,
+      request.objective,
+      request.cwd,
+      request.presentation,
+      managedWindowSessionName(request.name),
+      undefined,
+      "monitor",
+      {
+        provider: request.provider ?? "native",
+        herdrSession: request.herdrSession ?? "default",
+        authorize: () => ownsMonitorQueryAuthority(authority),
+        signal,
+      },
+    ),
+    isCurrentWindow: (window) => managedWindows.get(window.name) === window,
+    waitForOwner: waitForManagedWindowOwner,
+    refreshOwners: async () => { await refreshWorkspacePeerOwnersStrict(); },
+    exactOwner: exactManagedWindowOwner,
+    sameOwner: (left, right) => left.workspaceId === right.workspaceId
+      && left.ownerId === right.ownerId
+      && left.ownerNonce === right.ownerNonce
+      && left.pid === right.pid
+      && left.sessionName === right.sessionName,
+    bindHandle: (window, handle) => { window.completionHandle = handle; },
+    deliverObjective: ({ request, owner, handle, signal, authorize }) => routeSessionMessage({
+      selector: `owner:${owner.ownerId}`,
+      message: request.objective,
+      mode: "follow_up",
+      messageId: handle.requestMessageId,
+      traceId: handle.correlationId,
+      source: "monitor",
+      messageKind: "request",
+      terminalResultRequested: true,
+      targetCorrelationId: WORKSPACE_MAIN_SESSION_MARKER,
+      authorize,
+      signal,
+    }),
+    deliveryState: (delivery) => ({
+      published: delivery.receipt?.publicationStage === "published"
+        || delivery.receipt?.publicationStage === "accepted",
+      accepted: delivery.delivered && delivery.receipt?.publicationStage === "accepted",
+      ...(delivery.error === undefined ? {} : { error: delivery.error }),
+    }),
+    commitPublished: (window, handle) => {
+      const requestEntry = sessionHostRegistry?.thread.get(handle.requestMessageId, "outgoing");
+      if (!requestEntry || requestEntry.terminalResultRequested !== true) {
+        throw new Error(`Terminal result request for window "${window.name}" was published without its outgoing journal entry.`);
+      }
+      window.terminalDeadlineAt = requestEntry.createdAt + MANAGED_WINDOW_TERMINAL_DEADLINE_MS;
+      if (window.runtime.provider === "native"
+        && (window.runtime.child.exitCode !== null || window.runtime.child.signalCode !== null)) {
+        armManagedWindowTerminalFallback(window, {
+          outcome: "failed",
+          error: `Workspace worker runtime exited before terminal setup acknowledgement (code ${window.runtime.child.exitCode ?? "?"}, signal ${window.runtime.child.signalCode ?? "none"}).`,
+        });
+      }
+    },
+    lookup: (name) => managedWindows.get(name),
+    handleOf: (window) => window.completionHandle,
+    isMonitorManaged: (window) => window.management === "monitor",
+    markCloseRequested: (window, requested) => { window.terminalCloseRequested = requested; },
+    stopExact: stopExactManagedWindow,
+    finalizeCancelled: (window, message) => finalizeManagedWindowTerminal(window, {
+      outcome: "cancelled",
+      error: message,
+    }),
+  });
 
   const workspaceWindowTool: ToolDefinition<typeof WorkspaceWindowParams, WorkspaceWindowToolDetails> = {
     name: "workspace-window",
@@ -7156,13 +9578,14 @@ export default function registerTeammateExtension(
     renderShell: "self",
     description: `Create, list, or close Pi worker windows owned by the active Monitor coordinator.
 
-This lifecycle tool is available only after the user enters Monitor mode with /monitor. Create opens an interactive terminal by default, waits for exact workspace-peer registration, and automatically binds the new window for supervision. Close is restricted to windows created by this Monitor session; discovered external peer windows can be messaged or observed but cannot be closed. Closed windows keep their persisted messages readable through teammate-list view=inbox.`,
+This lifecycle tool is available only after the user enters Monitor mode with /monitor. Create uses the native provider by default; provider=herdr creates an interactive Pi workspace in an already-running local Herdr session. Both providers wait for exact workspace-peer registration, return the exact owner target for observation and messaging, and provide an optional canonical completion handle. Close is restricted to exact windows created by this Monitor session; discovered external peer windows can be messaged or observed but cannot be closed. Terminal results remain retrievable after process exit through the handle's immutable agent:// resource; result bodies are not inlined into completion notices.`,
     promptSnippet: "Create, list, or close Monitor-owned Pi worker windows.",
     promptGuidelines: [
       "Use create only when the user's monitoring or coordination request requires a new worker window; do not create speculative workers.",
+      "Use provider=herdr only for an already-running local Herdr session. Herdr supports interactive presentation only and never starts or stops the Herdr server.",
       "The create call already delivers its objective to the worker. After create, do not resend that objective; use the returned owner target only for later corrections, new constraints, explicit response requests, or safety/lifecycle instructions.",
-      "Before close, collect needed results and close only Monitor-owned windows that no longer need to run.",
-      'After close, use teammate-list with view="inbox" to read the window\'s persisted messages if they are needed.',
+      "Before close, retain the returned completion handle. Closing pending work forms a canonical cancelled completion at the same immutable agent:// resource.",
+      "Read a settled result with the resource tool using the returned agent:// URI; completion notices contain only a status summary and that URI.",
     ],
     parameters: WorkspaceWindowParams,
     async execute(
@@ -7173,10 +9596,15 @@ This lifecycle tool is available only after the user enters Monitor mode with /m
       const result = (
         text: string,
         isError = false,
+        handle?: WorkspaceWindowCompletionHandle,
       ): TeammateToolResult<WorkspaceWindowToolDetails> => ({
         content: [{ type: "text", text }],
         ...(isError ? { isError: true } : {}),
-        details: { action: params.action, windows: workspaceWindowSnapshots() },
+        details: {
+          action: params.action,
+          windows: workspaceWindowSnapshots(),
+          ...(handle ? { handle } : {}),
+        },
       });
 
       const monitorCapture = captureMonitorCommunication();
@@ -7200,7 +9628,7 @@ This lifecycle tool is available only after the user enters Monitor mode with /m
         const windows = workspaceWindowSnapshots();
         if (windows.length === 0) return result("No Monitor-owned worker windows.");
         return result(windows.map((window) =>
-          `${window.status === "running" ? "■" : window.status === "launching" ? "□" : "✗"} ${window.name} · ${window.presentation} · ${window.status}${window.owner ? ` · ${window.owner}` : ""}`
+          `${window.status === "running" ? "■" : window.status === "launching" ? "□" : "✗"} ${window.name} · ${window.provider}${window.herdrSession ? `:${window.herdrSession}` : ""} · ${window.presentation} · ${window.status}${window.owner ? ` · ${window.owner}` : ""}`
         ).join("\n"));
       }
 
@@ -7208,64 +9636,32 @@ This lifecycle tool is available only after the user enters Monitor mode with /m
       if (!name) return result(`name is required for workspace-window ${params.action}.`, true);
 
       if (params.action === "close") {
-        const stopped = await stopManagedWindow(name);
-        if (!ownsMonitorCommunication(monitorCapture)) {
-          return result("Monitor mode ended during workspace-window close.", true);
-        }
-        if (!stopped.ok) return result(stopped.error ?? `Failed to close ${name}.`, true);
-        return result(`Closed Monitor-owned window ${name} (${stopped.status ?? "stopped"}).`);
+        const closed = await monitorWindowLifecycle.close(name);
+        if (!closed.ok) return result(closed.error ?? `Failed to close ${name}.`, true, closed.handle);
+        return result(`Closed Monitor-owned window ${name} (${closed.status ?? "stopped"}).`, false, closed.handle);
       }
 
       const objective = params.objective?.trim();
       if (!objective) return result("objective is required for workspace-window create.", true);
 
       const presentation = params.presentation ?? "interactive";
-      const sessionName = managedWindowSessionName(name);
-      const spawned = await spawnManagedWindow(
+      const provider = params.provider ?? "native";
+      const created = await monitorWindowLifecycle.create({
         name,
         objective,
-        state.baseCwd || process.cwd(),
+        cwd: state.baseCwd || process.cwd(),
         presentation,
-        sessionName,
-      );
-      if (!spawned.ok || !spawned.window) return result(spawned.error ?? `Failed to create ${name}.`, true);
-
-      try {
-        const owner = await waitForManagedWindowOwner(spawned.window, signal);
-        if (!ownsMonitorCommunication(monitorCapture)) {
-          throw new Error(`Monitor mode ended before window "${name}" could be admitted.`);
-        }
-        if (managedWindows.get(name) !== spawned.window || !exactManagedWindowOwner(spawned.window)) {
-          throw new Error(`window "${name}" changed owner before Monitor binding.`);
-        }
-
-        const request = monitorBindingRequest(owner, "auto");
-        if (!request) throw new Error(`window "${name}" changed endpoint before Monitor binding.`);
-        const bound = await monitorControllerInstance.bind([request]);
-        if (!ownsMonitorCommunication(monitorCapture)) {
-          throw new Error(`Monitor mode ended while window "${name}" was being bound.`);
-        }
-        syncMonitorRegistryBindings();
-        if (bound.bound.length === 0) {
-          throw new Error(bound.errors[0]?.error ?? `Failed to bind managed window "${name}".`);
-        }
-
-        await refreshWorkspacePeerOwnersStrict();
-        if (!ownsMonitorCommunication(monitorCapture)) {
-          throw new Error(`Monitor mode ended before window "${name}" binding was published.`);
-        }
-        if (managedWindows.get(name) !== spawned.window || !exactManagedWindowOwner(spawned.window)) {
-          throw new Error(`window "${name}" changed owner after Monitor binding.`);
-        }
-        return result(`Created and bound ${presentation} worker window ${name} as owner:${owner.ownerId}.`);
-      } catch (error) {
-        const failure = error instanceof Error ? error.message : String(error);
-        const cleanup = await stopManagedWindow(name);
-        const cleanupText = cleanup.ok
-          ? `setup was rolled back (${cleanup.status ?? "stopped"})`
-          : `ownership record retained: ${cleanup.error ?? "reclamation not proven"}`;
-        return result(`${failure}; ${cleanupText}.`, true);
+        provider,
+        ...(provider === "herdr" ? { herdrSession: params.herdrSession ?? "default" } : {}),
+      }, signal);
+      if (!created.ok || !created.owner || !created.handle) {
+        return result(created.error ?? `Failed to create ${name}.`, true, created.handle);
       }
+      return result(
+        `Created ${provider} ${presentation} worker window ${name} as owner:${created.owner.ownerId}. Result: ${created.handle.resource}`,
+        false,
+        created.handle,
+      );
     },
     renderCall(_args, theme, context) {
       if (context.isPartial === false) return new Text("", 0, 0);
@@ -7392,8 +9788,9 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
   monitorToolExposure = new MonitorToolExposureController(pi, {
     local: [sendTool, localListTool, localObserveTool],
     monitor: [sendTool, listTool, observeTool],
-    exclusiveNames: ["workspace-window", "remote-worker"],
+    exclusiveNames: ["monitor", "workspace-window", "remote-worker"],
   });
+  pi.registerTool(windowMonitorTool);
   pi.registerTool(workspaceWindowTool);
   pi.registerTool(remoteWorkerTool);
   if (exposeLegacyObservationTools()) {
@@ -7446,7 +9843,7 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
           const finish = (value: T): void => {
             disposePanel();
             interactivePanelActive = false;
-            updateAgentWidget();
+            scheduleAgentWidgetUpdate();
             done(value);
           };
 
@@ -7455,13 +9852,14 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
             render: (width: number) => {
               const lines = panel?.render(width) ?? [];
               const inner = Math.max(1, Math.min(width, 60) - 2);
-              const edge = "─".repeat(inner);
-              const border = (glyph: string) => theme.bg("customMessageBg", theme.fg("borderMuted", glyph));
-              const fill = (line: string): string => {
-                const fitted = truncateToWidth(line, inner, "…");
-                return theme.bg("customMessageBg", " " + fitted + " ".repeat(Math.max(0, inner - visibleWidth(fitted))) + " ");
-              };
-              return [border(`╭${edge}╮`), ...lines.map(fill), border(`╰${edge}╯`)];
+              const frameWidth = inner + 2;
+              return makeOverlayFrame(
+                lines.map((line) => truncateToWidth(line, inner, "…")),
+                frameWidth,
+                theme,
+                ATTACH_GLYPHS,
+                { measure: visibleWidth, clip: truncateToWidth },
+              );
             },
             handleInput: (data: string) => {
               panel?.handleInput(data === "\x03" ? "\x1b" : data);
@@ -7477,7 +9875,7 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
       );
     } catch (error) {
       interactivePanelActive = false;
-      updateAgentWidget();
+      scheduleAgentWidgetUpdate();
       throw error;
     }
   }
@@ -7485,7 +9883,7 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
   async function showAttachOverlay(
     target: ActiveAgent | string,
     ctx: ExtensionContext,
-    initialTranscript = false,
+    initialTranscript = true,
     opts: { readOnly?: boolean } = {},
   ): Promise<void> {
     // A capturing overlay must preempt any active Cockpit split-pane resize:
@@ -7495,6 +9893,14 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
     const agent = typeof target === "string" ? state.activeRuns.get(target) : target;
     if (!agent) {
       ctx.ui.notify(tuiT("extension.agentInactive"), "error");
+      return;
+    }
+
+    // Single-owner: when Cockpit owns the agent surfaces, hand the attach
+    // request to Cockpit's AgentOverlay; the native overlay stays for the
+    // Cockpit-absent path and for read-only history views.
+    if (cockpitOwnsAgents && !opts.readOnly) {
+      pi.events.emit(TEAMMATE_OPEN_AGENT_EVENT, { correlationId: agent.correlationId });
       return;
     }
 
@@ -7531,6 +9937,8 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
               outputLog: targetAgent.outputLog,
             }),
           initialTranscript,
+          undefined,
+          _theme,
         );
         overlay.setRequestRender(() => tui.requestRender());
 
@@ -7630,7 +10038,7 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
       );
     } finally {
       interactivePanelActive = false;
-      updateAgentWidget();
+      scheduleAgentWidgetUpdate();
     }
   }
 
@@ -7797,6 +10205,12 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
     }
   }
 
+  function abortRootSessionAgents(): void {
+    for (const [cid, run] of [...state.activeRuns]) {
+      killAgent(state, cid, run.name);
+    }
+  }
+
   function teardownRootSession(): void {
     // The shutdown hook has already fenced the outgoing generation. This phase
     // reclaims its requests, processes, and UI state without advancing it twice.
@@ -7810,13 +10224,22 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
     state.cancelledProxyDispatches?.clear();
     stopWidgetTimer();
     stopWakeableEvictionTimer();
-    for (const [cid, run] of [...state.activeRuns]) {
-      killAgent(state, cid, run.name);
-    }
+    abortRootSessionAgents();
     state.namedAgents.clear();
     state.currentSessionId = null;
+    state.currentWorkspaceId = undefined;
+    state.currentSourceId = undefined;
+    state.settlementOwner = undefined;
+    if (widgetUpdateTimer) {
+      clearTimeout(widgetUpdateTimer);
+      widgetUpdateTimer = null;
+    }
     widgetCtx?.ui.setWidget("teammate-agents", undefined);
+    agentWidgetInstalled = false;
     widgetCtx = null;
+    widgetAgents = [];
+    widgetTui = null;
+    lastWidgetRenderKey = undefined;
     setPersistentUi(undefined);
   }
 
@@ -7836,7 +10259,10 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
     }
   };
 
-  async function showTeammateControlCenter(ctx: ExtensionContext): Promise<void> {
+  async function showTeammateControlCenter(
+    ctx: ExtensionContext,
+    initialTab?: ControlCenterTab,
+  ): Promise<void> {
     const activeAgents = Array.from(state.activeRuns.values())
       .filter((agent) => agent.status !== "completed")
       .map((agent) => ({
@@ -7850,6 +10276,7 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
         cwd: agent.cwd,
       }));
     await showModelMappingOverlay(ctx, refreshModelCatalog(ctx).models, {
+      ...(initialTab ? { initialTab } : {}),
       agents: discoverAgents(ctx.cwd),
       activeAgents,
       modelHealth: sharedModelCircuitBreaker.snapshot(),
@@ -7868,7 +10295,12 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
   }
 
   let widgetCtx: ExtensionContext | null = null;
+  let agentWidgetInstalled = false;
   const teammateSettingsProvider = createTeammateSettingsProvider({
+    includeBackgroundStatusHeartbeat: !supportsNativeCacheWarming(PI_VERSION),
+    applyBackgroundStatusHeartbeatMs: (intervalMs) => {
+      backgroundStatusHeartbeat.setIntervalMs(intervalMs);
+    },
     openLegacySettings: async () => {
       if (!widgetCtx) return;
       await showTeammateControlCenter(widgetCtx);
@@ -7903,12 +10335,64 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
   };
 
   pi.registerCommand("teammate-models", {
-    description: "Open teammate roles, collaboration status, and model routing",
-    async handler(_args, ctx) {
-      preemptCockpitResize();
-      await showTeammateControlCenter(ctx);
-      tool.description = buildTeammateToolDescription(ctx.cwd);
-      pi.registerTool(tool);
+    description: "Open teammate roles, collaboration status, and model routing; pass a Profile to activate it",
+    getArgumentCompletions(prefix: string) {
+      const cwd = widgetCtx?.cwd;
+      if (!cwd) return null;
+      try {
+        const query = prefix.trimStart().toLowerCase();
+        const matches = listModelRoutingProfiles(cwd)
+          .filter((profile) =>
+            profile.id.toLowerCase().includes(query)
+            || profile.name.toLowerCase().includes(query)
+          )
+          .map((profile) => {
+            const states = [
+              profile.active ? "active for this project" : undefined,
+              profile.default ? "global default" : undefined,
+            ].filter((value): value is string => value !== undefined);
+            return {
+              value: profile.id,
+              label: `${profile.name} · ${profile.id}`,
+              description: states.join(" · ") || "saved routing template",
+            };
+          });
+        return matches.length > 0 ? matches : null;
+      } catch {
+        return null;
+      }
+    },
+    async handler(args, ctx) {
+      const reference = args.trim();
+      if (!reference) {
+        if (!supportsCustomOverlay(ctx)) {
+          const profiles = listModelRoutingProfiles(ctx.cwd)
+            .map((profile) => `${profile.id}${profile.active ? " (active)" : ""}`)
+            .join(", ");
+          ctx.ui.notify(
+            `teammate-models requires an interactive TUI. Activate a template headlessly with /teammate-models <id>. Available: ${profiles || "none"}`,
+            "warning",
+          );
+          return;
+        }
+        preemptCockpitResize();
+        await showTeammateControlCenter(ctx);
+        tool.description = buildTeammateToolDescription(ctx.cwd);
+        pi.registerTool(tool);
+        return;
+      }
+      try {
+        const selected = activateModelRoutingProfile(ctx.cwd, reference);
+        const profile = selected.global.profiles[selected.config.profileId]!;
+        ctx.ui.notify(
+          `Teammate model template "${profile.name}" (${selected.config.profileId}) activated for this project.`,
+          "info",
+        );
+        tool.description = buildTeammateToolDescription(ctx.cwd);
+        pi.registerTool(tool);
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
+      }
     },
   });
 
@@ -7922,14 +10406,13 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
     return "sleeping";
   }
 
-  function monitorSessionRows(): MonitorSessionRow[] {
-    const localAgents: MonitorSessionRow[] = [...state.activeRuns.values()].map((agent) => ({
+  function sessionSelectionRows(): SessionSelectionRow[] {
+    const localAgents: SessionSelectionRow[] = [...state.activeRuns.values()].map((agent) => ({
       correlationId: agent.correlationId,
       displayName: agent.name ?? agent.correlationId.slice(0, 8),
       agentRole: agent.agent,
       status: agent.status,
       idleSeconds: Math.round((Date.now() - agent.lastActivityAt) / 1000),
-      bound: monitorEngine.bindings.has(agent.correlationId),
       source: "local",
       kind: "agent",
       ownerId: "local",
@@ -7937,8 +10420,8 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
       depth: agent.depth,
       ...(agent.spawnedBy ? { parentCorrelationId: agent.spawnedBy } : {}),
     }));
-    const remoteRows = workspacePeerOwners.flatMap((owner): MonitorSessionRow[] => {
-      const windowRow: MonitorSessionRow = {
+    const remoteRows = workspacePeerOwners.flatMap((owner): SessionSelectionRow[] => {
+      const windowRow: SessionSelectionRow = {
         correlationId: `owner:${owner.ownerId}`,
         displayName: owner.sessionName ?? `window:${owner.ownerId.slice(0, 6)}`,
         agentRole: tuiT("extension.windowSummaryJobs", {
@@ -7947,50 +10430,43 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
         }),
         status: workspaceWindowLifecycle(owner).busy ? "running" : "sleeping",
         idleSeconds: 0,
-        bound: false,
-        source: owner.sessionName ?? `remote:${owner.ownerId.slice(0, 6)}`,
+          source: owner.sessionName ?? `remote:${owner.ownerId.slice(0, 6)}`,
         kind: "window",
         ownerId: owner.ownerId,
         bindable: true,
       };
-      const agentRows: MonitorSessionRow[] = owner.agents.map((agent) => {
-        const key = `${owner.ownerId}:${agent.correlationId}`;
-        return {
-          correlationId: key,
-          displayName: agent.name ?? agent.correlationId.slice(0, 8),
-          agentRole: agent.agent,
-          status: agent.status,
-          idleSeconds: Math.round((Date.now() - agent.lastActivityAt) / 1000),
-          bound: monitorEngine.bindings.has(key),
-          source: owner.sessionName ?? `remote:${owner.ownerId.slice(0, 6)}`,
-          kind: "agent",
-          ownerId: owner.ownerId,
-          bindable: false,
-          ...(agent.depth === undefined ? {} : { depth: agent.depth }),
-          ...(agent.parentCorrelationId ? { parentCorrelationId: agent.parentCorrelationId } : {}),
-        } satisfies MonitorSessionRow;
-      });
+      const agentRows: SessionSelectionRow[] = owner.agents.map((agent) => ({
+        correlationId: `owner:${owner.ownerId}:${agent.correlationId}`,
+        displayName: agent.name ?? agent.correlationId.slice(0, 8),
+        agentRole: agent.agent,
+        status: agent.status,
+        idleSeconds: Math.round((Date.now() - agent.lastActivityAt) / 1000),
+        source: owner.sessionName ?? `remote:${owner.ownerId.slice(0, 6)}`,
+        kind: "agent",
+        ownerId: owner.ownerId,
+        bindable: true,
+        ...(agent.depth === undefined ? {} : { depth: agent.depth }),
+        ...(agent.parentCorrelationId ? { parentCorrelationId: agent.parentCorrelationId } : {}),
+      }));
       return [windowRow, ...agentRows];
     });
-    const remoteWorkerRows: MonitorSessionRow[] = currentRemoteMonitorRuns().map((run) => ({
+    const remoteWorkerRows: SessionSelectionRow[] = currentRemoteMonitorRuns().map((run) => ({
       correlationId: run.target,
       displayName: run.name ?? run.target,
       agentRole: `remote worker · ${run.targetId}`,
       status: run.status,
       idleSeconds: Math.max(0, Math.round((Date.now() - run.updatedAt) / 1000)),
-      bound: false,
       source: run.target,
       kind: "remote",
       ownerId: run.target,
       bindable: false,
     }));
-    const localWindowRow: MonitorSessionRow = {
+    const localWindowRow: SessionSelectionRow = {
       correlationId: "local",
       displayName: workspacePeerSessionName ?? tuiT("extension.currentWindow"),
       agentRole: tuiT("extension.windowSummary", { agents: localAgents.length }),
       status: windowRowStatus(localAgents.map((agent) => agent.status)),
       idleSeconds: 0,
-      bound: false,
       source: "local",
       kind: "window",
       ownerId: "local",
@@ -8004,32 +10480,27 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
   // ---------------------------------------------------------------------------
 
   pi.registerCommand("teammate-send", {
-    description: "Send a message to another Pi session while Monitor mode is active; without arguments, choose a session and enter the message.",
-    getArgumentCompletions(prefix: string) {
-      if (!ownsMonitorCommunication(captureMonitorCommunication())) return null;
-      void refreshWorkspacePeerOwners();
-      const matches = monitorSessionRows()
-        .filter((row) => row.kind === "window" && row.bindable === true)
+    description: "Send a message to another Pi window or one of its active agents; without arguments, preview and choose a target.",
+    async getArgumentCompletions(prefix: string) {
+      try {
+        await workspacePeerLifecycle;
+        await refreshWorkspacePeerOwners();
+      } catch {
+        return null;
+      }
+      const matches = sessionSelectionRows()
+        .filter((row) => row.bindable === true)
         .map((row) => ({
           value: row.correlationId,
           label: row.displayName,
-          description: `${row.agentRole} · ${row.source ?? "workspace peer"}`,
+          description: `${row.agentRole} · ${row.source ?? "workspace peer"} · target=${row.correlationId}`,
         }))
         .filter((entry) => entry.value.startsWith(prefix.trimStart()));
       return matches.length > 0 ? matches : null;
     },
     async handler(args: string, ctx) {
-      const monitorCapture = captureMonitorCommunication();
-      if (!ownsMonitorCommunication(monitorCapture)) {
-        ctx.ui.notify("/teammate-send is available only after entering Monitor mode with /monitor.", "warning");
-        return;
-      }
       await workspacePeerLifecycle;
       await refreshWorkspacePeerOwners();
-      if (!ownsMonitorCommunication(monitorCapture)) {
-        ctx.ui.notify("Monitor mode ended before cross-window messaging was ready.", "warning");
-        return;
-      }
 
       const trimmed = args.trim();
       let target: string | undefined;
@@ -8037,7 +10508,7 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
       if (trimmed) {
         const separator = trimmed.search(/\s/);
         if (separator < 0) {
-          ctx.ui.notify("Usage: /teammate-send <owner:ownerId> <message>", "warning");
+          ctx.ui.notify("Usage: /teammate-send <target> <message>", "warning");
           return;
         }
         target = trimmed.slice(0, separator);
@@ -8047,9 +10518,13 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
           return;
         }
       } else {
+        if (!supportsCustomOverlay(ctx)) {
+          ctx.ui.notify("Usage: /teammate-send <target> <message>", "warning");
+          return;
+        }
         preemptCockpitResize();
         const result = await showSessionSendOverlay(ctx, {
-          getSessions: () => monitorSessionRows().filter((row) => row.kind === "window" && row.bindable === true),
+          getSessions: () => sessionSelectionRows().filter((row) => row.bindable === true),
         });
         if (!result) return;
         target = result.target;
@@ -8060,8 +10535,7 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
         selector: target,
         message,
         mode: "follow_up",
-        source: "monitor",
-        authorize: () => ownsMonitorCommunication(monitorCapture),
+        source: "user",
       });
       ctx.ui.notify(
         delivery.delivered
@@ -8069,6 +10543,99 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
           : delivery.error ?? tuiT("extension.messageUndelivered", { target }),
         delivery.delivered ? "info" : "warning",
       );
+    },
+  });
+
+  // Per-agent terminate for hosts without overlay/keyboard surfaces (RPC
+  // mode): `/teammate-abort <target>` routes an abort envelope the same
+  // way the teammate-send tool's `mode:"abort"` does.
+  pi.registerCommand("teammate-abort", {
+    description: "Terminate a teammate agent by name or correlationId.",
+    async getArgumentCompletions(prefix: string) {
+      try {
+        await workspacePeerLifecycle;
+        await refreshWorkspacePeerOwners();
+      } catch {
+        return null;
+      }
+      const matches = sessionSelectionRows()
+        .filter((row) => row.bindable === true)
+        .map((row) => ({
+          value: row.correlationId,
+          label: row.displayName,
+          description: `${row.agentRole} · ${row.source ?? "workspace peer"} · target=${row.correlationId}`,
+        }))
+        .filter((entry) => entry.value.startsWith(prefix.trimStart()));
+      return matches.length > 0 ? matches : null;
+    },
+    async handler(args: string, ctx) {
+      const target = args.trim();
+      if (!target) {
+        ctx.ui.notify("Usage: /teammate-abort <target>", "warning");
+        return;
+      }
+      const delivery = await routeSessionMessage({
+        selector: target,
+        message: "",
+        mode: "abort",
+        source: "user",
+      });
+      ctx.ui.notify(
+        delivery.delivered
+          ? `aborted ${target}`
+          : delivery.error ?? `failed to abort ${target}`,
+        delivery.delivered ? "info" : "warning",
+      );
+    },
+  });
+
+  // User-facing inspection for hosts without overlay surfaces (RPC mode):
+  // `/teammate-watch <target>` runs the same observe pipeline as the
+  // teammate-watch tool and appends the output as a display-only custom
+  // message — visible in the transcript and persisted for hydration.
+  pi.registerCommand("teammate-watch", {
+    description: "Print a teammate's recent output into the transcript.",
+    async getArgumentCompletions(prefix: string) {
+      try {
+        await workspacePeerLifecycle;
+        await refreshWorkspacePeerOwners();
+      } catch {
+        return null;
+      }
+      const matches = sessionSelectionRows()
+        .filter((row) => row.bindable === true)
+        .map((row) => ({
+          value: row.correlationId,
+          label: row.displayName,
+          description: `${row.agentRole} · ${row.source ?? "workspace peer"} · target=${row.correlationId}`,
+        }))
+        .filter((entry) => entry.value.startsWith(prefix.trimStart()));
+      return matches.length > 0 ? matches : null;
+    },
+    async handler(args: string, ctx) {
+      const target = args.trim();
+      if (!target) {
+        ctx.ui.notify("Usage: /teammate-watch <target>", "warning");
+        return;
+      }
+      const observed = await observeTargets({
+        action: "status",
+        targets: [{ kind: "teammate", id: target }],
+        detail: "full",
+        lines: 60,
+      });
+      const observation = observed.observations[0];
+      if (!observation || !observation.found) {
+        ctx.ui.notify(observation?.summary ?? `Agent "${target}" not found.`, "warning");
+        return;
+      }
+      const output = observation.detail ?? [observation.summary];
+      safeSendMessage(pi, {
+        customType: "teammate-watch",
+        content: `--- ${target} ---\n${output.join("\n")}`,
+        display: true,
+        details: { target },
+      }, { triggerTurn: false });
     },
   });
 
@@ -8198,24 +10765,15 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
   });
 
   pi.registerCommand("monitor", {
-    description: "Monitor: /monitor <targets...> [auto|custom:<prompt>] | /monitor exit | /monitor [status]",
+    description: "Monitor: /monitor | /monitor status | /monitor doctor | /monitor exit | /monitor spawn ...",
     getArgumentCompletions(prefix: string) {
-      void refreshWorkspacePeerOwners();
-      const agents = monitorSessionRows()
-        .filter((row) => row.bindable === true)
-        .map((agent) => ({
-          value: agent.displayName,
-          label: agent.displayName,
-          description: `${agent.agentRole} · ${translateStatusIdentifier(agent.status)}${agent.source === "local" ? "" : ` · ${agent.source}`}`,
-        }));
       const commands = [
-        { value: "exit", label: "exit", description: "Stop monitoring and clear bindings" },
-        { value: "status", label: "status", description: "Show bindings and snapshot" },
-        { value: "auto", label: "auto", description: "Auto supervision mode" },
-        { value: "custom:", label: "custom:<prompt>", description: "Custom prompt supervision" },
+        { value: "exit", label: "exit", description: "Exit Monitor mode" },
+        { value: "status", label: "status", description: "Show root Monitor state" },
+        { value: "doctor", label: "doctor", description: "Show root Monitor health" },
+        { value: "spawn", label: "spawn", description: "Manage local worker windows" },
       ];
-      const all = [...commands, ...agents];
-      const matches = all.filter((c) => c.value.startsWith(prefix.trimStart()));
+      const matches = commands.filter((command) => command.value.startsWith(prefix.trimStart()));
       return matches.length > 0 ? matches : null;
     },
     async handler(args: string, ctx) {
@@ -8229,43 +10787,9 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
         return;
       }
 
-      // /monitor ui — legacy binding overlay retained for compatibility.
-      if (trimmed === "ui") {
-        preemptCockpitResize();
-        await refreshWorkspacePeerOwners();
-        const sessions = monitorSessionRows();
-
-        const result = await showMonitorOverlay(ctx, {
-          getSessions: () => sessions,
-        });
-
-        if (!result) return; // cancelled
-
-        const requests: MonitorControllerBindingRequest[] = [];
-        for (const bindingKey of result.selected) {
-          const ownerId = bindingKey.startsWith("owner:") ? bindingKey.slice("owner:".length) : undefined;
-          const owner = ownerId ? workspacePeerOwners.find((candidate) => candidate.ownerId === ownerId) : undefined;
-          if (!owner) continue;
-          const request = monitorBindingRequest(owner, result.mode, result.customPrompt);
-          if (request) requests.push(request);
-        }
-        const bound = await monitorControllerInstance.bind(requests);
-        syncMonitorRegistryBindings();
-        if (bound.bound.length > 0) {
-          await monitorRegistry.requestWindowMode("enter");
-          ctx.ui.notify(
-            `Monitor session started for ${bound.bound.length} window${bound.bound.length === 1 ? "" : "s"} (${result.mode})${bound.errors.length ? ` · ${bound.errors.length} errors` : ""}`,
-            "info",
-          );
-        } else {
-          ctx.ui.notify(bound.errors.map((entry) => entry.error).join("; ") || "No new bindings created.", "warning");
-        }
-        return;
-      }
-
-      // /monitor exit — stop the independent monitor session and clear bindings
+      // /monitor exit — leave the root Monitor control mode.
       if (trimmed === "exit" || trimmed === "stop") {
-        if (!monitorInteractionModeActive && !monitorSessionAgent() && monitorEngine.bindings.size === 0) {
+        if (!monitorInteractionModeActive) {
           ctx.ui.notify("Monitor session is not active.", "warning");
           return;
         }
@@ -8292,12 +10816,14 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
         }
         if (rest === "stop" || rest.startsWith("stop ")) {
           const name = rest.slice("stop".length).trim();
-          const stopped = name ? await stopManagedWindow(name) : { ok: false, error: "window name is required" };
-          if (!stopped.ok) {
-            ctx.ui.notify(`${stopped.error ?? `No managed window "${name}".`} Use /monitor spawn status to list.`, "warning");
+          const closed = name
+            ? await monitorWindowLifecycle.close(name)
+            : { ok: false as const, error: "window name is required" };
+          if (!closed.ok) {
+            ctx.ui.notify(`${closed.error ?? `No managed window "${name}".`} Use /monitor spawn status to list.`, "warning");
             return;
           }
-          ctx.ui.notify(`Stopped managed window ${name} (${stopped.status ?? "stopped"}).`, "info");
+          ctx.ui.notify(`Stopped managed window ${name} (${closed.status ?? "stopped"}).`, "info");
           return;
         }
         const space = rest.indexOf(" ");
@@ -8307,198 +10833,49 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
           ctx.ui.notify("Usage: /monitor spawn <name> <objective> | /monitor spawn status | /monitor spawn stop <name>", "warning");
           return;
         }
-        const spawned = await spawnManagedWindow(name, objective, ctx.cwd);
-        if (!spawned.ok || !spawned.window) {
-          ctx.ui.notify(`Spawn failed: ${spawned.error}`, "warning");
-          return;
-        }
-        let owner: WorkspaceOwnerSnapshot;
-        try {
-          // Block until the new session registers as a workspace peer, then
-          // return its owner id directly (same admission as workspace-window create).
-          owner = await waitForManagedWindowOwner(spawned.window, new AbortController().signal);
-          if (managedWindows.get(name) !== spawned.window || !exactManagedWindowOwner(spawned.window)) {
-            throw new Error(`window "${name}" changed owner before spawn completed.`);
-          }
-        } catch (error) {
-          const failure = error instanceof Error ? error.message : String(error);
-          const cleanup = await stopManagedWindow(name);
-          const cleanupText = cleanup.ok
-            ? `setup was rolled back (${cleanup.status ?? "stopped"})`
-            : `ownership record retained: ${cleanup.error ?? "reclamation not proven"}`;
-          ctx.ui.notify(`${failure}; ${cleanupText}.`, "warning");
+        const created = await monitorWindowLifecycle.create({
+          name,
+          objective,
+          cwd: state.baseCwd || ctx.cwd,
+          presentation: "headless",
+        }, new AbortController().signal);
+        if (!created.ok || !created.owner) {
+          ctx.ui.notify(`Spawn failed: ${created.error ?? `Failed to create ${name}.`}`, "warning");
           return;
         }
         ctx.ui.notify(
-          `Spawned managed window ${name} as owner:${owner.ownerId}. Bind with /monitor owner:${owner.ownerId} [--goal <id>].`,
+          `Spawned managed window ${name} as owner:${created.owner.ownerId}. Observe or message it with owner:${created.owner.ownerId}.${created.handle ? ` Result: ${created.handle.resource}` : ""}`,
           "info",
         );
         return;
       }
 
-      // /monitor resume — restore active bindings from the durable ledger
-      if (trimmed === "resume") {
-        monitorConfig = loadMonitorConfigForRoot(monitorLedgerRoot ?? state.baseCwd ?? ctx.cwd);
-        if (monitorEngine.bindings.size > 0 && await monitorControllerInstance.resume()) {
-          await monitorRegistry.requestWindowMode("enter");
-          ctx.ui.notify("Resumed the independent Monitor session.", "info");
-          return;
-        }
-        const restored = await resumeMonitorBindings(ctx);
-        if (restored > 0) await monitorRegistry.requestWindowMode("enter");
-        ctx.ui.notify(
-          restored > 0 ? `Resumed the independent Monitor session with ${restored} binding${restored === 1 ? "" : "s"}.` : "No active Monitor session or bindings in the monitor ledger to resume.",
-          restored > 0 ? "info" : "warning",
-        );
-        return;
-      }
-
-      // /monitor metrics — derived supervision metrics from the ledger
-      if (trimmed === "metrics") {
-        await refreshMonitorLedgerState();
-        if (!monitorLedgerState) {
-          ctx.ui.notify("Monitor ledger is not loaded. Start the monitor first.", "warning");
-          return;
-        }
-        const lines = formatMonitorMetrics(deriveMonitorMetrics(monitorLedgerState));
-        ctx.ui.notify(lines.join("\n"), "info");
-        return;
-      }
-
-      // /monitor doctor — read-only health check
+      // /monitor doctor — read-only root-mode health check.
       if (trimmed === "doctor") {
-        monitorConfig = loadMonitorConfigForRoot(monitorLedgerRoot ?? state.baseCwd ?? ctx.cwd);
-        await refreshMonitorLedgerState();
-        const root = monitorLedgerRoot ?? state.baseCwd ?? ctx.cwd;
-        const ledgerLines = monitorLedgerState
-          ? [
-              `  ledger: ${monitorLedgerState.records} records · ${monitorLedgerState.activeBindings.length} active · ${monitorLedgerState.disconnectedBindings.length} disconnected`,
-              `  interventions: ${monitorLedgerState.interventions.length} · outcomes: ${monitorLedgerState.outcomes.length} · dead-letter: ${monitorLedgerState.deadLetters.length}`,
-            ]
-          : [`  ledger: not loaded${monitorConfig.ledgerEnabled ? "" : " (disabled)"}`];
+        const exposureActive = monitorToolExposure?.active === true;
         const lines = [
-          `MONITOR doctor · session ${monitorSessionStatus()} · ${monitorEngine.bindings.size} bindings`,
-          `  config: tick ${monitorConfig.tickMs}ms · stall ${monitorConfig.stallIdleSeconds}s · cooldown ${monitorConfig.interventionCooldownMs}ms · retries ${monitorConfig.maxRetries} · escalate ×${monitorConfig.escalationThreshold} · autoResume ${monitorConfig.autoResume ? "on" : "off"}`,
-          `  ledger: ${monitorConfig.ledgerEnabled ? "enabled" : "disabled"} @ ${join(root, ".pi", "monitor-ledger.jsonl")}`,
-          ...ledgerLines,
-          ...(monitorLedgerWarnings.length ? [`  warnings: ${monitorLedgerWarnings.join("; ")}`] : []),
+          `MONITOR doctor · mode ${monitorInteractionModeActive ? "active" : "inactive"}`,
+          `  exposure: ${exposureActive ? "active" : "inactive"}`,
+          `  workspace: ${workspacePeerOwners.length} peer window${workspacePeerOwners.length === 1 ? "" : "s"}`,
+          `  managed: ${managedWindows.size} window${managedWindows.size === 1 ? "" : "s"}`,
+          `  remote: ${currentRemoteMonitorRuns().length} run${currentRemoteMonitorRuns().length === 1 ? "" : "s"}`,
         ];
         ctx.ui.notify(lines.join("\n"), "info");
         return;
       }
 
-      // /monitor status — show the independent monitor session and its bindings
+      // /monitor status — render the same normalized projector as monitor list.
       if (trimmed === "status") {
-        const agent = monitorSessionAgent();
-        const remoteRuns = currentRemoteMonitorRuns();
-        if (!monitorInteractionModeActive && !agent && monitorEngine.bindings.size === 0 && remoteRuns.length === 0) {
-          ctx.ui.notify("Monitor session is not active. Use /monitor <targets...> to start.", "warning");
+        if (!monitorInteractionModeActive) {
+          ctx.ui.notify("Monitor mode is not active. Use /monitor to enter.", "warning");
           return;
         }
-        const targetLines = [...monitorEngine.bindings.values()].map((binding) =>
-          `  ✓ ${binding.displayName} ${binding.mode}${binding.resumed ? " · resumed" : ""}`,
-        );
-        const remoteLines = remoteRuns.map((run) =>
-          `  ${run.status === "completed" ? "✓" : run.status === "failed" || run.status === "lost" ? "✗" : "■"} ${run.target} ${run.status} · ${run.targetId}`,
-        );
-        const outputTail = agent?.outputLog.slice(-3) ?? [];
-        const ledgerLine = monitorLedgerState
-          ? `ledger: ${monitorLedgerState.activeBindings.length} active · ${monitorLedgerState.disconnectedBindings.length} disconnected · ${monitorLedgerState.deadLetters.length} dead-letter`
-          : "ledger: not loaded";
-        const lines = [
-          `MONITOR SESSION ${monitorSessionStatus()} · ${monitorEngine.bindings.size} windows · ${remoteRuns.length} remote · ${ledgerLine}`,
-          ...targetLines,
-          ...remoteLines,
-          ...(outputTail.length ? ["  recent:", ...outputTail.map((line) => `    ${line}`)] : []),
-        ];
-        ctx.ui.notify(lines.join("\n"), "info");
+        const query = await executeMonitorQuery({ action: "list" }, new AbortController().signal);
+        ctx.ui.notify(formatMonitorQueryResult(query).join("\n"), query.status === "ok" ? "info" : "warning");
         return;
       }
 
-      // /monitor <targets...> [auto|custom:<prompt>] — create bindings and start a monitor session
-      // Split at custom: boundary to support multi-word prompts
-      let mode: MonitorSupervisionMode = "auto";
-      let customPrompt: string | undefined;
-      let targetPart = trimmed;
-      let goalId: string | undefined;
-
-      const customIdx = trimmed.indexOf("custom:");
-      if (customIdx >= 0) {
-        mode = "custom";
-        customPrompt = trimmed.slice(customIdx + 7).trim();
-        targetPart = trimmed.slice(0, customIdx).trim();
-      } else if (trimmed.endsWith(" auto") || trimmed === "auto") {
-        targetPart = trimmed.replace(/\s*auto$/, "").trim();
-      }
-
-      // Optional --goal <id> links the binding to a pi-peer goal board.
-      const goalMatch = /--goal\s+(\S+)/.exec(targetPart);
-      if (goalMatch) {
-        goalId = goalMatch[1];
-        targetPart = targetPart.replace(/--goal\s+\S+/, "").trim();
-      }
-
-      const targets = targetPart.split(/\s+/).filter((t) => t && t !== "auto");
-
-      if (targets.length === 0) {
-        ctx.ui.notify("Usage: /monitor <target1> [target2 ...] [auto|custom:<prompt>] [--goal <goalId>]", "warning");
-        return;
-      }
-
-      await refreshWorkspacePeerOwners();
-      refreshSessionEndpointDirectory(true);
-      const requests: MonitorControllerBindingRequest[] = [];
-      const errors: string[] = [];
-      for (const name of targets) {
-        const owner = resolveWorkspaceMonitorTarget(name);
-        if (!owner) {
-          errors.push(`${name}: window not found`);
-          continue;
-        }
-        const request = monitorBindingRequest(owner, mode, customPrompt, { ...(goalId ? { goalId } : {}) });
-        if (request) requests.push(request);
-        else errors.push(`${name}: endpoint changed before binding`);
-      }
-
-      const result = await monitorControllerInstance.bind(requests);
-      syncMonitorRegistryBindings();
-      errors.push(...result.errors.map((entry) => `${entry.key}: ${entry.error}`));
-      if (result.bound.length === 0) {
-        ctx.ui.notify(`No bindings created. ${errors.join("; ")}`, "warning");
-        return;
-      }
-
-      const modeLabel = mode === "custom" ? `custom: ${customPrompt?.slice(0, 40)}` : "auto";
-      await monitorRegistry.requestWindowMode("enter");
-      ctx.ui.notify(`Monitor session started for ${result.bound.length} window${result.bound.length === 1 ? "" : "s"} (${modeLabel})${errors.length ? ` · ${errors.length} errors` : ""}`, "info");
-    },
-  });
-
-  pi.registerCommand("advisor", {
-    description: "Turn-level advisor: /advisor on|off|status",
-    async handler(args: string, ctx: ExtensionCommandContext) {
-      const trimmed = args.trim().toLowerCase();
-      advisorConfig = loadAdvisorConfigForRoot(monitorLedgerRoot ?? state.baseCwd ?? ctx.cwd);
-      if (trimmed === "on") {
-        advisorConfig.enabled = true;
-        advisorState.enabled = true;
-        ctx.ui.notify("Advisor enabled — turn-level quality reviews on agent_end (cooldown-gated).", "info");
-        return;
-      }
-      if (trimmed === "off") {
-        advisorConfig.enabled = false;
-        advisorState.enabled = false;
-        ctx.ui.notify("Advisor disabled.", "info");
-        return;
-      }
-      // status (default)
-      const lines = [
-        `ADVISOR ${advisorState.enabled ? "enabled" : "disabled"} · ${advisorState.reviews}/${advisorConfig.maxReviewsPerSession} reviews · cooldown ${Math.round(advisorConfig.cooldownMs / 1000)}s`,
-        ...(advisorState.lastVerdict
-          ? [`  last: ${advisorState.lastVerdict.status}${advisorState.lastVerdict.reason ? ` — ${advisorState.lastVerdict.reason.slice(0, 80)}` : ""}`]
-          : ["  last: no review yet"]),
-      ];
-      ctx.ui.notify(lines.join("\n"), "info");
+      ctx.ui.notify("Usage: /monitor | /monitor status | /monitor doctor | /monitor exit | /monitor spawn ...", "warning");
     },
   });
 
@@ -8531,10 +10908,83 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
     },
   });
 
+  function clearAgentWidget(): void {
+    if (widgetUpdateTimer) {
+      clearTimeout(widgetUpdateTimer);
+      widgetUpdateTimer = null;
+    }
+    if (!agentWidgetInstalled) return;
+    widgetCtx?.ui.setWidget("teammate-agents", undefined);
+    agentWidgetInstalled = false;
+    widgetTui = null;
+    lastWidgetRenderKey = undefined;
+  }
+
+  // Stable widget mounting + renderKey gating (pi-subagents fleet-status
+  // pattern): setWidget is called only on install/uninstall transitions; the
+  // render closure reads the mutable widgetAgents holder. Content changes only
+  // ask the host for a repaint, and only when the serialized visual state
+  // actually changed — identical states never schedule a render.
+  let widgetAgents: ActiveAgent[] = [];
+  let widgetTui: { requestRender?: () => void } | null = null;
+  let lastWidgetRenderKey: string | undefined;
+  let widgetUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // RPC hosts drop component factories and only forward string[] widget
+  // content; the roster degrades to pre-rendered plain lines there.
+  const RPC_WIDGET_WIDTH = 80;
+  const PLAIN_WIDGET_THEME: AgentWidgetTheme = {
+    fg: (_name, text) => text,
+    bold: (text) => text,
+  };
+
+  function agentWidgetRenderKey(agents: ActiveAgent[]): string {
+    return JSON.stringify(agentWidgetRows(agents).map((row) => [
+      row.correlationId,
+      row.parentCorrelationId ?? "",
+      row.label,
+      row.agent,
+      row.status,
+      row.phase ?? "",
+      row.action,
+      row.direction,
+      row.toolCount,
+      row.tokens,
+      row.inputTokens ?? 0,
+      row.outputTokens ?? 0,
+      // Display precision is whole seconds; finer granularity would schedule a
+      // repaint for an invisible change.
+      Math.floor(row.durationMs / 1000),
+      row.pendingInteractions,
+      row.parentLabel ?? "",
+      row.resultLabels ?? [],
+    ]));
+  }
+
+  /** Drop the renderKey cache so the next update cannot be suppressed (locale changes). */
+  function invalidateAgentWidget(): void {
+    lastWidgetRenderKey = undefined;
+  }
+
+  /** Coalesce event bursts into one update ~100ms later (completion-batcher pattern). */
+  function scheduleAgentWidgetUpdate(): void {
+    if (!widgetCtx || cockpitOwnsAgents || interactivePanelActive || foregroundToolRuns.size > 0) return;
+    if (widgetUpdateTimer) return;
+    widgetUpdateTimer = setTimeout(() => {
+      widgetUpdateTimer = null;
+      updateAgentWidget();
+    }, 100);
+    widgetUpdateTimer.unref?.();
+  }
+
   function updateAgentWidget(): void {
-    if (!widgetCtx) return;
+    if (!widgetCtx) {
+      agentWidgetInstalled = false;
+      widgetTui = null;
+      return;
+    }
     if (cockpitOwnsAgents || interactivePanelActive || foregroundToolRuns.size > 0) {
-      widgetCtx.ui.setWidget("teammate-agents", undefined);
+      clearAgentWidget();
       return;
     }
     const now = Date.now();
@@ -8547,18 +10997,38 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
       return true;
     });
     if (visible.length === 0) {
-      widgetCtx.ui.setWidget("teammate-agents", undefined);
+      clearAgentWidget();
       return;
     }
 
-    const agents = visible.map(([, agent]) => agent);
+    const key = agentWidgetRenderKey(visible.map(([, agent]) => agent));
+    if (agentWidgetInstalled && key === lastWidgetRenderKey) return;
+    widgetAgents = visible.map(([, agent]) => agent);
+    lastWidgetRenderKey = key;
 
-    widgetCtx.ui.setWidget("teammate-agents", (_tui, theme) => ({
-      render(width: number): string[] {
-        return renderAgentStatusWidget(agents, width, theme);
-      },
-      invalidate() {},
-    }), { placement: "belowEditor" });
+    if (widgetCtx.mode === "rpc") {
+      widgetCtx.ui.setWidget(
+        "teammate-agents",
+        renderAgentStatusWidget(widgetAgents, RPC_WIDGET_WIDTH, PLAIN_WIDGET_THEME),
+      );
+      agentWidgetInstalled = true;
+      return;
+    }
+
+    if (!agentWidgetInstalled) {
+      widgetCtx.ui.setWidget("teammate-agents", (tui, theme) => {
+        widgetTui = tui;
+        return {
+          render(width: number, height?: number): string[] {
+            return renderAgentStatusWidget(widgetAgents, width, theme, height);
+          },
+          invalidate() {},
+        };
+      }, { placement: "belowEditor" });
+      agentWidgetInstalled = true;
+      return;
+    }
+    widgetTui?.requestRender?.();
   }
 
   let widgetTimer: ReturnType<typeof setInterval> | null = null;
@@ -8572,6 +11042,42 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
    * via observe/teammate-watch and safeSendMessage already logged the drop.
    */
   const notifyStalled = (message: string, agent: ActiveAgent): void => {
+    const fence = captureRootSessionFence();
+    const projection = projectionForRootFence(fence);
+    if (!projection || !ownsRootSessionFence(fence)) return;
+    refreshAgentRuntimeProjection(agent);
+    const diagnosis = diagnoseAgentRuntime({
+      status: agent.status,
+      phase: agent.phase,
+      resultReadyAt: agent.resultReadyAt,
+      lastActivityAt: agent.lastActivityAt,
+      pendingInteractions: agent.pendingInteractions?.size,
+      turn: agent.turn,
+      previousOutcome: agent.lastOutcome,
+    });
+    const stallStatus = agent.status === "sleeping" ? "completed" : agent.status;
+    const stallProgress: AgentProgressSnapshot = {
+      agent: agent.agent,
+      ...(agent.name ? { name: agent.name } : {}),
+      correlationId: agent.correlationId,
+      taskIndex: 0,
+      dependencies: [],
+      status: stallStatus,
+      phase: agent.phase,
+      runtime: diagnosis,
+      turn: agent.turn,
+      startedAt: new Date(agent.startedAt).toISOString(),
+      lastActivityAt: agent.lastActivityAt,
+      resultReadyAt: agent.resultReadyAt,
+    };
+    const stallEvent = {
+      ...stallProgress,
+      projection,
+      correlationId: agent.correlationId,
+      taskCorrelationId: agent.correlationId,
+      progress: [stallProgress],
+    } satisfies TeammateProgressMessageEvent;
+    pi.events.emit(TEAMMATE_MESSAGE_EVENT, stallEvent);
     safeSendMessage(pi, {
       customType: "teammate-stalled",
       content: message,
@@ -8581,6 +11087,7 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
         correlationId: agent.correlationId,
         name: agent.name,
         agent: agent.agent,
+        diagnosis,
       },
     }, { triggerTurn: true });
   };
@@ -8591,13 +11098,23 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
     widgetTimer = setInterval(() => {
       // A result-ready zombie keeps hasTeammateWidgetWork true, so this tick is
       // exactly where it stays reachable until reclaimed. Publishing the
-      // retirement keeps delta-only consumers (cockpit roster) in sync.
-      reclaimResultReadyAgents(state, pi);
-      sweepFailedAgents(state);
+      // retirement keeps delta-only consumers (cockpit roster) in sync. Capture
+      // the projection once so every completion in this sweep carries the exact
+      // session/source/generation owned by the tick that admitted reclamation.
+      const reclaimFence = captureRootSessionFence();
+      const reclaimProjection = projectionForRootFence(reclaimFence);
+      const resultReadyRetired = reclaimProjection && ownsRootSessionFence(reclaimFence)
+        ? reclaimResultReadyAgents(state, pi, Date.now(), reclaimProjection)
+        : [];
+      const retired = [
+        ...resultReadyRetired,
+        ...sweepFailedAgents(state),
+      ];
       // Before the wakeable budget can retire a silent agent, surface the stall
       // to the caller that is waiting on a notification that will never fire.
       sweepStalledAgents(state, notifyStalled);
-      enforceWakeableAgentBudget(state);
+      retired.push(...enforceWakeableAgentBudget(state));
+      if (retired.length > 0) publishRuntimeReadDelta();
       if (!hasTeammateWidgetWork(state)) {
         stopWidgetTimer();
         updateAgentWidget();
@@ -8630,9 +11147,12 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
       // Also swept here: once the widget timer stops, this is the only tick
       // left, and a tombstone that outlives its window would otherwise sit in
       // activeRuns forever — blocking its whole cohort from ever retiring.
-      sweepFailedAgents(state);
-      enforceWakeableAgentBudget(state);
-      updateAgentWidget();
+      const retired = [
+        ...sweepFailedAgents(state),
+        ...enforceWakeableAgentBudget(state),
+      ];
+      if (retired.length > 0) publishRuntimeReadDelta();
+      scheduleAgentWidgetUpdate();
       scheduleWakeableEvictionTimer();
     }, delay);
     wakeableEvictionTimer.unref?.();
@@ -8641,8 +11161,11 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
   if (!isChild) {
   // Dispose EventBus subscriptions on shutdown (defensive; framework may auto-dispose).
   const disposers: Array<() => void> = [];
+  disposers.push(registerWorkspaceProjectionDirtyListener(markWorkspacePeerDirty));
   const disposeTuiLocaleEvents = pi.events.on(SETTINGS_LOCALE_EVENT, (payload) => {
     if (!applySettingsLocaleEvent(payload)) return;
+    // Localized labels feed the render output but not the renderKey inputs.
+    invalidateAgentWidget();
     updateAgentWidget();
     syncMonitorInteractionStatus();
   });
@@ -8663,6 +11186,10 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
     setQuietMode(ownership.quiet === true, ownership.quietSymbols);
     updateAgentWidget();
   }));
+  // Handshake: this subscription may have been registered after Cockpit's
+  // session_start broadcast; ask once instead of waiting for the next
+  // config-driven re-broadcast. No answer means Cockpit is absent/disabled.
+  pi.events.emit(COCKPIT_UI_OWNERSHIP_QUERY_EVENT, undefined);
 
   // Cockpit agent list commands: interrupt (打断) aborts the current turn with
   // a canned continue notice; steer (引导) interrupts and injects the user's
@@ -8677,47 +11204,75 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
       payload,
     );
   }));
+  disposers.push(pi.events.on(RUNTIME_READ_MODEL_QUERY_EVENT, publishRuntimeReadSnapshot));
   disposers.push(pi.events.on(TEAMMATE_STARTED_EVENT, () => {
+    backgroundStatusHeartbeat.refresh();
     markWorkspacePeerDirty();
-    updateAgentWidget();
+    publishRuntimeReadDelta();
+    scheduleAgentWidgetUpdate();
     startWidgetTimer();
   }));
   disposers.push(pi.events.on(TEAMMATE_COMPLETE_EVENT, () => {
+    const fence = captureRootSessionFence();
+    backgroundStatusHeartbeat.refresh();
     markWorkspacePeerDirty();
+    publishRuntimeReadDelta();
     setTimeout(() => {
-      enforceWakeableAgentBudget(state);
-      updateAgentWidget();
+      if (!ownsRootSessionFence(fence)) return;
+      const retired = enforceWakeableAgentBudget(state);
+      if (retired.length > 0) publishRuntimeReadDelta();
+      scheduleAgentWidgetUpdate();
       if (!hasTeammateWidgetWork(state)) {
         stopWidgetTimer();
         scheduleWakeableEvictionTimer();
       }
     }, 100);
   }));
-  disposers.push(pi.events.on(TEAMMATE_MESSAGE_EVENT, markWorkspacePeerDirty));
+  disposers.push(pi.events.on(TEAMMATE_MESSAGE_EVENT, () => {
+    markWorkspacePeerDirty();
+    publishRuntimeReadDelta();
+  }));
 
   // =========================================================================
   // Session lifecycle — agents live until session ends
   // =========================================================================
 
   pi.on("session_start", (event, ctx) => {
+    backgroundStatusHeartbeat.setIntervalMs(getGlobalBackgroundStatusHeartbeatMs());
+    backgroundStatusHeartbeat.reset();
+    // Re-ask ownership on every session boundary: a reload re-runs extension
+    // factories and Cockpit's broadcast may have landed before we subscribed.
+    pi.events.emit(COCKPIT_UI_OWNERSHIP_QUERY_EVENT, undefined);
     registerTeammateSettings();
+    state.settlementOwner = undefined;
     state.sessionGeneration = (state.sessionGeneration ?? 0) + 1;
     state.currentSessionId = ctx.sessionManager?.getSessionId() ?? null;
     state.baseCwd = ctx.cwd;
+    resetAdvisorSession(ctx.cwd);
+    state.currentWorkspaceId = completionWorkspaceId(ctx.cwd);
+    state.currentSourceId = state.currentSessionId ?? undefined;
+    reconcileSettledAgentsForSession(state, {
+      preserveExact: event?.reason === "resume" || event?.reason === "reload",
+    });
+    bindStateTurnRecorder();
+    rebuildTurnLedger(ctx.sessionManager?.getEntries?.() ?? []);
+    if (state.currentSourceId) void initializeRuntimeReadModel(ctx.cwd, state.currentSourceId);
     const completionSessionId = state.currentSessionId;
-    const completionWorkspaceId = workspaceIdForCwd(ctx.cwd);
+    const boundCompletionWorkspace = completionWorkspaceIdentity(ctx.cwd);
+    const boundCompletionWorkspaceId = boundCompletionWorkspace.workspaceId;
     const completionGeneration = state.sessionGeneration;
     if (completionSessionId) {
       void completionCoordinator.bindSession({
         target: {
-          workspaceId: completionWorkspaceId,
+          workspaceId: boundCompletionWorkspaceId,
           sessionId: completionSessionId,
         },
+        legacyWorkspaceIds: boundCompletionWorkspace.legacyWorkspaceIds,
         entries: ctx.sessionManager?.getEntries?.() ?? [],
         send(envelope: CompletionDeliveryEnvelope) {
           return state.currentSessionId === completionSessionId
             && state.sessionGeneration === completionGeneration
-            && workspaceIdForCwd(state.baseCwd) === completionWorkspaceId
+            && workspaceIdForCwd(state.baseCwd) === boundCompletionWorkspaceId
             // deliverAs: "steer" (not "followUp") so a replayed teammate-complete
             // is drained at the next turn boundary (right after the current tool
             // call finishes) instead of waiting for the agent to fully stop.
@@ -8726,16 +11281,13 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
             && safeSendMessage(pi, envelope, { triggerTurn: true, deliverAs: "steer" });
         },
       }).catch((error) => {
-        console.warn("[pi-maestro-teammate] completion replay bind failed:", error);
+        logDiagnosticWarn("[pi-maestro-teammate] completion replay bind failed:", error);
       });
     }
     widgetCtx = ctx;
     exitMonitorInteractionMode();
     installMonitorEscapeTap(ctx.ui);
     setPersistentUi(ctx.ui, true);
-    // Monitor ledger + config bind to the real session cwd.
-    monitorLedgerRoot = ctx.cwd;
-    monitorConfig = loadMonitorConfigForRoot(ctx.cwd);
     // Mailbox is bound to the real session cwd (workspace isolation).
     rebindMailboxHostForSession();
     void refreshModelCatalogSources(ctx);
@@ -8750,22 +11302,46 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
     workspaceMainSessionProgress = undefined;
     workspaceMainAssistantText = "";
     workspaceMainAssistantEventOpen = false;
+    // Same reason the progress projection is cleared: a settle belongs to the
+    // session that produced it, and carrying one across a switch would report
+    // the previous session's result as this one's.
+    workspaceMainSettledResult = undefined;
+    workspaceMainLastSettle = undefined;
+    workspaceCurrentTurnAssistantMessage = undefined;
+    workspaceTerminalResultDraft = undefined;
+    workspaceTerminalResultState = { settled: false, terminalPublished: false };
+    workspaceTerminalResultPublications.clear();
+    workspaceTerminalCompletionPublications.clear();
     startWorkspacePeers(ctx);
     if (workspaceReceiptReconcileTimer) clearInterval(workspaceReceiptReconcileTimer);
     workspaceReceiptReconcileTimer = setInterval(() => {
       void reconcileWorkspacePeerReceipts();
-      void completionCoordinator.reconcile().catch((error) => {
-        console.warn("[pi-maestro-teammate] periodic completion reconciliation failed:", error);
+      if (workspaceTerminalResultState.settled && !workspaceTerminalResultState.terminalPublished) {
+        void publishWorkspaceWindowTerminalResults(
+          workspaceTerminalResultDraft ?? { outcome: "no-result" },
+        ).then((published) => {
+          workspaceTerminalResultState.terminalPublished = published;
+        });
+      }
+      void reconcileWorkspaceWindowTerminalRequests().catch((error) => {
+        logDiagnosticWarn("[pi-maestro-teammate] workspace terminal request reconciliation failed:", error);
       });
+      if (!periodicCompletionReconcile) {
+        const reconcile = completionCoordinator.reconcile().catch((error) => {
+          logDiagnosticWarn("[pi-maestro-teammate] periodic completion reconciliation failed:", error);
+        }).finally(() => {
+          if (periodicCompletionReconcile === reconcile) periodicCompletionReconcile = undefined;
+        });
+        periodicCompletionReconcile = reconcile;
+      }
       try {
         redriveStaleIncomingRootMessages();
       } catch (error) {
         // A sweep failure must not crash the window via uncaughtException.
-        console.error("[pi-maestro-teammate] workspace message re-drive failed:", error);
+        logDiagnosticError("[pi-maestro-teammate] workspace message re-drive failed:", error);
       }
     }, RECONCILE_RECEIPT_INTERVAL_MS);
     workspaceReceiptReconcileTimer.unref?.();
-    void workspacePeerLifecycle.then(() => reconcileMonitorLedgerAtStart(ctx));
     // Query after all extensions have registered their event listeners. The
     // update is cached even if the async workspace publisher is still starting.
     pi.events.emit("bash-bg:query", undefined);
@@ -8780,7 +11356,7 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
         workspaceId: workspaceIdForCwd(state.baseCwd),
         sessionId: state.currentSessionId,
       }).catch((error) => {
-        console.warn("[pi-maestro-teammate] completion message_end reconciliation failed:", error);
+        logDiagnosticWarn("[pi-maestro-teammate] completion message_end reconciliation failed:", error);
       });
     }
     const assistantText = workspaceAssistantMessageText(event.message);
@@ -8789,6 +11365,7 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
       updateWorkspaceMainAssistantText(workspaceMainAssistantText);
       workspaceMainAssistantEventOpen = false;
     }
+    if (event.message.role === "assistant") workspaceCurrentTurnAssistantMessage = event.message;
     if (event.message.role !== "custom" || event.message.customType !== "teammate-message") return;
     const details = event.message.details as Record<string, unknown> | undefined;
     if (details?.source !== "workspace-peer" || typeof details.messageId !== "string") return;
@@ -8828,11 +11405,18 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
   pi.on("before_agent_start", injectTeammateContext);
 
   pi.on("agent_start", () => {
+    backgroundStatusHeartbeat.markSessionActive();
+    if (!workspaceTerminalResultState.settled || workspaceTerminalResultState.terminalPublished) {
+      workspaceTerminalResultDraft = undefined;
+      workspaceTerminalResultState = { settled: false, terminalPublished: false };
+    }
     appendWorkspaceMainProgressEvent({ kind: "lifecycle", at: Date.now(), phase: "agent_start" });
   });
 
   pi.on("turn_start", () => {
+    backgroundStatusHeartbeat.markSessionActive();
     workspaceMainAssistantText = "";
+    workspaceCurrentTurnAssistantMessage = undefined;
     appendWorkspaceMainProgressEvent({ kind: "lifecycle", at: Date.now(), phase: "turn_start" });
   });
 
@@ -8876,48 +11460,114 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
 
   // Turn-level advisor: low-frequency quality review of this session's turns.
   pi.on("agent_end", (event, ctx) => {
+    workspaceTerminalResultDraft = deriveWorkspaceWindowTerminalResult(
+      workspaceCurrentTurnAssistantMessage === undefined ? [] : [workspaceCurrentTurnAssistantMessage],
+    );
     appendWorkspaceMainProgressEvent({ kind: "lifecycle", at: Date.now(), phase: "agent_end" });
     void runAdvisorReview(event, ctx);
   });
 
-  pi.on("agent_settled", () => {
-    appendWorkspaceMainProgressEvent({ kind: "lifecycle", at: Date.now(), phase: "agent_settled" });
+  pi.on("agent_settled", async () => {
+    const at = Date.now();
+    recordWorkspaceMainSettle(at);
+    appendWorkspaceMainProgressEvent({ kind: "lifecycle", at, phase: "agent_settled" });
+    workspaceTerminalResultState.settled = true;
+    backgroundStatusHeartbeat.markSessionSettled();
+    const terminalPublished = await publishWorkspaceWindowTerminalResults(
+      workspaceTerminalResultDraft ?? { outcome: "no-result" },
+    );
+    workspaceTerminalResultState.terminalPublished = terminalPublished;
+    if (!terminalPublished) {
+      logDiagnosticError("[pi-maestro-teammate] settled workspace terminal result was not published; keeping the resident worker available for reconciliation.");
+    }
   });
 
   pi.on("session_compact", (_event, ctx) => {
+    backgroundStatusHeartbeat.reset();
+    if (ctx.isIdle()) backgroundStatusHeartbeat.markSessionSettled();
     widgetCtx = ctx;
     installMonitorEscapeTap(ctx.ui);
     setPersistentUi(ctx.ui);
+    const previousFence = captureRootSessionFence();
     state.baseCwd = ctx.cwd;
+    state.currentSessionId = ctx.sessionManager?.getSessionId() ?? null;
+    state.currentWorkspaceId = completionWorkspaceId(ctx.cwd);
+    state.currentSourceId = state.currentSessionId ?? undefined;
+    const projectionChanged = !ownsRootSessionFence(previousFence);
+    if (projectionChanged) {
+      abortAdvisorReview("Advisor session changed during compaction.");
+      reconcileSettledAgentsForSession(state, { preserveExact: true });
+      bindStateTurnRecorder();
+      void initializeRuntimeReadModel(ctx.cwd, state.currentSourceId ?? "");
+    }
     // Rebind if compaction moved to a different workspace.
     rebindMailboxHostForSession();
     void refreshModelCatalogSources(ctx);
-    state.currentSessionId = ctx.sessionManager?.getSessionId() ?? null;
     workspacePeerSessionName = ctx.sessionManager?.getSessionName?.() ?? undefined;
-    markWorkspacePeerDirty();
+    // Compaction/rebind rotates ownerNonce and the WindowSupervisor actor generation.
+    startWorkspacePeers(ctx);
     syncMonitorInteractionStatus();
     updateAgentWidget();
   });
 
   pi.on("session_shutdown", async (event) => {
-    completionCoordinator.unbindSession();
+    backgroundStatusHeartbeat.reset();
+    const shutdownReason = event?.reason ?? "quit";
+    const outgoingFence = captureRootSessionFence();
+    state.settlementOwner = projectionForRootFence(outgoingFence);
+    abortAdvisorReview("Advisor session shut down before the review completed.");
+    advisorEnabledOverride = undefined;
+    advisorState = createAdvisorState({ ...advisorConfig, enabled: false });
+    const closingRuntimeReadHandle = runtimeReadHandle;
+    runtimeReadHandle = undefined;
+    runtimeReadToken += 1;
+    cancelRuntimeReadHandle(closingRuntimeReadHandle);
     state.sessionGeneration = (state.sessionGeneration ?? 0) + 1;
     state.currentSessionId = null;
-    const shutdownReason = event?.reason ?? "quit";
+    completionCoordinator.stopAdmission();
+    // Stop externally admitted commands and abort physical children before the
+    // first await. Their tracked settlements retain publication ownership until
+    // process close and canonical capture have both completed.
+    const stoppedMailbox = mailboxHost;
+    mailboxHost = undefined;
+    mailboxWorkspaceId = undefined;
+    rootGlobals[MAILBOX_REGISTRY_KEY] = undefined;
+    const mailboxStopped = stoppedMailbox?.stop().catch((error) => {
+      logDiagnosticError(`[pi-maestro-teammate] mailbox host stop failed:`, error);
+    });
+    abortRootSessionAgents();
+    workspaceTerminalResultState.settled = true;
+    const terminalPublished = await publishWorkspaceWindowTerminalResults(
+      workspaceTerminalResultDraft ?? {
+        outcome: "cancelled",
+        error: `Worker session shut down before publishing a final response (${shutdownReason}).`,
+      },
+    );
+    workspaceTerminalResultState.terminalPublished = terminalPublished;
+    const terminalFlushed = await flushWorkspaceTerminalResultPublications();
+    if (!terminalPublished || !terminalFlushed) {
+      logDiagnosticError("[pi-maestro-teammate] workspace terminal publication did not flush before peer shutdown.");
+    }
+    completionCoordinator.unbindSession();
     if (shutdownReason === "quit" || shutdownReason === "reload") disposeTuiLocaleEvents();
     uninstallMonitorEscapeTap();
     disposeTeammateSettings();
     stopWidgetTimer();
     stopWakeableEvictionTimer();
-    const [localMonitorShutdown, remoteMonitorShutdown] = await Promise.allSettled([
-      monitorControllerInstance.shutdown(),
-      shutdownRemoteMonitorBinding(),
-    ]);
-    if (localMonitorShutdown.status === "rejected") {
-      console.error("[pi-maestro-teammate] local Monitor shutdown failed:", localMonitorShutdown.reason);
+    runtimeReadReady = false;
+    const closingRuntimeReadBridge = closingRuntimeReadHandle?.bridge;
+    if (closingRuntimeReadBridge) {
+      await closingRuntimeReadBridge.publish([]).catch((error) => {
+        logDiagnosticWarn("[pi-maestro-teammate] Runtime V2 terminal tombstone publish failed:", error);
+      });
+      await closingRuntimeReadBridge.close().catch((error) => {
+        logDiagnosticWarn("[pi-maestro-teammate] Runtime V2 read bridge shutdown failed:", error);
+      });
     }
-    if (remoteMonitorShutdown.status === "rejected") {
-      console.error("[pi-maestro-teammate] remote Monitor shutdown failed:", sanitizeRemoteMonitorError(remoteMonitorShutdown.reason, "shutdown"));
+    try {
+      await shutdownRemoteMonitorBinding();
+    } catch (error) {
+      logDiagnosticError("[pi-maestro-teammate] remote Monitor shutdown failed:", sanitizeRemoteMonitorError(error, "shutdown"));
     }
     workspaceBackgroundJobs = [];
     activePromptLoopIds = [];
@@ -8932,31 +11582,25 @@ This Monitor-only lifecycle tool loads configured target ids without exposing SS
     }
     redrivenIncoming.clear();
     replayedIncoming.clear();
-    await completionCoordinator.drain();
-    completionCoordinator.dispose();
-    // Dispose EventBus subscriptions on shutdown (defensive; framework may auto-dispose).
-    for (const d of disposers) {
-      try { d(); } catch {}
-    }
-    // Stop the mailbox consumer BEFORE killing agents so no in-flight poll can
-    // inject into a dying session (previously never stopped at all).
-    const stoppedMailbox = mailboxHost;
-    mailboxHost = undefined;
-    mailboxWorkspaceId = undefined;
-    rootGlobals[MAILBOX_REGISTRY_KEY] = undefined;
     monitorRegistry.replaceEndpoints([]);
     monitorRegistry.thread.rebuild([]);
-    monitorRegistry.setMonitoredEndpointIds([]);
     exitMonitorInteractionMode();
     if (shutdownReason === "quit" || shutdownReason === "reload") {
       if (getSessionHostRegistry(rootGlobals) === sessionHostRegistry) {
         publishSessionHostRegistry(undefined, rootGlobals);
+        publishSessionHostDirectoryRefresh(undefined, rootGlobals);
       }
       sessionHostRegistry = undefined;
     }
-    void stoppedMailbox?.stop().catch((error) => {
-      console.error(`[pi-maestro-teammate] mailbox host stop failed:`, error);
-    });
+    await mailboxStopped;
+    await drainAgentSettlements(state);
+    await completionCoordinator.drain();
+    completionCoordinator.dispose();
+    // Publication observers and provider pins are released only after every
+    // admitted child and coordinator operation has crossed its settle boundary.
+    for (const d of disposers) {
+      try { d(); } catch {}
+    }
     teardownRootSession();
   });
 } // end if (!isChild)
@@ -8973,6 +11617,8 @@ import {
   cancelProxyDispatch,
   clearAgentResultReadyState,
   createTeammateInteractionQueue,
+  deliverDurableFailureWithFallback,
+  drainAgentSettlements,
   emitComplete,
   enforceWakeableAgentBudget,
   findSettledAgent,
@@ -8986,6 +11632,8 @@ import {
   notifyBackgroundFailure,
   progressDurationMs,
   reclaimResultReadyAgents,
+  reconcileSettledAgentsForSession,
+  replyChildRequestFailure,
   resolveAgentCorrelationId,
   resolveLocalAgentSenderContext,
   resolveWatchTarget,
@@ -8996,6 +11644,7 @@ import {
   statusForWatchTarget,
   sweepFailedAgents,
   sweepStalledAgents,
+  trackAgentSettlement,
   ts,
   waitForTeammate,
   waitOutput,

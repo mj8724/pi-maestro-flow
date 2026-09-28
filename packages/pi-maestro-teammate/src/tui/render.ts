@@ -10,6 +10,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   Box, Text, type Component,
   truncateToWidth,
+  visibleWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import {
@@ -18,7 +19,7 @@ import {
   idleSeconds,
 } from "../shared/agent-status.ts";
 import type { AgentProgressSnapshot, AgentProgressStatus, ChildAgentCallSnapshot, Details, SingleResult, Usage } from "../shared/types.ts";
-import { isQuietMode, quietStatusMark } from "../quiet-state.ts";
+import { isQuietMode, quietStatusMark } from "pi-maestro-settings-core/ui";
 import {
   buildProgressTree,
   focusTaskIndex,
@@ -42,6 +43,12 @@ function elapsed(seconds: number): string {
 
 function dynamicComponent(build: (width: number) => string[]): Component {
   return { render: (w: number) => build(w), invalidate() {} };
+}
+
+function liveRenderWidth(width: number): number {
+  // Writing the terminal's final column can arm auto-wrap. A later live update
+  // then lands on the next row even though the TUI is replacing one line.
+  return Math.max(1, width - 1);
 }
 
 /**
@@ -234,7 +241,7 @@ function frameExpertResult(
       ], theme);
       const header = `${theme.fg(state.tone, state.glyph)} ${theme.bold("Leader")} ${theme.fg("accent", state.label)}${meta ? `  ${meta}` : ""}`;
       return [header, ...body.render(width)].map((line) =>
-        truncateToWidth(line, Math.max(1, width), "…")
+        truncateToWidth(line, liveRenderWidth(width), "…")
       );
     },
     invalidate(): void {
@@ -256,11 +263,11 @@ export function renderTeammateCall(
   return dynamicComponent((width) => {
     const header = `${theme.fg("accent", "◆")} ${theme.bold("EXPERT")}`;
     if (isQuietMode() || !objective || width < 28) {
-      return [truncateToWidth(header, Math.max(1, width), "…")];
+      return [truncateToWidth(header, liveRenderWidth(width), "…")];
     }
     const objectiveLine = `${theme.fg("dim", "└ objective")} ${objective}`;
     return [header, objectiveLine].map((line) =>
-      truncateToWidth(line, Math.max(1, width), "…")
+      truncateToWidth(line, liveRenderWidth(width), "…")
     );
   });
 }
@@ -275,21 +282,361 @@ export function renderTeammateListCall(
   return new Text(`  ${theme.fg("warning", "…")} ${theme.bold("teammate-list")} ${theme.fg("dim", view)}`, 0, 0);
 }
 
-export function renderTeammateListResult(
-  result: AgentToolResult<{ agents: unknown[] }>,
-  options: { isPartial?: boolean },
-  theme: Theme,
-): Component {
-  if (options.isPartial) return new Text("", 0, 0);
-  const text = typeof result.content === "string"
+type ToolCardStatus = "success" | "failure";
+
+interface TeammateToolCardOptions {
+  name: string;
+  summary: string;
+  status: ToolCardStatus;
+  expanded?: boolean;
+  detail?: string;
+  groups?: string[][];
+  maxCollapsedGroups?: number;
+  maxCollapsedRows?: number;
+}
+
+function resultText(result: AgentToolResult<unknown>): string {
+  return typeof result.content === "string"
     ? result.content
     : result.content
       .map((entry) => entry.type === "text" ? entry.text : "")
       .filter(Boolean)
       .join("\n");
-  return dynamicComponent((width) => text.split("\n").map((line) =>
-    truncateToWidth(line, Math.max(1, width), theme.fg("dim", "…"))
-  ));
+}
+
+function isErrorResult(result: AgentToolResult<unknown>): boolean {
+  return (result as { isError?: boolean }).isError === true;
+}
+
+function recordOf(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function textField(record: Record<string, unknown> | undefined, key: string): string | undefined {
+  const value = record?.[key];
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function numberField(record: Record<string, unknown> | undefined, key: string): number | undefined {
+  const value = record?.[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function compactDuration(milliseconds: number): string {
+  const seconds = Math.max(0, Math.round(milliseconds / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  return seconds % 60 === 0 ? `${minutes}m` : `${minutes}m${seconds % 60}s`;
+}
+
+function cardStatusGlyph(status: string): string {
+  if (/fail|error|stall|not-found|terminated/i.test(status)) return "✕";
+  if (/complete|success|result-ready|delivered/i.test(status)) return "✓";
+  if (/sleep|idle|queued|scheduled/i.test(status)) return "○";
+  return "●";
+}
+
+function teammateListGroups(entries: unknown[], fallback: string): string[][] {
+  if (entries.length === 0) return fallback ? [fallback.split("\n")] : [];
+  return entries.map((entry) => {
+    const item = recordOf(entry);
+    if (!item) return [String(entry)];
+    const kind = textField(item, "kind");
+    const status = textField(item, "status") ?? "available";
+
+    if (typeof item.correlationId === "string") {
+      const name = textField(item, "name");
+      const role = textField(item, "agent") ?? "teammate";
+      const treePrefix = textField(item, "treePrefix") ?? "";
+      const title = `${treePrefix}${cardStatusGlyph(status)} ${name ? `@${name}` : role} · ${status}`;
+      const identity = [name ? `role ${role}` : "", `id ${item.correlationId.slice(0, 8)}`].filter(Boolean).join(" · ");
+      const durationMs = numberField(item, "durationMs");
+      const idleMs = numberField(item, "idleMs");
+      const inboxSize = numberField(item, "inboxSize");
+      const phase = textField(item, "phase");
+      const activity = [
+        durationMs !== undefined ? `active ${compactDuration(durationMs)}` : "",
+        phase ? `phase ${phase}` : "",
+        idleMs !== undefined && idleMs >= 5_000 ? `idle ${compactDuration(idleMs)}` : "",
+        inboxSize ? `inbox ${inboxSize}` : "",
+      ].filter(Boolean).join(" · ");
+      const model = textField(item, "resolvedModel") ?? textField(item, "requestedModel");
+      const target = textField(item, "target");
+      return [title, identity, activity, model ? `model ${model}` : "", target ? `target ${target}` : ""].filter(Boolean);
+    }
+
+    if (kind === "window" || kind === "ssh-window") {
+      const label = textField(item, "displayName") ?? textField(item, "sessionName") ?? textField(item, "target") ?? "window";
+      const agents = numberField(item, "agentCount") ?? 0;
+      const contextPressure = numberField(item, "contextPressure");
+      return [
+        `${cardStatusGlyph(status)} ${label} · ${status}`,
+        textField(item, "target") ? `target ${textField(item, "target")}` : "",
+        `${agents} agent${agents === 1 ? "" : "s"}${contextPressure !== undefined ? ` · context ${Math.round(contextPressure)}%` : ""}`,
+      ].filter(Boolean);
+    }
+
+    if (kind === "window-message" || kind === "remote-history") {
+      const direction = textField(item, "direction") ?? "message";
+      const source = textField(item, "source") ?? kind;
+      return [
+        `${direction === "incoming" ? "←" : "→"} ${source} · ${status}`,
+        textField(item, "target") ? `target ${textField(item, "target")}` : "",
+        textField(item, "body") ?? "",
+      ].filter(Boolean);
+    }
+
+    const name = textField(item, "name") ?? textField(item, "id") ?? "item";
+    const description = textField(item, "description");
+    const source = textField(item, "source");
+    return [`◆ ${name}`, description ?? "", source ? `source ${source}` : ""].filter(Boolean);
+  });
+}
+
+function observeGroups(details: ObserveCardDetails | undefined, fallback: string, expanded: boolean): string[][] {
+  const observations = details?.result?.observations ?? [];
+  if (observations.length === 0) return fallback ? [fallback.split("\n")] : [];
+  return observations.map((value) => {
+    const observation = recordOf(value);
+    const target = recordOf(observation?.target);
+    const label = `${textField(target, "kind") ?? "target"}:${textField(target, "id") ?? "unknown"}`;
+    const status = textField(observation, "nativeStatus") ?? textField(observation, "outcome") ?? "unknown";
+    const rows = [
+      `${cardStatusGlyph(status)} ${label} · ${status}`,
+      textField(observation, "summary") ?? "",
+      textField(observation, "phase") ? `phase ${textField(observation, "phase")}` : "",
+      textField(observation, "error") ? `error ${textField(observation, "error")}` : "",
+      textField(observation, "lastResult") ? `result ${textField(observation, "lastResult")}` : "",
+    ].filter(Boolean);
+    if (expanded && Array.isArray(observation?.detail)) {
+      rows.push(...observation.detail.filter((line): line is string => typeof line === "string"));
+    }
+    return rows;
+  });
+}
+
+function monitorGroups(details: MonitorCardDetails | undefined, fallback: string, expanded: boolean): string[][] {
+  const windows = details?.windows ?? [];
+  if (windows.length === 0) return fallback ? [fallback.split("\n")] : [];
+  const groups = windows.map((value) => {
+    const selected = recordOf(value);
+    const card = recordOf(selected?.window);
+    const identity = recordOf(card?.window);
+    const lifecycle = recordOf(identity?.lifecycle);
+    const work = recordOf(card?.work);
+    const status = textField(lifecycle, "status") ?? "unknown";
+    const target = textField(selected, "target") ?? "window";
+    const label = textField(identity, "name") ?? textField(identity, "sessionName") ?? target;
+    const attention = Array.isArray(card?.attention) ? card.attention.length : 0;
+    const rows = [
+      `${cardStatusGlyph(status)} ${label} · ${status}`,
+      `target ${target}`,
+      [textField(work, "status") ? `work ${textField(work, "status")}` : "", attention ? `attention ${attention}` : ""].filter(Boolean).join(" · "),
+    ].filter(Boolean);
+    if (expanded && Array.isArray(selected?.timeline)) {
+      for (const timelineValue of selected.timeline) {
+        const timeline = recordOf(timelineValue);
+        const group = textField(timeline, "group") ?? "events";
+        rows.push(`timeline ${group}`);
+        if (!Array.isArray(timeline?.entries)) continue;
+        for (const entryValue of timeline.entries) {
+          const entry = recordOf(entryValue);
+          const at = numberField(entry, "at");
+          const entryLabel = textField(entry, "label") ?? "event";
+          const entryDetail = textField(entry, "detail");
+          rows.push(`${at === undefined ? "" : `${new Date(at).toISOString()} `}${entryLabel}${entryDetail ? ` · ${entryDetail}` : ""}`);
+        }
+      }
+    }
+    return rows;
+  });
+  if (expanded && details?.reason) groups.push([`reason ${details.reason}`]);
+  return groups;
+}
+
+function renderTeammateToolCard(
+  result: AgentToolResult<unknown>,
+  options: TeammateToolCardOptions,
+  theme: Theme,
+): Component {
+  const detail = options.detail ?? resultText(result);
+  return dynamicComponent((width) => {
+    const safeWidth = Math.max(1, width);
+    if (safeWidth <= 1) return [];
+    const tone = options.status === "failure" ? "error" : "success";
+    const mark = theme.fg(tone, quietStatusMark(options.status));
+    const label = [
+      `${mark} ${theme.bold(options.name)}`,
+      options.summary ? theme.fg("dim", `· ${options.summary}`) : "",
+    ].filter(Boolean).join(" ");
+    const cardWidth = safeWidth - 1;
+    if (cardWidth < 6) return [truncateToWidth(label, cardWidth, "…")];
+
+    const innerWidth = cardWidth - 2;
+    const contentWidth = Math.max(1, innerWidth - 2);
+    const fit = (text: string, targetWidth: number): string => {
+      const clipped = truncateToWidth(text, targetWidth, "…");
+      return `${clipped}${" ".repeat(Math.max(0, targetWidth - visibleWidth(clipped)))}`;
+    };
+    const header = truncateToWidth(` ${label} `, innerWidth, "…");
+    const top = `${theme.fg("dim", "╭")}${header}${theme.fg("dim", `${"─".repeat(Math.max(0, innerWidth - visibleWidth(header)))}╮`)}`;
+    const rawGroups = options.groups ?? (detail ? [detail.split("\n")] : []);
+    const groupBudget = options.maxCollapsedGroups ?? 8;
+    const groups = !options.expanded && rawGroups.length > groupBudget
+      ? [...rawGroups.slice(0, Math.max(0, groupBudget - 1)), [`… ${rawGroups.length - groupBudget + 1} more items · expand for details`]]
+      : rawGroups;
+    const body: string[] = [];
+    for (const group of groups) {
+      const wrapped = group.flatMap((line) => wrapTextWithAnsi(line || " ", contentWidth));
+      for (const line of wrapped) {
+        body.push(`${theme.fg("dim", "│")} ${fit(line, contentWidth)} ${theme.fg("dim", "│")}`);
+      }
+    }
+    let visibleBody = body;
+    if (!options.expanded && options.maxCollapsedRows !== undefined && body.length > options.maxCollapsedRows) {
+      const kept = Math.max(0, options.maxCollapsedRows - 1);
+      const hidden = body.length - kept;
+      visibleBody = [
+        ...body.slice(0, kept),
+        `${theme.fg("dim", "│")} ${fit(`… ${hidden} more rows · expand for details`, contentWidth)} ${theme.fg("dim", "│")}`,
+      ];
+    }
+    return [top, ...visibleBody, theme.fg("dim", `╰${"─".repeat(innerWidth)}╯`)];
+  });
+}
+
+export function renderTeammateListResult(
+  result: AgentToolResult<{ agents: unknown[] }>,
+  options: { expanded?: boolean; isPartial?: boolean },
+  theme: Theme,
+  args?: Record<string, unknown>,
+  rendererError = false,
+): Component {
+  if (options.isPartial) return new Text("", 0, 0);
+  if (!isQuietMode()) {
+    const text = resultText(result);
+    return dynamicComponent((width) => text.split("\n").map((line) =>
+      truncateToWidth(line, Math.max(1, width), theme.fg("dim", "…"))
+    ));
+  }
+  const count = result.details?.agents.length ?? 0;
+  const view = typeof args?.view === "string" ? args.view : "active";
+  return renderTeammateToolCard(result, {
+    name: "teammate-list",
+    summary: `${view} · ${count} item${count === 1 ? "" : "s"}`,
+    status: rendererError || isErrorResult(result) ? "failure" : "success",
+    expanded: options.expanded,
+    groups: teammateListGroups(result.details?.agents ?? [], resultText(result)),
+    maxCollapsedGroups: 7,
+  }, theme);
+}
+
+export function renderTeammateSendCall(
+  args: Record<string, unknown>,
+  theme: Theme,
+  context?: { isPartial?: boolean },
+): Component {
+  if (context?.isPartial === false) return new Text("", 0, 0);
+  const mode = typeof args.mode === "string" ? args.mode : "steer";
+  return renderQuietTeammateAux("teammate-send", `@${String(args.to ?? "?")} · ${mode}`, "running", theme)
+    ?? auxToolCallFallback("teammate-send", theme);
+}
+
+export function renderTeammateSendResult(
+  result: AgentToolResult<{ delivered: boolean }>,
+  options: { expanded?: boolean; isPartial?: boolean },
+  theme: Theme,
+  args?: Record<string, unknown>,
+  rendererError = false,
+): Component {
+  if (options.isPartial) return new Text("", 0, 0);
+  if (!isQuietMode()) return auxToolResultFallback(result, theme);
+  const failed = rendererError || isErrorResult(result) || result.details?.delivered !== true;
+  const mode = typeof args?.mode === "string" ? args.mode : "steer";
+  return renderTeammateToolCard(result, {
+    name: "teammate-send",
+    summary: `@${String(args?.to ?? "?")} · ${mode} · ${failed ? "delivery failed" : "delivered"}`,
+    status: failed ? "failure" : "success",
+    expanded: options.expanded,
+    groups: resultText(result) ? [resultText(result).split("\n")] : [],
+    maxCollapsedGroups: 1,
+  }, theme);
+}
+
+interface ObserveCardDetails {
+  output?: string[];
+  result?: {
+    action?: string;
+    reason?: string;
+    observations?: unknown[];
+  };
+}
+
+export function renderObserveCall(
+  args: Record<string, unknown>,
+  theme: Theme,
+  context?: { isPartial?: boolean },
+): Component {
+  if (context?.isPartial === false) return new Text("", 0, 0);
+  const action = String(args.action ?? "status");
+  const count = Array.isArray(args.targets) ? args.targets.length : 0;
+  const targetLabel = `${count} target${count === 1 ? "" : "s"}`;
+  return renderQuietTeammateAux("observe", `${action} · ${targetLabel}`, "running", theme)
+    ?? auxToolCallFallback("observe", theme);
+}
+
+export function renderObserveResult(
+  result: AgentToolResult<unknown>,
+  options: { expanded?: boolean; isPartial?: boolean },
+  theme: Theme,
+  rendererError = false,
+): Component {
+  if (options.isPartial) return new Text("", 0, 0);
+  if (!isQuietMode()) return auxToolResultFallback(result, theme);
+  const details = result.details as ObserveCardDetails | undefined;
+  const observed = details?.result;
+  const failed = rendererError || isErrorResult(result);
+  const count = observed?.observations?.length ?? 0;
+  const action = observed?.action ?? "status";
+  const reason = observed?.reason ?? (failed ? "failed" : "completed");
+  return renderTeammateToolCard(result, {
+    name: "observe",
+    summary: `${action} · ${count} target${count === 1 ? "" : "s"} · ${reason}`,
+    status: failed ? "failure" : "success",
+    expanded: options.expanded,
+    groups: observeGroups(details, details?.output?.join("\n") ?? resultText(result), options.expanded === true),
+    maxCollapsedGroups: 6,
+  }, theme);
+}
+
+interface MonitorCardDetails {
+  action?: string;
+  status?: string;
+  reason?: string;
+  windows?: unknown[];
+}
+
+export function renderMonitorResult(
+  result: AgentToolResult<unknown>,
+  options: { expanded?: boolean; isPartial?: boolean },
+  theme: Theme,
+  rendererError = false,
+): Component {
+  if (options.isPartial) return new Text("", 0, 0);
+  if (!isQuietMode()) return auxToolResultFallback(result, theme);
+  const details = result.details as MonitorCardDetails | undefined;
+  const failed = rendererError || isErrorResult(result);
+  const count = details?.windows?.length ?? 0;
+  return renderTeammateToolCard(result, {
+    name: "monitor",
+    summary: `${details?.action ?? "list"} · ${details?.status ?? (failed ? "failed" : "ok")} · ${count} window${count === 1 ? "" : "s"}`,
+    status: failed ? "failure" : "success",
+    expanded: options.expanded,
+    groups: monitorGroups(details, resultText(result), options.expanded === true),
+    maxCollapsedGroups: 6,
+  }, theme);
 }
 
 
@@ -309,12 +656,13 @@ export function renderTeammateResult(
   if (isQuietMode()) {
     body = renderQuietTeammateResult(result, theme);
   } else if (!details || details.results.length === 0) {
-    // No results yet — streaming progress or background ack.
-    body = renderProgress(result, details, options, theme, expert);
+    // Keep task rows stable in every streaming mode. Expert mode also keeps
+    // nested child rows stable; ordinary mode preserves child stall telemetry.
+    body = renderProgress(result, details, options, theme, true, expert);
   } else if (details.results.length === 1) {
-    body = renderSingleResult(details.results[0], options, theme);
+    body = renderSingleResult(details.results[0], options, theme, expert);
   } else {
-    body = renderMultiResult(details, options, theme);
+    body = renderMultiResult(details, options, theme, expert);
   }
   return expert
     ? frameExpertResult(body, result, details, theme)
@@ -405,7 +753,8 @@ function renderProgress(
   details: Details | undefined,
   options: { expanded: boolean },
   theme: Theme,
-  stableInFlightRows = false,
+  stableTaskRows = true,
+  stableChildRows = false,
 ): Component {
   const progress = details?.progress;
   const childCalls = details?.childCalls ?? [];
@@ -420,7 +769,7 @@ function renderProgress(
     return dynamicComponent((w) => {
       const preview = truncateToWidth(content.split("\n")[0] ?? "", Math.max(1, w - 4), "…");
       const icon = (result as { isError?: boolean }).isError ? theme.fg("error", "✗") : theme.fg("success", "■");
-      return [truncateToWidth(`${icon} ${theme.fg("dim", preview)}`, Math.max(1, w), "…")];
+      return [truncateToWidth(`${icon} ${theme.fg("dim", preview)}`, liveRenderWidth(w), "…")];
     });
   }
 
@@ -446,7 +795,7 @@ function renderProgress(
         : failed > 0
           ? tuiT("progress.summary.failed", { count: failed, total: entries.length })
           : tuiT("progress.summary.running", { count: running, total: entries.length });
-      return [truncateToWidth(`${icon} ${label}`, Math.max(1, w), "…")];
+      return [truncateToWidth(`${icon} ${label}`, liveRenderWidth(w), "…")];
     }
 
     const palette: ProgressPalette = {
@@ -489,7 +838,7 @@ function renderProgress(
       palette,
       Date.now(),
       undefined,
-      { stableInFlightRows },
+      { stableInFlightRows: stableTaskRows },
     );
     const entryByTaskIndex = new Map<number, AgentProgressSnapshot>();
     for (const entry of entries) entryByTaskIndex.set(entry.taskIndex, entry);
@@ -543,7 +892,7 @@ function renderProgress(
           theme,
           lines,
           false,
-          stableInFlightRows,
+          stableChildRows,
         );
       }
     }
@@ -552,13 +901,14 @@ function renderProgress(
       const parent = child.parentCorrelationId;
       return !parent || (!taskCids.has(parent) && !childCids.has(parent));
     });
-    renderChildSubtree(rootOrphans, childrenByParent, "", theme, lines, false, stableInFlightRows);
+    renderChildSubtree(rootOrphans, childrenByParent, "", theme, lines, false, stableChildRows);
 
     if (focused) {
       const recentTools = focused.recentTools ?? [];
       const activeTool = recentTools.find((tool) => tool.status === "running")
         ?? recentTools[recentTools.length - 1];
       const liveMeta = statusMeta([
+        focused.toolCount ? tuiT("metrics.tools", { count: focused.toolCount }) : "",
         focusedDurationMs !== undefined ? formatDuration(focusedDurationMs) : "",
         focusedTokens,
         stalled ? theme.fg("error", tuiT("status.stalled", { seconds: Math.floor(idleMs / 1000) })) : "",
@@ -580,7 +930,7 @@ function renderProgress(
     if (entries.length > 1) {
       lines.push(theme.fg("dim", tuiT("progress.footer", { max: Math.min(9, entries.length) })));
     }
-    return lines.map((line) => truncateToWidth(line, Math.max(1, w), "…"));
+    return lines.map((line) => truncateToWidth(line, liveRenderWidth(w), "…"));
   });
 }
 
@@ -592,6 +942,7 @@ function renderSingleResult(
   r: SingleResult,
   options: { expanded: boolean },
   theme: Theme,
+  reserveFinalColumn = false,
 ): Component {
   const icon = r.exitCode === 0 ? theme.fg("success", "✓") : theme.fg("error", "✗");
   const header = (): string => {
@@ -614,7 +965,8 @@ function renderSingleResult(
 
   // Completed results never change; memoize so unrelated redraws cost nothing.
   return memoizedComponent((w) => {
-    const contentWidth = Math.max(1, w - 2);
+    const boxWidth = reserveFinalColumn ? liveRenderWidth(w) : Math.max(1, w);
+    const contentWidth = Math.max(1, boxWidth - 2);
     const messageWidth = Math.max(1, contentWidth - 2);
     const lines: string[] = [truncateToWidth(header(), contentWidth, "…")];
 
@@ -632,9 +984,9 @@ function renderSingleResult(
       appendWrappedMessage(lines, lastMsg, messageWidth, theme);
     }
 
-    if (w < 32) return lines.map((line) => truncateToWidth(line, Math.max(1, w), "…"));
+    if (w < 32) return lines.map((line) => truncateToWidth(line, boxWidth, "…"));
     proxy.lines = lines;
-    return [...box.render(w)];
+    return [...box.render(boxWidth)];
   });
 }
 
@@ -642,6 +994,7 @@ function renderMultiResult(
   details: Details,
   options: { expanded: boolean },
   theme: Theme,
+  reserveFinalColumn = false,
 ): Component {
   const results = details.results;
   const okCount = results.filter((r) => r.exitCode === 0).length;
@@ -663,7 +1016,8 @@ function renderMultiResult(
 
   // Completed results never change; memoize so unrelated redraws cost nothing.
   return memoizedComponent((w) => {
-    const contentWidth = Math.max(1, w - 2);
+    const boxWidth = reserveFinalColumn ? liveRenderWidth(w) : Math.max(1, w);
+    const contentWidth = Math.max(1, boxWidth - 2);
     const previewWidth = Math.max(1, contentWidth - 3);
     const messageWidth = Math.max(1, previewWidth - 2);
     const lines = [truncateToWidth(header(), contentWidth, "…")];
@@ -703,9 +1057,9 @@ function renderMultiResult(
       }
     }
 
-    if (w < 32) return lines.map((line) => truncateToWidth(line, Math.max(1, w), "…"));
+    if (w < 32) return lines.map((line) => truncateToWidth(line, boxWidth, "…"));
     proxy.lines = lines;
-    return [...box.render(w)];
+    return [...box.render(boxWidth)];
   });
 }
 
@@ -744,6 +1098,91 @@ function qLine(theme: Theme, markedGlyph: string, name: string, rest: string): s
   return `  ${markedGlyph} ${parts.join(" ")}`;
 }
 
+function sanitizeMessageCardText(value: string, maxLen = 4_096): string {
+  const cleaned = value
+    .replace(/[\r\n\t]/g, " ")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .trim();
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
+
+function messageCardLines(content: string): string[] {
+  return content.split("\n").map((line) => sanitizeMessageCardText(line)).filter(Boolean);
+}
+
+function boundedMessageLines(lines: string[], expanded: boolean, limit = 6): string[] {
+  if (expanded || lines.length <= limit) return lines;
+  return [...lines.slice(0, limit), `… ${lines.length - limit} more lines · expand for details`];
+}
+
+function completionResultCardLine(result: SingleResult, theme: Theme): string {
+  const failed = result.exitCode !== 0;
+  const glyph = theme.fg(failed ? "error" : "success", quietStatusMark(failed ? "failure" : "success"));
+  const displayName = sanitizeMessageCardText(result.name ?? result.agent, 120);
+  const label = result.name ? `@${displayName}` : displayName;
+  const role = result.name ? `(${sanitizeMessageCardText(result.agent, 80)})` : "";
+  const totalTokens = result.usage.inputTokens + result.usage.outputTokens;
+  const state = failed
+    ? `${tuiT("progress.quiet.failed")} · ${sanitizeMessageCardText(quietFirstError(result), 240)}`
+    : tuiT("progress.quiet.done");
+  const rest = statusMeta([
+    role,
+    state,
+    formatDuration(result.durationMs),
+    totalTokens > 0 ? tuiT("metrics.tokens", { count: formatTokens(totalTokens) }) : "",
+  ], theme);
+  return qLine(theme, glyph, label, rest).trimStart();
+}
+
+export function renderTeammateCompletionMessage(
+  content: string,
+  details: Details,
+  expanded: boolean,
+  theme: Theme,
+): Component {
+  const failed = details.results.filter((result) => result.exitCode !== 0).length;
+  const groups = details.results.map((result) => {
+    const rows = [completionResultCardLine(result, theme)];
+    if (expanded) {
+      const finalMessage = [...result.messages].reverse().find((message) => message.role === "assistant")?.content ?? "";
+      rows.push(...messageCardLines(finalMessage));
+    }
+    return rows;
+  });
+  if (groups.length === 0) {
+    const fallback = boundedMessageLines(messageCardLines(content), expanded);
+    if (fallback.length > 0) groups.push(fallback);
+  }
+  return renderTeammateToolCard({ content: [{ type: "text", text: content }], details: {} }, {
+    name: "teammate-complete",
+    summary: `${details.results.length} result${details.results.length === 1 ? "" : "s"} · ${failed > 0 ? `${failed} failed` : "completed"}`,
+    status: failed > 0 ? "failure" : "success",
+    expanded,
+    groups,
+    maxCollapsedGroups: 7,
+    maxCollapsedRows: 8,
+  }, theme);
+}
+
+export function renderTeammateCompletionFallbackMessage(
+  content: string,
+  expanded: boolean,
+  theme: Theme,
+): Component {
+  const lines = messageCardLines(content);
+  const firstLine = lines[0] ?? "completed";
+  const failed = /\b(?:fail(?:ed|ure)?|error|terminated|aborted|stalled)\b/i.test(firstLine);
+  return renderTeammateToolCard({ content: [{ type: "text", text: content }], details: {} }, {
+    name: "teammate-complete",
+    summary: sanitizeMessageCardText(firstLine, 160),
+    status: failed ? "failure" : "success",
+    expanded,
+    groups: lines.length > 0 ? [boundedMessageLines(lines, expanded)] : [],
+    maxCollapsedGroups: 1,
+    maxCollapsedRows: 8,
+  }, theme);
+}
+
 export interface CompletionOutboxRenderDetails {
   replayed: boolean;
   resources: readonly string[];
@@ -755,14 +1194,58 @@ export function renderCompletionOutboxMessage(
   expanded: boolean,
   theme: Theme,
 ): Component {
-  if (expanded) return new Text(theme.fg("toolOutput", content), 0, 0);
-  const firstLine = content.split("\n").find((line) => line.trim())?.trim() ?? "completed";
   const publicationCount = details.resources.length;
   const state = details.replayed ? "replayed" : "completed";
-  const rest = `${state} · ${publicationCount} publication${publicationCount === 1 ? "" : "s"} · ${firstLine}`;
-  const tone = details.replayed ? "warning" : "success";
-  const glyph = theme.fg(tone, details.replayed ? "↻" : "✓");
-  return dynamicComponent((width) => [truncateToWidth(qLine(theme, glyph, "teammate-complete", rest), Math.max(1, width), "…")]);
+  const contentRows = boundedMessageLines(messageCardLines(content), expanded);
+  const groups: string[][] = contentRows.length > 0 ? [contentRows] : [];
+  if (expanded && details.resources.length > 0) {
+    groups.push(details.resources.map((resource) => sanitizeMessageCardText(resource, 512)));
+  }
+  return renderTeammateToolCard({ content: [{ type: "text", text: content }], details: {} }, {
+    name: "teammate-complete",
+    summary: `${state} · ${publicationCount} publication${publicationCount === 1 ? "" : "s"}`,
+    status: "success",
+    expanded,
+    groups,
+    maxCollapsedGroups: 2,
+    maxCollapsedRows: 8,
+  }, theme);
+}
+
+export interface TeammateStalledRenderDetails {
+  mode?: string;
+  correlationId?: string;
+  name?: string;
+  agent?: string;
+  diagnosis?: unknown;
+}
+
+export function renderTeammateStalledMessage(
+  content: string,
+  details: TeammateStalledRenderDetails | undefined,
+  expanded: boolean,
+  theme: Theme,
+): Component {
+  const label = sanitizeMessageCardText(details?.name ?? details?.agent ?? "agent", 120);
+  const summary = [`@${label}`, details?.agent && details.agent !== details.name ? details.agent : "", details?.mode ?? "stalled"]
+    .map((part) => sanitizeMessageCardText(part, 120))
+    .filter(Boolean)
+    .join(" · ");
+  const groups: string[][] = [boundedMessageLines(messageCardLines(content), expanded)];
+  if (expanded && details?.diagnosis && typeof details.diagnosis === "object") {
+    const diagnosis = Object.entries(details.diagnosis as Record<string, unknown>)
+      .map(([key, value]) => `${sanitizeMessageCardText(key, 80)} ${sanitizeMessageCardText(String(value), 240)}`);
+    if (diagnosis.length > 0) groups.push(diagnosis);
+  }
+  return renderTeammateToolCard({ content: [{ type: "text", text: content }], details: {} }, {
+    name: "teammate-stalled",
+    summary,
+    status: "failure",
+    expanded,
+    groups: groups.filter((group) => group.length > 0),
+    maxCollapsedGroups: 2,
+    maxCollapsedRows: 8,
+  }, theme);
 }
 
 export function renderQuietTeammateAux(
@@ -774,7 +1257,7 @@ export function renderQuietTeammateAux(
   if (!isQuietMode()) return undefined;
   const tone = status === "failure" ? "error" : status === "success" ? "success" : "warning";
   const glyph = theme.fg(tone, quietStatusMark(status));
-  return dynamicComponent((w) => [truncateToWidth(qLine(theme, glyph, name, rest), Math.max(1, w), "…")]);
+  return dynamicComponent((w) => [truncateToWidth(qLine(theme, glyph, name, rest), liveRenderWidth(w), "…")]);
 }
 
 /**
@@ -838,21 +1321,27 @@ function appendQuietAgentTree(
 
   const taskCids = new Set(entries.map((entry) => entry.correlationId).filter(Boolean));
   const childCids = new Set(childCalls.map((child) => child.correlationId));
-  for (const row of buildProgressTree(effectiveEntries, quietPalette(theme))) {
+  for (const row of buildProgressTree(
+    effectiveEntries,
+    quietPalette(theme),
+    Date.now(),
+    undefined,
+    { stableInFlightRows: true },
+  )) {
     const result = results[row.taskIndex];
     const failure = result && result.exitCode !== 0
       ? theme.fg("error", ` · ${quietFirstError(result)}`)
       : "";
     lines.push(`${row.text}${failure}`);
     const cid = entryByTaskIndex.get(row.taskIndex)?.correlationId;
-    if (cid) renderChildSubtree(childrenByParent.get(cid) ?? [], childrenByParent, "  ", theme, lines, true);
+    if (cid) renderChildSubtree(childrenByParent.get(cid) ?? [], childrenByParent, "  ", theme, lines, true, true);
   }
 
   const rootOrphans = childCalls.filter((child) => {
     const parent = child.parentCorrelationId;
     return !parent || (!taskCids.has(parent) && !childCids.has(parent));
   });
-  renderChildSubtree(rootOrphans, childrenByParent, "", theme, lines, true);
+  renderChildSubtree(rootOrphans, childrenByParent, "", theme, lines, true, true);
 }
 
 function quietResultLine(result: SingleResult, theme: Theme, fallbackName?: string): string {
@@ -937,6 +1426,6 @@ function renderQuietTeammateResult(result: AgentToolResult<Details>, theme: Them
   return dynamicComponent((w) => {
     const lines = [qLine(theme, glyph, "teammate", stateText)];
     appendQuietAgentTree(lines, entries, childCalls, theme);
-    return lines.map((line) => truncateToWidth(line, Math.max(1, w), "…"));
+    return lines.map((line) => truncateToWidth(line, liveRenderWidth(w), "…"));
   });
 }

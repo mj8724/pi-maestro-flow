@@ -23,6 +23,8 @@ export interface PlanExecutionChoice {
   backend: PlanExecutionBackend;
   context: PlanExecutionContextMode;
   workflowTarget?: PlanWorkflowTarget;
+  /** Decision document bound at confirmation, as a workspace-relative POSIX path. */
+  sourceDocument?: string;
 }
 
 export interface PlanWorkflowBinding {
@@ -59,6 +61,8 @@ export interface PlanManifest {
   handoffKey?: string;
   execution?: PlanExecutionChoice;
   workflowBinding?: PlanWorkflowBinding;
+  /** Decision documents bound to this Plan (workspace-relative POSIX paths). */
+  sourceDocuments?: string[];
   approvals: string[];
 }
 
@@ -67,6 +71,13 @@ export interface LoadedPlan {
   manifest: PlanManifest;
   currentPath: string;
   manifestPath: string;
+  plansDir: string;
+}
+
+export interface LoadedApprovedPlan {
+  markdown: string;
+  manifest: PlanManifest;
+  approvedPath: string;
   plansDir: string;
 }
 
@@ -88,12 +99,48 @@ export interface PlanStoreOptions {
   lockNow?: () => number;
   isProcessAlive?: (pid: number) => boolean;
   getProcessIdentity?: (pid: number) => string | null | Promise<string | null>;
+  /** Max number of archived draft revisions kept in drafts/. Older are pruned. Default 20. */
+  draftHistoryLimit?: number;
 }
 
 export interface PlanSessionIdentity {
   id: string;
   file?: string;
   name?: string;
+}
+
+/** A historical draft snapshot archived under drafts/, available for rollback. */
+export interface PlanDraftArchiveEntry {
+  revision: number;
+  checksum: string;
+  archivedAt: string;
+  /** Path relative to plansDir, e.g. "drafts/20260824T120000Z-r0003-ab12cd34.md". */
+  path: string;
+}
+
+/** A draft archive entry together with its restored Markdown content. */
+export interface PlanDraftArchive extends PlanDraftArchiveEntry {
+  markdown: string;
+}
+
+export type PlanArtifactKind = "current" | "draft" | "approved" | "review";
+export type PlanReviewArtifactRole = "reviewer" | "decomposer" | "optimizer" | "brainstormer";
+
+export interface PlanArtifactEntry {
+  id: string;
+  kind: PlanArtifactKind;
+  revision: number;
+  checksum: string;
+  createdAt: string;
+  path: string;
+  role?: PlanReviewArtifactRole;
+}
+
+export interface PlanReviewArtifactInput {
+  revision: number;
+  role: PlanReviewArtifactRole;
+  markdown: string;
+  createdAt: string;
 }
 
 interface LockOwner {
@@ -146,6 +193,8 @@ export class PlanStore {
   readonly plansDir: string;
   readonly approvalsDir: string;
   readonly recoveryDir: string;
+  readonly draftsDir: string;
+  readonly reviewsDir: string;
   readonly currentPath: string;
   readonly manifestPath: string;
   readonly pendingPath: string;
@@ -166,6 +215,7 @@ export class PlanStore {
   private readonly lockNow: () => number;
   private readonly isProcessAlive: (pid: number) => boolean;
   private readonly getProcessIdentity: (pid: number) => string | null | Promise<string | null>;
+  private readonly draftHistoryLimit: number;
 
   constructor(cwd: string, options: PlanStoreOptions = {}) {
     this.workspacePath = normalizeWorkspacePath(cwd);
@@ -182,6 +232,8 @@ export class PlanStore {
       : this.legacyPlansDir;
     this.approvalsDir = join(this.plansDir, "approvals");
     this.recoveryDir = join(this.plansDir, "recovery");
+    this.draftsDir = join(this.plansDir, "drafts");
+    this.reviewsDir = join(this.plansDir, "reviews");
     this.currentPath = join(this.plansDir, "current.md");
     this.manifestPath = join(this.plansDir, "manifest.json");
     this.pendingPath = join(this.plansDir, "approval.pending.json");
@@ -197,6 +249,7 @@ export class PlanStore {
     this.lockNow = options.lockNow ?? (() => Date.now());
     this.isProcessAlive = options.isProcessAlive ?? processIsAlive;
     this.getProcessIdentity = options.getProcessIdentity ?? processIdentity;
+    this.draftHistoryLimit = Math.max(0, options.draftHistoryLimit ?? 20);
   }
 
   async load(): Promise<LoadedPlan> {
@@ -220,8 +273,275 @@ export class PlanStore {
     return this.load();
   }
 
+  /**
+   * Read and validate the immutable approved archive without recovery, locking,
+   * chmod, or any other storage mutation.
+   */
+  async loadApprovedSnapshotReadOnly(): Promise<LoadedApprovedPlan> {
+    const manifestDetails = await lstat(this.manifestPath);
+    if (manifestDetails.isSymbolicLink() || !manifestDetails.isFile()) {
+      throw new Error(`Plan manifest path must be a regular file: ${this.manifestPath}`);
+    }
+    const raw: unknown = JSON.parse(await readFile(this.manifestPath, "utf8"));
+    const manifest = validateManifest(raw, this.workspaceId, this.workspacePath, this.sessionId);
+    if (
+      manifest.status !== "approved"
+      || !manifest.approvedPath
+      || !manifest.approvedChecksum
+      || !manifest.handoffKey
+    ) {
+      throw new Error("Plan has no complete approved snapshot");
+    }
+
+    const approvedPath = join(this.plansDir, manifest.approvedPath);
+    const archiveDetails = await lstat(approvedPath);
+    if (archiveDetails.isSymbolicLink() || !archiveDetails.isFile()) {
+      throw new Error(`Approved Plan path must be a regular file: ${approvedPath}`);
+    }
+    const markdown = await readFile(approvedPath, "utf8");
+    if (checksumText(markdown) !== manifest.approvedChecksum) {
+      throw new Error("Approved Plan archive checksum does not match its manifest");
+    }
+    return { markdown, manifest, approvedPath, plansDir: this.plansDir };
+  }
+
   async saveDraft(markdown: string, expectedRevision?: number): Promise<LoadedPlan> {
     return this.withWorkspaceLock((token) => this.saveDraftUnlocked(markdown, expectedRevision, token));
+  }
+
+  /** List archived draft snapshots (newest revision first), available for rollback. */
+  async listDrafts(): Promise<PlanDraftArchiveEntry[]> {
+    await ensurePrivateDirectory(this.draftsDir);
+    let entries: string[];
+    try {
+      entries = await readdir(this.draftsDir);
+    } catch (error) {
+      if (isMissingFile(error)) return [];
+      throw error;
+    }
+    const recovered: PlanDraftArchiveEntry[] = [];
+    for (const entry of entries) {
+      const parsed = parseDraftArchiveName(entry);
+      if (!parsed) continue;
+      try {
+        const archivePath = join(this.draftsDir, entry);
+        await secureExistingPrivateFile(archivePath);
+        const markdown = await readFile(archivePath, "utf8");
+        const checksum = checksumText(markdown);
+        if (!checksum.startsWith(parsed.checksumPrefix)) continue;
+        recovered.push({
+          revision: parsed.revision,
+          checksum,
+          archivedAt: parsed.archivedAt,
+          path: join("drafts", entry),
+        });
+      } catch {
+        // Unreadable archive is skipped, not fatal.
+      }
+    }
+    return recovered.sort((left, right) => right.revision - left.revision || right.path.localeCompare(left.path));
+  }
+
+  /** Read the Markdown of an archived draft by its plansDir-relative path. */
+  async readDraft(path: string): Promise<string> {
+    const archivePath = this.resolveDraftPath(path);
+    await secureExistingPrivateFile(archivePath);
+    return readFile(archivePath, "utf8");
+  }
+
+  /** Restore a previously archived draft as the current draft (new revision). */
+  async restoreDraft(revision: number, expectedCurrentRevision?: number): Promise<LoadedPlan> {
+    const drafts = await this.listDrafts();
+    const target = drafts.find((entry) => entry.revision === revision);
+    if (!target) {
+      throw new Error(`Plan draft archive for revision ${revision} was not found`);
+    }
+    const markdown = await this.readDraft(target.path);
+    return this.saveDraft(markdown, expectedCurrentRevision);
+  }
+
+  /** Persist one immutable Review & Refine output for the Plan revision it evaluated. */
+  async saveReviewArtifact(input: PlanReviewArtifactInput): Promise<PlanArtifactEntry> {
+    if (!Number.isSafeInteger(input.revision) || input.revision < 0) {
+      throw new Error("Plan review artifact revision must be a non-negative integer");
+    }
+    if (!isPlanReviewArtifactRole(input.role) || !isIsoDate(input.createdAt)) {
+      throw new Error("Invalid Plan review artifact metadata");
+    }
+    return this.withWorkspaceLock(async (ownerToken) => {
+      await ensurePrivateDirectory(this.reviewsDir);
+      const checksum = checksumText(input.markdown);
+      const archiveName = `${archiveTimestamp(input.createdAt)}-r${String(input.revision).padStart(4, "0")}-${input.role}-${checksum}.md`;
+      const path = join("reviews", archiveName);
+      await this.assertLockOwnership(ownerToken);
+      await atomicWriteText(join(this.reviewsDir, archiveName), input.markdown);
+      return {
+        id: `plan-review:${path}`,
+        kind: "review",
+        revision: input.revision,
+        checksum,
+        createdAt: input.createdAt,
+        path,
+        role: input.role,
+      };
+    });
+  }
+
+  /** List persisted Review & Refine outputs, newest first. */
+  async listReviewArtifacts(): Promise<PlanArtifactEntry[]> {
+    await ensurePrivateDirectory(this.reviewsDir);
+    let entries: string[];
+    try {
+      entries = await readdir(this.reviewsDir);
+    } catch (error) {
+      if (isMissingFile(error)) return [];
+      throw error;
+    }
+    const reviews: PlanArtifactEntry[] = [];
+    for (const entry of entries) {
+      const parsed = parseReviewArchiveName(entry);
+      if (!parsed) continue;
+      try {
+        const archivePath = join(this.reviewsDir, entry);
+        await secureExistingPrivateFile(archivePath);
+        const markdown = await readFile(archivePath, "utf8");
+        const checksum = checksumText(markdown);
+        if (checksum !== parsed.checksum) continue;
+        const path = join("reviews", entry);
+        reviews.push({
+          id: `plan-review:${path}`,
+          kind: "review",
+          revision: parsed.revision,
+          checksum,
+          createdAt: archiveTimestampToIso(parsed.archivedAt) ?? parsed.archivedAt,
+          path,
+          role: parsed.role,
+        });
+      } catch {
+        // Missing, unreadable, or invalid review outputs are not displayable artifacts.
+      }
+    }
+    return reviews.sort((left, right) => right.createdAt.localeCompare(left.createdAt) || right.path.localeCompare(left.path));
+  }
+
+  /** List all displayable Plan documents bound to this Pi chat session. */
+  async listArtifacts(): Promise<PlanArtifactEntry[]> {
+    const loaded = await this.load();
+    const artifacts: PlanArtifactEntry[] = [];
+    if (loaded.markdown.trim() && loaded.manifest.status !== "approved") {
+      artifacts.push({
+        id: "plan-current",
+        kind: "current",
+        revision: loaded.manifest.revision,
+        checksum: loaded.manifest.draftChecksum,
+        createdAt: loaded.manifest.updatedAt,
+        path: "current.md",
+      });
+    }
+    for (const draft of await this.listDrafts()) {
+      artifacts.push({
+        id: `plan-draft:${draft.path}`,
+        kind: "draft",
+        revision: draft.revision,
+        checksum: draft.checksum,
+        createdAt: archiveTimestampToIso(draft.archivedAt) ?? draft.archivedAt,
+        path: draft.path,
+      });
+    }
+    for (const approvalPath of [...loaded.manifest.approvals].reverse()) {
+      const parsed = parseArchivePath(approvalPath);
+      if (!parsed) continue;
+      try {
+        const archivePath = join(this.plansDir, approvalPath);
+        await secureExistingPrivateFile(archivePath);
+        const markdown = await readFile(archivePath, "utf8");
+        const checksum = checksumText(markdown);
+        if (!checksum.startsWith(parsed.checksumPrefix)) continue;
+        artifacts.push({
+          id: `plan-approved:${approvalPath}`,
+          kind: "approved",
+          revision: parsed.revision,
+          checksum,
+          createdAt: archiveTimestampToIso(parsed.archivedAt) ?? parsed.archivedAt,
+          path: approvalPath,
+        });
+      } catch {
+        // load() already validates committed approvals; tolerate a later deletion here.
+      }
+    }
+    artifacts.push(...await this.listReviewArtifacts());
+    return artifacts;
+  }
+
+  async hasArtifacts(): Promise<boolean> {
+    return (await this.listArtifacts()).length > 0;
+  }
+
+  /** Read an artifact only when its immutable identity still matches the listing. */
+  async readArtifact(entry: PlanArtifactEntry): Promise<string> {
+    let markdown: string;
+    if (entry.kind === "current") {
+      if (entry.path !== "current.md") throw new Error("Invalid current Plan artifact path");
+      markdown = await readOptionalText(this.currentPath);
+    } else if (entry.kind === "draft") {
+      markdown = await this.readDraft(entry.path);
+    } else if (entry.kind === "approved") {
+      if (!parseArchivePath(entry.path)) throw new Error("Invalid approved Plan artifact path");
+      const archivePath = join(this.plansDir, entry.path);
+      await secureExistingPrivateFile(archivePath);
+      markdown = await readFile(archivePath, "utf8");
+    } else {
+      const archiveName = basename(entry.path);
+      if (entry.path !== join("reviews", archiveName) || !parseReviewArchiveName(archiveName)) {
+        throw new Error("Invalid Plan review artifact path");
+      }
+      const archivePath = join(this.reviewsDir, archiveName);
+      await secureExistingPrivateFile(archivePath);
+      markdown = await readFile(archivePath, "utf8");
+    }
+    if (checksumText(markdown) !== entry.checksum) {
+      throw new Error("Plan artifact changed after it was listed");
+    }
+    return markdown;
+  }
+
+  /** Validate and resolve a drafts-relative path, rejecting traversal. */
+  private resolveDraftPath(path: string): string {
+    const entry = basename(path);
+    if (path !== join("drafts", entry) || !parseDraftArchiveName(entry)) {
+      throw new Error("Invalid draft archive path");
+    }
+    return join(this.draftsDir, entry);
+  }
+
+  /** Archive the current draft content before it is overwritten, pruning old entries. */
+  private async archiveDraft(markdown: string, manifest: PlanManifest, ownerToken: string): Promise<void> {
+    await ensurePrivateDirectory(this.draftsDir);
+    const checksum = checksumText(markdown);
+    const archiveName = `${archiveTimestamp(this.now().toISOString())}-r${String(manifest.revision).padStart(4, "0")}-${checksum.slice(0, 8)}.md`;
+    const archivePath = join(this.draftsDir, archiveName);
+    await this.assertLockOwnership(ownerToken);
+    await atomicWriteText(archivePath, markdown);
+    await this.pruneDrafts();
+  }
+
+  /** Keep only the newest draftHistoryLimit archive entries. */
+  private async pruneDrafts(): Promise<void> {
+    if (this.draftHistoryLimit <= 0) return;
+    let entries: string[];
+    try {
+      entries = await readdir(this.draftsDir);
+    } catch (error) {
+      if (isMissingFile(error)) return;
+      throw error;
+    }
+    const parsed = entries
+      .map((entry) => ({ entry, info: parseDraftArchiveName(entry) }))
+      .filter((item): item is { entry: string; info: { revision: number; checksumPrefix: string; archivedAt: string } } => item.info !== null)
+      .sort((left, right) => right.info.revision - left.info.revision || right.info.archivedAt.localeCompare(left.info.archivedAt));
+    for (const item of parsed.slice(this.draftHistoryLimit)) {
+      await rm(join(this.draftsDir, item.entry), { force: true }).catch(() => { /* best effort */ });
+    }
   }
 
   async approve(
@@ -264,6 +584,9 @@ export class PlanStore {
           approvedChecksum: checksum,
           handoffKey,
           ...(options.execution ? { execution: normalizeExecutionChoice(options.execution) } : {}),
+          ...(options.execution?.sourceDocument
+            ? { sourceDocuments: [options.execution.sourceDocument] }
+            : {}),
           ...(options.execution?.backend === "workflow"
             ? {
                 workflowBinding: {
@@ -394,6 +717,10 @@ export class PlanStore {
   private async saveDraftUnlocked(markdown: string, expectedRevision: number | undefined, ownerToken: string): Promise<LoadedPlan> {
     const current = await this.loadUnlocked(ownerToken);
     assertRevision(expectedRevision, current.manifest.revision);
+    // Archive the soon-to-be-overwritten draft so the user can roll back to it.
+    if (current.markdown && checksumText(current.markdown) !== checksumText(markdown)) {
+      await this.archiveDraft(current.markdown, current.manifest, ownerToken);
+    }
     const updatedAt = this.now().toISOString();
     const manifest: PlanManifest = {
       ...this.manifestIdentity(),
@@ -415,6 +742,8 @@ export class PlanStore {
     await Promise.all([
       ensurePrivateDirectory(this.approvalsDir),
       ensurePrivateDirectory(this.recoveryDir),
+      ensurePrivateDirectory(this.draftsDir),
+      ensurePrivateDirectory(this.reviewsDir),
     ]);
   }
 
@@ -887,13 +1216,24 @@ function validateExecutionChoice(raw: unknown): PlanExecutionChoice | null {
   if (!isRecord(raw)
     || (raw.backend !== "standalone" && raw.backend !== "workflow")
     || (raw.context !== "current" && raw.context !== "compact")) return null;
+  const sourceDocument = raw.sourceDocument === undefined
+    ? undefined
+    : typeof raw.sourceDocument === "string" && raw.sourceDocument.trim()
+      ? raw.sourceDocument.trim()
+      : null;
+  if (sourceDocument === null) return null;
   if (raw.backend === "standalone") {
     return raw.workflowTarget === undefined
-      ? { backend: "standalone", context: raw.context }
+      ? { backend: "standalone", context: raw.context, ...(sourceDocument ? { sourceDocument } : {}) }
       : null;
   }
   if (raw.workflowTarget !== "current" && raw.workflowTarget !== "new") return null;
-  return { backend: "workflow", context: raw.context, workflowTarget: raw.workflowTarget };
+  return {
+    backend: "workflow",
+    context: raw.context,
+    workflowTarget: raw.workflowTarget,
+    ...(sourceDocument ? { sourceDocument } : {}),
+  };
 }
 
 function normalizeWorkflowBinding(
@@ -1025,6 +1365,13 @@ function validateManifest(
     ? undefined
     : validateWorkflowBinding(raw.workflowBinding, raw.handoffKey as string | undefined, raw.approvedChecksum as string | undefined);
   if (raw.workflowBinding !== undefined && !workflowBinding) invalidManifest();
+  const sourceDocuments = raw.sourceDocuments === undefined
+    ? undefined
+    : Array.isArray(raw.sourceDocuments)
+      && raw.sourceDocuments.every((entry) => typeof entry === "string" && entry.trim())
+      ? (raw.sourceDocuments as string[]).map((entry) => entry.trim())
+      : null;
+  if (sourceDocuments === null) invalidManifest();
 
   if (raw.status === "approved") {
     if (!isIsoDate(raw.approvedAt)
@@ -1046,6 +1393,7 @@ function validateManifest(
     || raw.handoffKey !== undefined
     || raw.execution !== undefined
     || raw.workflowBinding !== undefined
+    || raw.sourceDocuments !== undefined
   ) {
     invalidManifest();
   }
@@ -1069,6 +1417,7 @@ function validateManifest(
           ...(typeof raw.handoffKey === "string" ? { handoffKey: raw.handoffKey } : {}),
           ...(execution ? { execution } : {}),
           ...(workflowBinding ? { workflowBinding } : {}),
+          ...(sourceDocuments ? { sourceDocuments } : {}),
         }
       : {}),
     approvals,
@@ -1089,22 +1438,63 @@ function invalidManifest(): never {
   throw new Error("Invalid Plan manifest");
 }
 
-function parseArchivePath(value: string): { revision: number; checksumPrefix: string; handoffKey?: string } | null {
+function parseArchivePath(value: string): { revision: number; checksumPrefix: string; archivedAt: string; handoffKey?: string } | null {
   const entry = basename(value);
   if (value !== join("approvals", entry)) return null;
   return parseArchiveName(entry);
 }
 
-function parseArchiveName(value: string): { revision: number; checksumPrefix: string; handoffKey?: string } | null {
-  const match = /^\d{8}T\d{6,9}Z-r(\d+)-([a-f0-9]{8})(?:-h([a-f0-9]{64}))?\.md$/i.exec(value);
+function parseArchiveName(value: string): { revision: number; checksumPrefix: string; archivedAt: string; handoffKey?: string } | null {
+  const match = /^(\d{8}T\d{6,9}Z)-r(\d+)-([a-f0-9]{8})(?:-h([a-f0-9]{64}))?\.md$/i.exec(value);
   if (!match) return null;
-  const revision = Number(match[1]);
+  const revision = Number(match[2]);
   if (!Number.isSafeInteger(revision) || revision < 1) return null;
   return {
     revision,
-    checksumPrefix: match[2].toLowerCase(),
-    ...(match[3] ? { handoffKey: match[3].toLowerCase() } : {}),
+    checksumPrefix: match[3].toLowerCase(),
+    archivedAt: match[1],
+    ...(match[4] ? { handoffKey: match[4].toLowerCase() } : {}),
   };
+}
+
+/** Parse a drafts/ archive name: {timestamp}Z-r{revision}-{checksum8}.md (no handoff suffix). */
+function parseDraftArchiveName(value: string): { revision: number; checksumPrefix: string; archivedAt: string } | null {
+  const match = /^(\d{8}T\d{6,9}Z)-r(\d+)-([a-f0-9]{8})\.md$/i.exec(value);
+  if (!match) return null;
+  const revision = Number(match[2]);
+  if (!Number.isSafeInteger(revision) || revision < 1) return null;
+  return { revision, checksumPrefix: match[3].toLowerCase(), archivedAt: match[1] };
+}
+
+function parseReviewArchiveName(value: string): {
+  revision: number;
+  checksum: string;
+  archivedAt: string;
+  role: PlanReviewArtifactRole;
+} | null {
+  const match = /^(\d{8}T\d{6,9}Z)-r(\d+)-(reviewer|decomposer|optimizer|brainstormer)-([a-f0-9]{64})\.md$/i.exec(value);
+  if (!match) return null;
+  const revision = Number(match[2]);
+  const role = match[3].toLowerCase();
+  if (!Number.isSafeInteger(revision) || revision < 0 || !isPlanReviewArtifactRole(role)) return null;
+  return {
+    revision,
+    role,
+    checksum: match[4].toLowerCase(),
+    archivedAt: match[1],
+  };
+}
+
+function isPlanReviewArtifactRole(value: unknown): value is PlanReviewArtifactRole {
+  return value === "reviewer" || value === "decomposer" || value === "optimizer" || value === "brainstormer";
+}
+
+function archiveTimestampToIso(value: string): string | null {
+  const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{0,3})Z$/.exec(value);
+  if (!match) return null;
+  const milliseconds = (match[7] || "0").padEnd(3, "0");
+  const iso = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}.${milliseconds}Z`;
+  return isIsoDate(iso) ? iso : null;
 }
 
 function isChecksum(value: unknown): value is string {

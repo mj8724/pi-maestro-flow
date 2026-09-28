@@ -30,6 +30,15 @@ test("staticMode invalid values fall back to the caller's base", () => {
 	assert.equal(mergeConfig(enabledBase, { staticMode: false }).staticMode, false);
 });
 
+test("todo duration chart defaults on and persists an explicit toggle", () => {
+	assert.equal(DEFAULT_CONFIG.todoDurationChart, true);
+	assert.equal(mergeConfig(DEFAULT_CONFIG, {}).todoDurationChart, true);
+	assert.equal(mergeConfig(DEFAULT_CONFIG, { todoDurationChart: false }).todoDurationChart, false);
+	assert.equal(mergeConfig(DEFAULT_CONFIG, { todoDurationChart: "off" }).todoDurationChart, true);
+	const document = mergeConfigDocument({}, { ...DEFAULT_CONFIG, todoDurationChart: false });
+	assert.equal(document.todoDurationChart, false);
+});
+
 test("currency merges as usd|cny and rate clamps to a positive number", () => {
 	assert.equal(DEFAULT_CONFIG.currency, "usd");
 	assert.equal(DEFAULT_CONFIG.currencyRate, 7.2);
@@ -43,10 +52,10 @@ test("currency merges as usd|cny and rate clamps to a positive number", () => {
 	assert.equal(mergeConfig(DEFAULT_CONFIG, { currencyRate: 7.135 }).currencyRate, 7.14);
 });
 
-test("legacy config without quietSymbols keeps the check default", () => {
+test("legacy config without quietSymbols keeps the dot default", () => {
 	const config = mergeConfig(DEFAULT_CONFIG, { quietMode: true });
 	assert.equal(config.quietMode, true);
-	assert.equal(config.quietSymbols, "check");
+	assert.equal(config.quietSymbols, "dot");
 });
 
 test("pinEditorBottom is opt-in and accepts only boolean values", () => {
@@ -74,8 +83,8 @@ test("claude-style interaction settings are independent opt-in booleans, default
 test("quietSymbols accepts supported modes and rejects unknown values", () => {
 	assert.equal(mergeConfig(DEFAULT_CONFIG, { quietSymbols: "dot" }).quietSymbols, "dot");
 	assert.equal(mergeConfig(DEFAULT_CONFIG, { quietSymbols: "check" }).quietSymbols, "check");
-	assert.equal(mergeConfig(DEFAULT_CONFIG, { quietSymbols: "icons" }).quietSymbols, "check");
-	assert.equal(mergeConfig(DEFAULT_CONFIG, { quietSymbols: null }).quietSymbols, "check");
+	assert.equal(mergeConfig(DEFAULT_CONFIG, { quietSymbols: "icons" }).quietSymbols, "dot");
+	assert.equal(mergeConfig(DEFAULT_CONFIG, { quietSymbols: null }).quietSymbols, "dot");
 });
 
 test("toolPalette accepts supported modes and rejects unknown values", () => {
@@ -163,4 +172,43 @@ test("invalid or partial title fields fall back independently", () => {
 	assert.equal(merged.title.showThinking, DEFAULT_CONFIG.title.showThinking);
 	assert.equal(merged.title.maxLength, DEFAULT_CONFIG.title.maxLength);
 	assert.deepEqual(mergeConfig(DEFAULT_CONFIG, { title: null }).title, DEFAULT_CONFIG.title);
+});
+
+test("legacy config without usage keeps usage defaults", () => {
+	const config = mergeConfig(DEFAULT_CONFIG, { enabled: false, todoMode: "compact" });
+	assert.deepEqual(config.usage, {
+		enabled: true,
+		footer: true,
+		pollIntervalMs: 120_000,
+		barWidth: 8,
+		commandKey: "usage",
+	});
+	assert.notEqual(config.usage, DEFAULT_CONFIG.usage);
+});
+
+test("usage merges supported fields and clamps poll/bar bounds", () => {
+	assert.deepEqual(
+		mergeConfig(DEFAULT_CONFIG, { usage: { enabled: false, footer: false, pollIntervalMs: 60_000, barWidth: 12, commandKey: "quota" } }).usage,
+		{ enabled: false, footer: false, pollIntervalMs: 60_000, barWidth: 12, commandKey: "quota" },
+	);
+	assert.equal(mergeConfig(DEFAULT_CONFIG, { usage: { pollIntervalMs: 1_000 } }).usage.pollIntervalMs, 30_000);
+	assert.equal(mergeConfig(DEFAULT_CONFIG, { usage: { pollIntervalMs: 99_999_999 } }).usage.pollIntervalMs, 1_800_000);
+	// 0 (and negatives) select manual refresh mode instead of clamping to the floor.
+	assert.equal(mergeConfig(DEFAULT_CONFIG, { usage: { pollIntervalMs: 0 } }).usage.pollIntervalMs, 0);
+	assert.equal(mergeConfig(DEFAULT_CONFIG, { usage: { pollIntervalMs: -5_000 } }).usage.pollIntervalMs, 0);
+	assert.equal(mergeConfig(DEFAULT_CONFIG, { usage: { barWidth: 2 } }).usage.barWidth, 4);
+	assert.equal(mergeConfig(DEFAULT_CONFIG, { usage: { barWidth: 99 } }).usage.barWidth, 16);
+	assert.equal(mergeConfig(DEFAULT_CONFIG, { usage: { barWidth: 41.6 } }).usage.barWidth, 8);
+});
+
+test("invalid or partial usage fields fall back independently", () => {
+	const merged = mergeConfig(DEFAULT_CONFIG, {
+		usage: { enabled: "yes", footer: null, pollIntervalMs: Number.NaN, barWidth: 3.2, commandKey: "   " },
+	});
+	assert.equal(merged.usage.enabled, true);
+	assert.equal(merged.usage.footer, true);
+	assert.equal(merged.usage.pollIntervalMs, 120_000);
+	assert.equal(merged.usage.barWidth, 8);
+	assert.equal(merged.usage.commandKey, "usage");
+	assert.deepEqual(mergeConfig(DEFAULT_CONFIG, { usage: null }).usage, DEFAULT_CONFIG.usage);
 });

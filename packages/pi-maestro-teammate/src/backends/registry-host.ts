@@ -9,7 +9,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type {
   BackendRegistryConfig,
   TeammateExecutionMode,
@@ -17,10 +16,16 @@ import type {
 
 import type { TeammateRunSpec } from "pi-maestro-backend-core/v1/spec";
 import { TeammateBackendRegistry } from "pi-maestro-backends";
+import {
+  createFabricBackend,
+  type FabricBackendRouteResolver,
+  type FabricBackendRouteResolverAcquirer,
+} from "pi-maestro-backends/fabric";
 import { createRemoteBackend } from "pi-maestro-backends/remote";
 import type { RemoteWorkerManagerLike as RemoteManagerPort } from "pi-maestro-backends/remote";
 import { loadCliToolsConfigProjection, type CliToolsConfig } from "../cli-tools/cli-tools-config.ts";
 import type { AvailableModelEntry } from "../models/model-catalog.ts";
+import { resolvePiAgentDirectory } from "../shared/agent-directory.ts";
 import {
   compileModelRegistryManifest,
   parseModelRegistryManifest,
@@ -30,12 +35,17 @@ import {
 import { createPiSubprocessBackend, type PiSubprocessRunExtras } from "./pi-subprocess.ts";
 import type { BackendRunOptions } from "pi-maestro-backend-core/v1/backend";
 
+/** Legacy resolver factories and generation-tracked dispatch acquirers are both accepted. */
+export type FabricRouteResolverDispatchWiring =
+  | (() => FabricBackendRouteResolver)
+  | FabricBackendRouteResolverAcquirer;
+
 /** Registration document name shared by global and project configuration. */
 const REGISTRY_FILE = "teammate-backends.json";
 
 /** Global registration document under Pi's configured agent directory. */
 export function getGlobalBackendRegistryPath(): string {
-  return join(getAgentDir(), REGISTRY_FILE);
+  return join(resolvePiAgentDirectory(), REGISTRY_FILE);
 }
 
 /** Project registration document relative to the workspace root. */
@@ -53,6 +63,16 @@ export const PI_SUBPROCESS = "pi-subprocess";
  * resolving to this one module: the target is a config field, not a module.
  */
 export const REMOTE_WORKERS = "remote-workers";
+
+/**
+ * Module name a Fabric placement resolves to.
+ *
+ * The route resolver is host wiring, not a module: a deployment that ships the
+ * Fabric adapter registers this module name and supplies the resolver at
+ * dispatch. A dispatch without the wiring refuses the registration by name
+ * rather than running the placed task on this machine.
+ */
+export const FABRIC_BACKEND = "fabric";
 
 /**
  * The registration used when the project ships no document.
@@ -352,6 +372,7 @@ export function dispatchRegistryForProjectionSync(
   projection: CompiledModelRegistryPair["dispatch"],
   extrasOf: (spec: TeammateRunSpec, options: BackendRunOptions) => PiSubprocessRunExtras,
   remoteManagerOf?: () => RemoteManagerPort,
+  fabricRouteResolverOf?: FabricRouteResolverDispatchWiring,
 ): TeammateBackendRegistry {
   const backends = Object.create(null) as BackendRegistryConfig["backends"];
   for (const [deploymentId, deployment] of projection.deploymentsById) {
@@ -361,7 +382,7 @@ export function dispatchRegistryForProjectionSync(
     mode: "model-registry",
     default: projection.defaultDeployment,
     backends,
-  }, backendLoader(extrasOf, remoteManagerOf));
+  }, backendLoader(extrasOf, remoteManagerOf, fabricRouteResolverOf));
 }
 
 /**
@@ -372,6 +393,9 @@ export function dispatchRegistryForProjectionSync(
  * @param remoteManagerOf - the host's remote Monitor wiring; omitted by a
  * dispatch that has none, which makes a remote registration unloadable rather
  * than silently local.
+ * @param fabricRouteResolverOf - the host's Fabric route resolver; omitted by a
+ * dispatch that has none, which makes a Fabric registration unloadable rather
+ * than silently local.
  * @returns the registry, or undefined when the document keeps the legacy path.
  */
 export function dispatchRegistrySync(
@@ -379,6 +403,7 @@ export function dispatchRegistrySync(
   extrasOf: (spec: TeammateRunSpec, options: BackendRunOptions) => PiSubprocessRunExtras,
   remoteManagerOf?: () => RemoteManagerPort,
   globalFilePath: string = getGlobalBackendRegistryPath(),
+  fabricRouteResolverOf?: FabricRouteResolverDispatchWiring,
 ): TeammateBackendRegistry | undefined {
   let config = backendRegistryConfigSync(workspaceRoot, globalFilePath);
   if (config.mode === "model-registry") {
@@ -387,11 +412,83 @@ export function dispatchRegistrySync(
       // The revision-aware read may have observed a rollback to a 2.0 mode.
       config = backendRegistryConfigSync(workspaceRoot, globalFilePath);
     } else {
-      return dispatchRegistryForProjectionSync(pair.dispatch, extrasOf, remoteManagerOf);
+      return dispatchRegistryForProjectionSync(pair.dispatch, extrasOf, remoteManagerOf, fabricRouteResolverOf);
     }
   }
   if ((config.mode ?? "legacy") === "legacy") return undefined;
-  return new TeammateBackendRegistry(config, backendLoader(extrasOf, remoteManagerOf));
+  return new TeammateBackendRegistry(config, backendLoader(extrasOf, remoteManagerOf, fabricRouteResolverOf));
+}
+
+/**
+ * Build the registry used by an already-admitted source-local Fabric attempt.
+ *
+ * Source execution still honours the operator's selected default deployment,
+ * but it must traverse the backend seam even when the project retains legacy
+ * mode. This does not change ordinary dispatch mode: only the explicit source
+ * runtime calls this helper.
+ */
+export function dispatchSourceAttemptRegistrySync(
+  workspaceRoot: string,
+  extrasOf: (spec: TeammateRunSpec, options: BackendRunOptions) => PiSubprocessRunExtras,
+  globalFilePath: string = getGlobalBackendRegistryPath(),
+): TeammateBackendRegistry {
+  const config = backendRegistryConfigSync(workspaceRoot, globalFilePath);
+  return new TeammateBackendRegistry(
+    { ...config, mode: "backend-registry" },
+    backendLoader(extrasOf),
+  );
+}
+
+/**
+ * Add the reserved Fabric deployment for one placed origin dispatch only.
+ *
+ * The overlay is never persisted and is never used for a placementless task.
+ * An operator may explicitly register the reserved name to the same module,
+ * but may not redirect it to a different implementation.
+ */
+export function dispatchFabricPlacementRegistrySync(
+  workspaceRoot: string,
+  extrasOf: (spec: TeammateRunSpec, options: BackendRunOptions) => PiSubprocessRunExtras,
+  fabricRouteResolverOf: FabricRouteResolverDispatchWiring,
+  remoteManagerOf?: () => RemoteManagerPort,
+  globalFilePath: string = getGlobalBackendRegistryPath(),
+): TeammateBackendRegistry {
+  let config = backendRegistryConfigSync(workspaceRoot, globalFilePath);
+  if (config.mode === "model-registry") {
+    const pair = modelRegistryPairSync(workspaceRoot);
+    if (pair === undefined) {
+      config = backendRegistryConfigSync(workspaceRoot, globalFilePath);
+    } else {
+      const backends = Object.create(null) as BackendRegistryConfig["backends"];
+      for (const [deploymentId, deployment] of pair.dispatch.deploymentsById) {
+        backends[deploymentId] = deployment.registration;
+      }
+      config = {
+        mode: "backend-registry",
+        default: pair.dispatch.defaultDeployment,
+        backends,
+      };
+    }
+  }
+  const registered = config.backends[FABRIC_BACKEND];
+  if (registered !== undefined && registered.module !== FABRIC_BACKEND) {
+    throw new Error(
+      `teammate backend registration ${JSON.stringify(FABRIC_BACKEND)} is reserved for placed Fabric dispatches; `
+      + `operator configuration maps it to conflicting module ${JSON.stringify(registered.module)}`,
+    );
+  }
+  const overlay: BackendRegistryConfig = {
+    mode: "backend-registry",
+    default: config.default,
+    backends: {
+      ...config.backends,
+      [FABRIC_BACKEND]: registered ?? { module: FABRIC_BACKEND },
+    },
+  };
+  return new TeammateBackendRegistry(
+    overlay,
+    backendLoader(extrasOf, remoteManagerOf, fabricRouteResolverOf),
+  );
 }
 
 /**
@@ -404,11 +501,13 @@ export function dispatchRegistrySync(
  *
  * @param extrasOf - per-run host wiring handed to the Pi backend.
  * @param remoteManagerOf - the host's remote Monitor wiring, when it has any.
+ * @param fabricRouteResolverOf - the host's Fabric route resolver, when it has any.
  * @returns the loader.
  */
 function backendLoader(
   extrasOf: (spec: TeammateRunSpec, options: BackendRunOptions) => PiSubprocessRunExtras,
   remoteManagerOf?: () => RemoteManagerPort,
+  fabricRouteResolverOf?: FabricRouteResolverDispatchWiring,
 ): (module: string) => Promise<unknown> {
   // Pi is in this process already; importing it by specifier would load a
   // second copy with its own module state.
@@ -429,6 +528,24 @@ function backendLoader(
         );
       }
       return createRemoteBackend(remoteManagerOf);
+    }
+    if (module === FABRIC_BACKEND) {
+      // Same reason as remote, one step stronger: the resolver owns the route
+      // admission and the paired transport for this host, so a second instance
+      // would address a Fabric Endpoint the host's own surfaces cannot see. A
+      // dispatch without the wiring is refused by name rather than served by a
+      // stand-in, because the alternative is running a placed task locally.
+      if (fabricRouteResolverOf === undefined) {
+        throw new Error(
+          `teammate backend module "${FABRIC_BACKEND}" needs the host's Fabric route resolver, `
+          + "but this dispatch supplied no Fabric wiring; a placed task cannot run on this machine",
+        );
+      }
+      return createFabricBackend(
+        typeof fabricRouteResolverOf === "function"
+          ? fabricRouteResolverOf()
+          : fabricRouteResolverOf,
+      );
     }
     return await import(module);
   };

@@ -11,6 +11,7 @@ import { parseProxyTeammateParams } from "../src/extension/index.ts";
 import { normalizeTeammateParams } from "../src/runs/execution.ts";
 
 const PUBLIC_DIR = fileURLToPath(new URL("../src/public/v1/", import.meta.url));
+const PUBLIC_V2_DIR = fileURLToPath(new URL("../src/public/v2/", import.meta.url));
 const SRC_DIR = fileURLToPath(new URL("../src/", import.meta.url));
 const PACKAGE_JSON = fileURLToPath(new URL("../package.json", import.meta.url));
 
@@ -56,14 +57,18 @@ const LEAF_SUBPATHS = [
   "types.ts",
   "events.ts",
   "retry.ts",
+  "session-history.ts",
   "progress-tree.ts",
   "agents.ts",
   "model-routing.ts",
   "observation.ts",
+  "external-agent-projections.ts",
+  "foreground-detach.ts",
   "remote.ts",
   "child-extensions.ts",
   "scheduler.ts",
   "sessions.ts",
+  "workspace-projections.ts",
 ];
 
 test("narrow v1 subpaths never load the extension entry point", () => {
@@ -109,8 +114,32 @@ test("the v1 sessions API is dependency-free", () => {
   assert.deepEqual([...externals], []);
   assert.deepEqual(
     [...modules].map((file) => path.relative(SRC_DIR, file).replaceAll(path.sep, "/")).sort(),
-    ["public/v1/sessions.ts", "sessions/session-core.ts"],
+    ["public/v1/sessions.ts", "sessions/session-core.ts", "shared/types.ts"],
   );
+});
+
+test("the public V1 model-routing subpath exports the canonical V3 contracts", async () => {
+  const routing = await import("pi-maestro-teammate/v1/model-routing");
+  assert.equal(typeof routing.validateModelRoutingV3Rules, "function");
+  assert.equal(typeof routing.isModelRoutingProfileId, "function");
+  assert.equal(routing.isModelRoutingProfileId("1-public"), true);
+});
+
+test("the public V1 Fabric runtime subpath exports the production factory", async () => {
+  const fabricRuntime = await import("pi-maestro-teammate/v1/fabric-runtime");
+  assert.equal(typeof fabricRuntime.createFabricTeammateRuntimePort, "function");
+});
+
+test("the public V1 supervision subpath exports the shared Advisor runtime registry", async () => {
+  const supervision = await import("pi-maestro-teammate/v1/supervision");
+  assert.equal(typeof supervision.registerAdvisorRuntime, "function");
+  assert.equal(typeof supervision.getAdvisorRuntimeOwner, "function");
+  assert.equal(typeof supervision.ensureAdvisorCommandRegistered, "function");
+
+  const extensionEntry = path.resolve(SRC_DIR, "extension/index.ts");
+  const { modules } = runtimeGraph(path.join(PUBLIC_DIR, "supervision.ts"));
+  assert.equal(modules.has(extensionEntry), false, "the registry API must not load the teammate extension");
+  assert.ok(modules.has(path.resolve(SRC_DIR, "supervision/advisor-runtime.ts")));
 });
 
 test("every v1 module is reachable through a declared package export", () => {
@@ -130,6 +159,22 @@ test("every v1 module is reachable through a declared package export", () => {
       `src/public/v1/${file} has no "exports" entry in package.json, so consumers cannot import it`,
     );
   }
+});
+
+test("the Phase2 runtime broker facade has a stable package export and bounded runtime graph", () => {
+  const packageJson: {
+    exports?: Record<string, string | { types?: string; default?: string }>;
+  } = JSON.parse(fs.readFileSync(PACKAGE_JSON, "utf8"));
+  assert.deepEqual(packageJson.exports?.["./v2/runtime-broker"], {
+    types: "./types/public/v2/runtime-broker.d.ts",
+    default: "./src/public/v2/runtime-broker.ts",
+  });
+
+  const { modules, externals } = runtimeGraph(path.join(PUBLIC_V2_DIR, "runtime-broker.ts"));
+  assert.deepEqual([...externals].filter((specifier) => !specifier.startsWith("node:")), []);
+  assert.equal(modules.has(path.resolve(SRC_DIR, "extension/index.ts")), false);
+  assert.equal(modules.has(path.resolve(SRC_DIR, "runtime-broker/server.ts")), false);
+  assert.equal(modules.has(path.resolve(SRC_DIR, "runtime-broker/sqlite-store.ts")), false);
 });
 
 test("v1 event names match the strings the extension actually emits", async () => {

@@ -19,13 +19,19 @@ import { fileURLToPath } from "node:url";
 import { Check, Errors } from "typebox/value";
 import crossSpawn from "cross-spawn";
 import { listAgentSummaries, resolveAgent, type AgentConfig } from "../agents/agents.ts";
+import { resolvePiAgentDirectory } from "../shared/agent-directory.ts";
 import { resolveReplyTo, type ReplyTarget } from "../shared/routing.ts";
 import type {
   SingleResult,
   Usage,
   AgentProgress,
   AgentTerminalStatus,
+  AgentTurnEvent,
+  AgentTurnTriggerContextV1,
+  MessageProvenanceV1,
+  TeammateResultPublicationResult,
 } from "../shared/types.ts";
+import type { RuntimeActorHostClient } from "../runtime-broker/actor-host.ts";
 import { wrapLeasedMessage, type LeaseToken } from "./session-handoff.ts";
 import {
   applyModelRouting,
@@ -34,6 +40,8 @@ import {
 } from "../models/model-routing.ts";
 import type { DispatchAuthorityProjection } from "../models/model-registry.ts";
 import type { ModelHealthCoordinator } from "../models/model-circuit-breaker.ts";
+import type { TeammatePlacementV1 } from "pi-maestro-fabric-core/v1/placement";
+import { assertValidTeammatePlacement } from "pi-maestro-fabric-core/v1/validation";
 import type {
   BackendRegistry,
   ResolvedBackend,
@@ -43,7 +51,7 @@ import {
   sharedModelCircuitBreaker,
   type ModelCircuitBreaker,
 } from "../models/model-circuit-breaker.ts";
-import { getTeammateChildExtensions } from "./child-extensions.ts";
+import { MANAGED_WINDOW_ENV, getTeammateChildExtensions } from "./child-extensions.ts";
 import {
   parseTeammateThinkingLevel,
   type TeammateThinkingInput,
@@ -109,6 +117,8 @@ export interface TeammateTaskSpec {
    * to load each one; see runs/briefing.ts.
    */
   briefing?: string[];
+  /** Admitted Fabric route constraining this task to one Agent Endpoint. */
+  placement?: TeammatePlacementV1;
 }
 
 export type TeammateMode = "default" | "expert";
@@ -131,6 +141,8 @@ export interface RunTeammateParams {
   fallbackModels?: string[];
   thinking?: TeammateThinkingInput;
   cwd?: string;
+  /** Default Fabric route placement for tasks that name none. */
+  placement?: TeammatePlacementV1;
   timeoutMs?: number;
   outputSchema?: Record<string, unknown>;
   concurrency?: number;
@@ -147,6 +159,13 @@ export interface RunTeammateParams {
    * defaults to the global ceiling (MAX_DEFAULT_DEPTH).
    */
   maxNestingDepth?: number;
+  /**
+   * Overrides the child Pi subprocess steer-queue drain mode for this
+   * dispatch. "all" co-injects all queued steers in one assistant turn;
+   * "one-at-a-time" consumes one steer per turn. Omit to inherit the child's
+   * Pi settings (default "one-at-a-time").
+   */
+  steeringMode?: "all" | "one-at-a-time";
 }
 
 /** Parameters for the internal single-agent execution primitive. */
@@ -171,6 +190,8 @@ export interface RunSingleTeammateParams {
   todos?: string[];
   /** Lazy background references appended to the task prompt (see runs/briefing.ts). */
   briefing?: string[];
+  /** Admitted Fabric route constraining this task to one Agent Endpoint. */
+  placement?: TeammatePlacementV1;
 }
 
 export interface ModelRegistryDispatchContext {
@@ -180,6 +201,23 @@ export interface ModelRegistryDispatchContext {
   readonly modelHealthCoordinator: ModelHealthCoordinator;
   readonly plansByCorrelationId: ReadonlyMap<string, ResolvedModelRegistrationRouting>;
   readonly resolutionsByCorrelationId: ReadonlyMap<string, ReadonlyMap<string, ResolvedBackend>>;
+}
+
+/**
+ * A canonical publication listener explicitly reported that its immutable
+ * agent:// resource was not durably acknowledged. This is distinct from an
+ * unrelated observer error, which remains advisory.
+ */
+export class TeammatePublicationCaptureError extends Error {
+  readonly code = "TEAMMATE_PUBLICATION_CAPTURE" as const;
+  readonly captureError: unknown;
+
+  constructor(correlationId: string, captureError?: unknown) {
+    const detail = captureError instanceof Error ? captureError.message : captureError === undefined ? "unknown capture failure" : String(captureError);
+    super(`Canonical teammate result publication was not durably acknowledged for ${correlationId}: ${detail}`);
+    this.name = "TeammatePublicationCaptureError";
+    this.captureError = captureError;
+  }
 }
 
 export interface RunTeammateOptions {
@@ -216,6 +254,14 @@ export interface RunTeammateOptions {
    * than run it on this machine.
    */
   remoteManagerOf?: () => import("pi-maestro-backends/remote").RemoteWorkerManagerLike;
+  /**
+   * The host's Fabric route resolver.
+   *
+   * Omitted by a dispatch that owns no Fabric wiring, which makes the Fabric
+   * backend fail to load and the dispatch refuse a placed task by name rather
+   * than run it on this machine.
+   */
+  fabricRouteResolverOf?: import("../backends/registry-host.ts").FabricRouteResolverDispatchWiring;
   modelCapabilities?: readonly TeammateModelCapability[];
   modelCircuitBreaker?: ModelCircuitBreaker;
   /**
@@ -249,6 +295,8 @@ export interface RunTeammateOptions {
    */
   maxDispatchDepth?: number;
   signal?: AbortSignal;
+  /** Optional shared Runtime Broker actor host; omitted creates a run-scoped host from PI_RUNTIME_BROKER. */
+  runtimeActorHost?: RuntimeActorHostClient;
   onProgress?: (data: AgentProgress) => void;
   onRetry?: (retry: {
     correlationId: string;
@@ -265,6 +313,18 @@ export interface RunTeammateOptions {
   sessionDir?: string;
   /** Additional child-only environment values (never applied to the host). */
   childEnvironment?: Record<string, string | undefined>;
+  /** Attribution for the original task prompt; malformed input is downgraded to strict unknown. */
+  initialMessageProvenance?: MessageProvenanceV1;
+  /** Per-task attribution for graph runs; takes precedence over the shared initial value. */
+  initialMessageProvenanceOf?: (correlationId: string) => MessageProvenanceV1 | undefined;
+  /** Stable logical identity reused by every physical model candidate in this run. */
+  initialTurnContext?: AgentTurnTriggerContextV1;
+  /** Low-level loop offset owned by this physical model-candidate process. */
+  turnLoopSeqOffset?: number;
+  /** Whether this attempt owns publication of the initial trigger-enqueued edge. */
+  emitInitialTurnTrigger?: boolean;
+  /** Transport-sidecar sink for canonical logical-turn lifecycle events. */
+  recordTurnEvent?: (event: AgentTurnEvent) => void;
   initialLeaseToken?: LeaseToken | ((correlationId: string) => LeaseToken | undefined);
   onChildSpawned?: (
     stdin: import("node:stream").Writable,
@@ -311,9 +371,13 @@ export interface RunTeammateOptions {
   ) => void;
   /**
    * Runs once when the final consumable result is published, before the caller
-   * or a DAG dependent can observe it. Observer failures are non-fatal.
+   * or a DAG dependent can observe it. Observer failures are non-fatal; a
+   * returned publication result can explicitly reject canonical capture.
    */
-  onResultPublished?: (result: SingleResult, originCwd: string) => void | Promise<void>;
+  onResultPublished?: (
+    result: SingleResult,
+    originCwd: string,
+  ) => TeammateResultPublicationResult | void | Promise<TeammateResultPublicationResult | void>;
   onTurnComplete?: (result: SingleResult, terminalStatus?: AgentTerminalStatus) => void;
   /** Physical child-process reclamation, independent of logical turn settlement. */
   onReclamationOutcome?: (
@@ -336,6 +400,16 @@ export interface RunTeammateOptions {
   toolExecutionHeartbeatMs?: number;
   /** @internal Test seam for the interrupting-steer acknowledgement deadline. */
   interruptingSteerTimeoutMs?: number;
+  /** @internal Test seam for model selection, set_model and resume acknowledgement deadlines. */
+  modelSwitchAckTimeoutMs?: number;
+  /**
+   * Pi subprocess steer-queue drain mode. "all" injects every queued steer
+   * message in a single assistant turn (co-injection); "one-at-a-time" (the
+   * Pi default, left implicit) consumes one steer per turn. Only "all" is
+   * sent to the child via `set_steering_mode`; omitting this field keeps the
+   * child's inherited Pi settings.
+   */
+  steeringMode?: "all" | "one-at-a-time";
   /** @internal Foreground wait window before the extension detaches a still-running task. */
   foregroundMaxRunMs?: number;
 }
@@ -367,6 +441,14 @@ export interface NormalizedTask {
   todos?: string[];
   /** Lazy background references (see TeammateTaskSpec.briefing). */
   briefing?: string[];
+  /**
+   * Admitted Fabric route constraining this task to one Agent Endpoint.
+   *
+   * Present only for a placed dispatch: the origin host still owns model
+   * fallback, recovery, reclamation, and completion publication, and the route
+   * may never fall back to another Endpoint.
+   */
+  placement?: TeammatePlacementV1;
 }
 
 /**
@@ -415,6 +497,7 @@ export function singleRunParamsOf(
     // same ids, and a run must not be able to reorder what the roster shows.
     ...(source.todos === undefined ? {} : { todos: [...source.todos] }),
     ...(source.briefing === undefined ? {} : { briefing: [...source.briefing] }),
+    ...(source.placement === undefined ? {} : { placement: structuredClone(source.placement) }),
     ...(overrides.timeoutMs === undefined ? {} : { timeoutMs: overrides.timeoutMs }),
   };
 }
@@ -510,11 +593,33 @@ export function extractTextContent(event: JsonLineEvent): string | undefined {
 }
 
 /**
+ * Optional context for distinguishing a final assistant turn from an interim
+ * text-only turn emitted while tool calls are still in flight. Without this,
+ * an LLM that narrates progress mid-task ("starting the read-only scan...") can
+ * trip result-ready and publish a consumable result before its tool work is
+ * done, leaving the lifecycle waiting for an `agent_settled` that never comes.
+ */
+export interface ResultReadyTurnContext {
+  /** Tools that have started but not yet produced a result (in-flight). */
+  inFlightToolCount?: number;
+  /** Tools that have completed in this run so far. */
+  completedToolCount?: number;
+}
+
+/**
  * Pi's `agent_end` remains the authoritative terminal event. This stricter
  * `turn_end` shape means the model has supplied a usable final answer while
  * the child may still be waiting to publish its lifecycle confirmation.
+ *
+ * When `context` is supplied, a text-only turn is treated as interim (not
+ * result-ready) if tools are still in flight: the narration likely precedes
+ * the tool results rather than being the final answer. Without `context` the
+ * original strict shape check is preserved (backward compatible).
  */
-export function isPiResultReadyTurn(event: Record<string, unknown>): boolean {
+export function isPiResultReadyTurn(
+  event: Record<string, unknown>,
+  context?: ResultReadyTurnContext,
+): boolean {
   if (event.type !== "turn_end") return false;
   const message = event.message as Record<string, unknown> | undefined;
   if (message?.role !== "assistant" || message.stopReason !== "stop") return false;
@@ -522,11 +627,20 @@ export function isPiResultReadyTurn(event: Record<string, unknown>): boolean {
   if (!Array.isArray(message.content) || !Array.isArray(event.toolResults) || event.toolResults.length !== 0) {
     return false;
   }
-  return !message.content.some((item) => (
+  if (message.content.some((item) => (
     item !== null
     && typeof item === "object"
     && (item as Record<string, unknown>).type === "toolCall"
-  ));
+  ))) {
+    return false;
+  }
+  // C1 guard: a text-only turn while tools are still in flight is interim
+  // narration, not a final answer. Suppress result-ready so the agent can
+  // continue its turn and converge naturally on agent_settled.
+  if (context && context.inFlightToolCount && context.inFlightToolCount > 0) {
+    return false;
+  }
+  return true;
 }
 
 export interface StructuredOutputCandidate {
@@ -671,6 +785,21 @@ export function truncateUtf8Tail(value: string, maxBytes: number): string {
   let start = encoded.length - maxBytes;
   while (start < encoded.length && (encoded[start] & 0xc0) === 0x80) start += 1;
   return encoded.subarray(start).toString("utf8");
+}
+
+export function truncateUtf8Head(value: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  // A UTF-16 code unit never expands past 3 UTF-8 bytes, so this bound is safe
+  // and O(1) for the common "still well under the cap" case.
+  if (value.length * 3 <= maxBytes) return value;
+  if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+  const encoded = Buffer.from(value, "utf8");
+  if (encoded.length <= maxBytes) return value;
+  let end = maxBytes;
+  // Back up over any trailing continuation bytes so we never split a
+  // multi-byte character (or a surrogate pair) at the cut point.
+  while (end > 0 && (encoded[end] & 0xc0) === 0x80) end -= 1;
+  return encoded.subarray(0, end).toString("utf8");
 }
 
 export function appendUtf8Tail(current: string, addition: string, maxBytes: number): string {
@@ -1293,6 +1422,30 @@ export function normalizeTeammateParams(
           + `(got ${task.maxNestingDepth}); 0 forbids nested teammate calls.`,
       };
     }
+    const placement = task.placement ?? params.placement;
+    if (placement !== undefined) {
+      const label = `tasks[${index}]${task.name ? ` "${task.name}"` : ""}`;
+      try {
+        // Checked at validation so an expired or malformed placement fails here
+        // rather than after a route has already been prepared.
+        assertValidTeammatePlacement(placement, Date.now());
+      } catch (error) {
+        return {
+          tasks: [],
+          isMultiTask: false,
+          warnings,
+          error: `${label} has an invalid Fabric placement: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+      if ((normalizeTodoBindings(task.todo) ?? []).length > 0) {
+        return {
+          tasks: [],
+          isMultiTask: false,
+          warnings,
+          error: `${label} binds Todo ids together with a Fabric placement. A placed Agent Endpoint runs in its own workspace and cannot serve this host's Todo queue, so the bound items would stall at in_progress; drop "todo" and dispatch without it.`,
+        };
+      }
+    }
   }
 
   const normalized: NormalizedTask[] = params.tasks.map((task) => ({
@@ -1313,6 +1466,7 @@ export function normalizeTeammateParams(
     maxNestingDepth: task.maxNestingDepth ?? params.maxNestingDepth,
     todos: normalizeTodoBindings(task.todo),
     briefing: normalizeBriefingEntries(task.briefing),
+    placement: task.placement ?? params.placement,
   }));
   const isMultiTask = normalized.length > 1;
 
@@ -1399,81 +1553,254 @@ export function normalizeTeammateParams(
 }
 
 // ---------------------------------------------------------------------------
-// AC3: Windows-safe pi binary resolution
+// AC3: shell-free, provenance-bearing Pi launcher resolution
 // ---------------------------------------------------------------------------
 
-export let resolvedPiEntryPoint: string | null | undefined;
+export type PiLaunchSource =
+  | "override"
+  | "path-native"
+  | "windows-shim"
+  | "host-entry"
+  | "path-fallback";
 
-export function resolvePiEntryPoint(): string | null {
-  if (resolvedPiEntryPoint !== undefined) return resolvedPiEntryPoint;
-
-  // Try current process argv (if pi is the host)
-  const argv1 = process.argv[1];
-  if (argv1 && (argv1.endsWith(".mjs") || argv1.endsWith(".js"))) {
-    resolvedPiEntryPoint = argv1;
-    return resolvedPiEntryPoint;
-  }
-
-  if (process.platform === "win32") {
-    // Parse pi.cmd to find the real .js entry point
-    const npmDir = process.env.APPDATA
-      ? path.join(process.env.APPDATA, "npm")
-      : null;
-    if (npmDir) {
-      const cmdFile = path.join(npmDir, "pi.cmd");
-      try {
-        const content = fs.readFileSync(cmdFile, "utf-8");
-        // pi.cmd contains: "%_prog%" "%dp0%\node_modules\...\cli.js" %*
-        const match = content.match(/"?%dp0%\\([^"*%\r\n]+\.(?:js|mjs))"?/);
-        if (match) {
-          const entryPoint = path.join(npmDir, match[1]);
-          if (fs.existsSync(entryPoint)) {
-            resolvedPiEntryPoint = entryPoint;
-            return resolvedPiEntryPoint;
-          }
-        }
-      } catch { /* fallback */ }
-    }
-  }
-
-  resolvedPiEntryPoint = null;
-  return null;
+export interface PiLaunchSpec {
+  command: string;
+  argsPrefix: string[];
+  source: PiLaunchSource;
 }
 
 export interface PiSpawnCommandOptions {
   envBinary?: string | null;
   entryPoint?: string | null;
   platform?: NodeJS.Platform;
+  pathValue?: string | null;
+  argv?: readonly string[];
+  execPath?: string;
+  appData?: string | null;
+  /** @internal deterministic filesystem seam for focused launcher tests. */
+  isFile?: (candidate: string) => boolean;
+  /** @internal deterministic package-manifest seam for focused launcher tests. */
+  readTextFile?: (candidate: string) => string;
+}
+
+function regularFileExists(candidate: string): boolean {
+  try {
+    return fs.statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function pathPiCandidate(
+  platform: NodeJS.Platform,
+  pathValue: string | null | undefined,
+  isFile: (candidate: string) => boolean,
+): Pick<PiLaunchSpec, "command" | "source"> | undefined {
+  if (!pathValue) return undefined;
+  const directories = pathValue.split(platform === "win32" ? ";" : ":").filter(Boolean);
+  if (platform !== "win32") {
+    for (const directory of directories) {
+      const candidate = path.join(directory, "pi");
+      if (isFile(candidate)) return { command: candidate, source: "path-native" };
+    }
+    return undefined;
+  }
+
+  // Prefer a native executable anywhere on PATH before considering cmd/bat
+  // wrappers. Ignore npm's extensionless POSIX shim: cross-spawn follows its
+  // shebang through sh.exe, so the Pi Node process does not own the IPC channel.
+  for (const extension of [".exe", ".com"] as const) {
+    for (const directory of directories) {
+      const candidate = path.join(directory, `pi${extension}`);
+      if (isFile(candidate)) return { command: candidate, source: "path-native" };
+    }
+  }
+  for (const extension of [".cmd", ".bat"] as const) {
+    for (const directory of directories) {
+      const candidate = path.join(directory, `pi${extension}`);
+      if (isFile(candidate)) return { command: candidate, source: "windows-shim" };
+    }
+  }
+  return undefined;
+}
+
+const WINDOWS_PI_SHIM_ENTRY_PATTERN = /"?%dp0%[\\/]([^"*%\r\n]+?\.(?:js|mjs|cjs))"?/i;
+
+function resolvedWindowsPiShim(
+  shim: string,
+  isFile: (candidate: string) => boolean,
+  readTextFile: (candidate: string) => string,
+  execPath: string,
+): PiLaunchSpec | undefined {
+  try {
+    const match = WINDOWS_PI_SHIM_ENTRY_PATTERN.exec(readTextFile(shim));
+    if (!match) return undefined;
+    const entry = path.resolve(path.dirname(shim), match[1]!.replace(/[\\/]/g, path.sep));
+    const verified = verifiedHostPiEntry(entry, isFile, readTextFile);
+    return verified
+      ? { command: execPath, argsPrefix: [verified], source: "windows-shim" }
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function verifiedHostPiEntry(
+  entryPoint: string | null | undefined,
+  isFile: (candidate: string) => boolean,
+  readTextFile: (candidate: string) => string,
+): string | undefined {
+  if (!entryPoint || !/\.(?:js|mjs|cjs)$/i.test(entryPoint) || !isFile(entryPoint)) return undefined;
+  const absoluteEntry = path.resolve(entryPoint);
+  let directory = path.dirname(absoluteEntry);
+  for (let depth = 0; depth < 10; depth += 1) {
+    const manifestPath = path.join(directory, "package.json");
+    if (isFile(manifestPath)) {
+      try {
+        const manifest = JSON.parse(readTextFile(manifestPath)) as {
+          name?: unknown;
+          bin?: unknown;
+        };
+        const acceptedPackage = manifest.name === "@earendil-works/pi-coding-agent"
+          || manifest.name === "@mariozechner/pi-coding-agent";
+        const piBin = typeof manifest.bin === "object" && manifest.bin !== null
+          ? (manifest.bin as Record<string, unknown>).pi
+          : undefined;
+        if (acceptedPackage && typeof piBin === "string"
+          && path.resolve(directory, piBin) === absoluteEntry) return absoluteEntry;
+      } catch {
+        return undefined;
+      }
+      return undefined;
+    }
+    const parent = path.dirname(directory);
+    if (parent === directory) break;
+    directory = parent;
+  }
+  return undefined;
+}
+
+export let resolvedPiEntryPoint: string | null | undefined;
+
+/**
+ * Resolve process.argv[1] only when its owning package manifest proves it is
+ * Pi's declared CLI. A generic .js/.mjs suffix is never evidence of identity.
+ */
+export function resolvePiEntryPoint(): string | null {
+  if (resolvedPiEntryPoint !== undefined) return resolvedPiEntryPoint;
+  resolvedPiEntryPoint = verifiedHostPiEntry(
+    process.argv[1],
+    regularFileExists,
+    (candidate) => fs.readFileSync(candidate, "utf-8"),
+  ) ?? null;
+  return resolvedPiEntryPoint;
+}
+
+export function resolvePiLaunchSpec(options: PiSpawnCommandOptions = {}): PiLaunchSpec {
+  const envBinary = options.envBinary === undefined
+    ? process.env.PI_TEAMMATE_PI_BINARY
+    : options.envBinary;
+  if (envBinary?.trim()) {
+    return { command: envBinary, argsPrefix: [], source: "override" };
+  }
+
+  const platform = options.platform ?? process.platform;
+  const isFile = options.isFile ?? regularFileExists;
+  const readTextFile = options.readTextFile ?? ((candidate: string) => fs.readFileSync(candidate, "utf-8"));
+  const execPath = options.execPath ?? process.execPath;
+  const pathCandidate = pathPiCandidate(
+    platform,
+    options.pathValue === undefined ? process.env.PATH : options.pathValue,
+    isFile,
+  );
+  if (pathCandidate?.source === "path-native") return { ...pathCandidate, argsPrefix: [] };
+  if (pathCandidate?.source === "windows-shim") {
+    const resolved = resolvedWindowsPiShim(pathCandidate.command, isFile, readTextFile, execPath);
+    if (resolved) return resolved;
+  }
+
+  // APPDATA/npm is not guaranteed to be present in PATH for service/gateway
+  // processes, so retain an explicit, verified Windows shim fallback.
+  if (platform === "win32") {
+    const appData = options.appData === undefined ? process.env.APPDATA : options.appData;
+    if (appData) {
+      const shim = path.join(appData, "npm", "pi.cmd");
+      if (isFile(shim)) {
+        const resolved = resolvedWindowsPiShim(shim, isFile, readTextFile, execPath);
+        if (resolved) return resolved;
+      }
+    }
+  }
+  const injectedEntry = options.entryPoint !== undefined
+    ? verifiedHostPiEntry(options.entryPoint, isFile, readTextFile)
+    : options.argv !== undefined
+      ? verifiedHostPiEntry(options.argv[1], isFile, readTextFile)
+      : undefined;
+  const hostEntry = options.entryPoint === undefined && options.argv === undefined
+    ? resolvePiEntryPoint()
+    : injectedEntry;
+  if (hostEntry) {
+    return {
+      command: options.execPath ?? process.execPath,
+      argsPrefix: [hostEntry],
+      source: "host-entry",
+    };
+  }
+
+  // Preserve the historical ENOENT failure mode when no resolver candidate is
+  // installed, but make that unverified fallback explicit in diagnostics.
+  return { command: "pi", argsPrefix: [], source: "path-fallback" };
 }
 
 export function getPiSpawnCommand(
   args: string[],
   options: PiSpawnCommandOptions = {},
-): { command: string; args: string[]; shell: false } {
-  const envBinary = options.envBinary === undefined
-    ? process.env.PI_TEAMMATE_PI_BINARY
-    : options.envBinary;
-  if (envBinary) {
-    return { command: envBinary, args, shell: false };
-  }
+): PiLaunchSpec & { args: string[]; shell: false } {
+  const launch = resolvePiLaunchSpec(options);
+  return {
+    ...launch,
+    args: [...launch.argsPrefix, ...args],
+    shell: false,
+  };
+}
 
-  const entryPoint = options.entryPoint === undefined
-    ? resolvePiEntryPoint()
-    : options.entryPoint;
-  if (entryPoint) {
-    return { command: process.execPath, args: [entryPoint, ...args], shell: false };
-  }
+export interface PiLaunchDiagnostic {
+  type: "teammate_pi_launch_diagnostic";
+  source: PiLaunchSource;
+  phase: "spawn" | "child-error" | "close";
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  stderrTail: string;
+}
 
-  // cross-spawn resolves Windows .cmd shims without opting into shell mode
-  // and escapes each argv item before invoking cmd.exe internally.
-  void options.platform;
-  return { command: "pi", args, shell: false };
+export function piLaunchDiagnostic(
+  launch: Pick<PiLaunchSpec, "source">,
+  phase: PiLaunchDiagnostic["phase"],
+  exitCode: number | null,
+  signal: NodeJS.Signals | null,
+  stderr: string,
+): PiLaunchDiagnostic {
+  return {
+    type: "teammate_pi_launch_diagnostic",
+    source: launch.source,
+    phase,
+    exitCode,
+    signal,
+    stderrTail: truncateUtf8Tail(stderr.trim(), EXECUTION_BUFFER_LIMITS.stderrBytes),
+  };
+}
+
+export function formatPiLaunchDiagnostic(diagnostic: PiLaunchDiagnostic): string {
+  return `source=${diagnostic.source}, phase=${diagnostic.phase}, exit=${diagnostic.exitCode ?? "null"}, `
+    + `signal=${diagnostic.signal ?? "none"}`
+    + (diagnostic.stderrTail ? `\nstderr tail:\n${diagnostic.stderrTail}` : "");
 }
 
 export interface InteractiveTerminalLaunchOptions {
   platform?: NodeJS.Platform;
   terminalCommand?: string;
   title?: string;
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface InteractiveTerminalLaunchSpec {
@@ -1488,6 +1815,51 @@ function quotePosixShellArg(value: string): string {
 
 function quoteAppleScriptString(value: string): string {
   return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+const MANAGED_TERMINAL_ENV_KEYS = [
+  MANAGED_WINDOW_ENV,
+  "HOME",
+  "USERPROFILE",
+  "PI_CODING_AGENT_DIR",
+  "MAESTRO_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "npm_config_cache",
+  "NPM_CONFIG_CACHE",
+  "PATH",
+  "SHELL",
+  "LANG",
+  "LC_ALL",
+  "NODE_OPTIONS",
+  "NODE_PATH",
+] as const;
+
+function managedTerminalEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const selected: NodeJS.ProcessEnv = { [MANAGED_WINDOW_ENV]: "1" };
+  for (const name of MANAGED_TERMINAL_ENV_KEYS) {
+    const value = environment[name];
+    if (value !== undefined) selected[name] = value;
+  }
+  return selected;
+}
+
+function posixEnvironmentArgs(environment: NodeJS.ProcessEnv): string[] {
+  return Object.entries(environment).flatMap(([name, value]) => {
+    if (value === undefined) return [];
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      throw new TypeError(`Cannot propagate environment variable ${JSON.stringify(name)} to Terminal.app.`);
+    }
+    if (value.includes("\0")) {
+      throw new TypeError(`Cannot propagate environment variable ${JSON.stringify(name)} to Terminal.app: value contains NUL.`);
+    }
+    return [`${name}=${value}`];
+  });
 }
 
 /** Build a shell-free terminal launcher where the platform supports argv forwarding. */
@@ -1518,10 +1890,16 @@ export function getInteractiveTerminalLaunchSpec(
   }
 
   if (platform === "darwin") {
-    const shellCommand = `cd ${quotePosixShellArg(cwd)} && exec ${[
-      piCommand.command,
-      ...piCommand.args,
-    ].map(quotePosixShellArg).join(" ")}`;
+    const command = options.env
+      ? [
+          "/usr/bin/env",
+          ...posixEnvironmentArgs(managedTerminalEnvironment(options.env)),
+          piCommand.command,
+          ...piCommand.args,
+        ]
+      : [piCommand.command, ...piCommand.args];
+    const shellCommand = `cd ${quotePosixShellArg(cwd)} && exec ${command
+      .map(quotePosixShellArg).join(" ")}`;
     return {
       command: options.terminalCommand ?? "/usr/bin/osascript",
       args: [
@@ -1546,10 +1924,13 @@ export interface ProcessTreeByPidOptions {
   spawnProcess?: typeof crossSpawn;
   killProcess?: typeof process.kill;
   isProcessAlive?: (pid: number) => boolean;
+  taskkillTimeoutMs?: number;
   graceMs?: number;
   pollMs?: number;
   sleep?: (ms: number) => Promise<void>;
 }
+
+const DEFAULT_WINDOWS_TASKKILL_TIMEOUT_MS = 5_000;
 
 function processIsAlive(pid: number): boolean {
   try {
@@ -1564,24 +1945,54 @@ function processIsAlive(pid: number): boolean {
 export async function terminateProcessTreeByPid(
   pid: number,
   options: ProcessTreeByPidOptions = {},
-): Promise<void> {
+): Promise<"stopped" | "already-exited"> {
   if (!Number.isInteger(pid) || pid <= 0) throw new Error(`Invalid owned process pid: ${pid}`);
   const platform = options.platform ?? process.platform;
   if (platform === "win32") {
     const spawnProcess = options.spawnProcess ?? crossSpawn;
-    await new Promise<void>((resolve, reject) => {
+    const taskkillTimeoutMs = options.taskkillTimeoutMs ?? DEFAULT_WINDOWS_TASKKILL_TIMEOUT_MS;
+    if (!Number.isSafeInteger(taskkillTimeoutMs) || taskkillTimeoutMs <= 0) {
+      throw new Error(`Invalid taskkill timeout: ${taskkillTimeoutMs}`);
+    }
+    return new Promise<"stopped" | "already-exited">((resolve, reject) => {
       const killer = spawnProcess(
         "taskkill",
         ["/PID", String(pid), "/T", "/F"],
-        { windowsHide: true, stdio: "ignore", shell: false },
+        {
+          windowsHide: true,
+          stdio: "ignore",
+          shell: false,
+          timeout: taskkillTimeoutMs,
+          killSignal: "SIGKILL",
+        },
       );
-      killer.once("error", reject);
-      killer.once("close", (code) => {
-        if (code === 0) resolve();
+      let settled = false;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const finish = (complete: () => void): void => {
+        if (settled) return;
+        settled = true;
+        if (timeout) clearTimeout(timeout);
+        killer.removeListener("error", onError);
+        killer.removeListener("close", onClose);
+        complete();
+      };
+      const onError = (error: Error): void => finish(() => reject(error));
+      const onClose = (code: number | null): void => finish(() => {
+        if (code === 0) resolve("stopped");
+        else if (code === 128) resolve("already-exited");
         else reject(new Error(`taskkill exited with code ${code ?? "unknown"}`));
       });
+      killer.once("error", onError);
+      killer.once("close", onClose);
+      timeout = setTimeout(() => {
+        try {
+          killer.kill?.("SIGKILL");
+        } catch {
+          // The taskkill subprocess may already be exiting.
+        }
+        finish(() => reject(new Error(`taskkill timed out after ${taskkillTimeoutMs}ms`)));
+      }, taskkillTimeoutMs);
     });
-    return;
   }
 
   const killProcess = options.killProcess ?? process.kill;
@@ -1631,9 +2042,10 @@ export async function terminateProcessTreeByPid(
   };
 
   signalTree("SIGTERM");
-  if (await waitForExit()) return;
+  if (signalTarget === undefined) return "already-exited";
+  if (await waitForExit()) return "stopped";
   signalTree("SIGKILL");
-  if (await waitForExit()) return;
+  if (await waitForExit()) return "stopped";
   throw new Error(`Owned process tree ${pid} did not exit after SIGKILL.`);
 }
 
@@ -1864,8 +2276,7 @@ export function restoreRetrySettingSnapshot(settingsPath: string, snapshot: Retr
 }
 
 export function childSettingsPath(env: NodeJS.ProcessEnv): string {
-  const agentDir = env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
-  return path.join(agentDir, "settings.json");
+  return path.join(resolvePiAgentDirectory(env), "settings.json");
 }
 
 // ---------------------------------------------------------------------------
@@ -1944,6 +2355,49 @@ export function resolveModelSpecifier(
   throw new TypeError(`Unknown teammate model specifier ${JSON.stringify(model)}. Use an exact provider/model identifier.`);
 }
 
+function teammateExtensionPath(): string {
+  return fileURLToPath(new URL("../extension/index.ts", import.meta.url));
+}
+
+export function buildInheritedExtensionArgs(primaryExtensionPath: string): string[] {
+  const args = ["--extension", primaryExtensionPath];
+  const loaded = new Set([process.platform === "win32" ? primaryExtensionPath.toLowerCase() : primaryExtensionPath]);
+  for (const registration of getTeammateChildExtensions()) {
+    const key = process.platform === "win32" ? registration.path.toLowerCase() : registration.path;
+    if (loaded.has(key)) continue;
+    loaded.add(key);
+    args.push("--extension", registration.path);
+  }
+  return args;
+}
+
+export function managedWindowSpawnEnv(environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const spawnEnvironment = { ...environment, [MANAGED_WINDOW_ENV]: "1" };
+  for (const [name, value] of Object.entries(spawnEnvironment)) {
+    if (value?.includes("\0")) {
+      throw new TypeError(`Cannot propagate environment variable ${JSON.stringify(name)} to a managed window: value contains NUL.`);
+    }
+  }
+  return spawnEnvironment;
+}
+
+export interface ManagedWindowArgsOptions {
+  sessionName: string;
+  presentation: "headless" | "interactive";
+  forkSessionFile?: string;
+}
+
+export function buildManagedWindowPiArgs(options: ManagedWindowArgsOptions): string[] {
+  const args = [
+    ...(options.presentation === "headless" ? ["--mode", "rpc"] : []),
+    "--no-extensions",
+    ...buildInheritedExtensionArgs(teammateExtensionPath()),
+  ];
+  if (options.forkSessionFile) args.push("--fork", options.forkSessionFile);
+  args.push("--name", options.sessionName);
+  return args;
+}
+
 export function buildPiArgs(
   agentConfig: AgentConfig,
   params: RunSingleTeammateParams,
@@ -1962,23 +2416,7 @@ export function buildPiArgs(
 
   // Child mode owns session identity publication, lease fencing, and proxy tools.
   // Load it explicitly because the child cwd may not discover this package.
-  const teammateExtension = fileURLToPath(
-    new URL("../extension/index.ts", import.meta.url),
-  );
-  args.push("--extension", teammateExtension);
-
-  const inheritedExtensions = getTeammateChildExtensions();
-  const loadedExtensionPaths = new Set([
-    process.platform === "win32" ? teammateExtension.toLowerCase() : teammateExtension,
-  ]);
-  for (const registration of inheritedExtensions) {
-    const key = process.platform === "win32"
-      ? registration.path.toLowerCase()
-      : registration.path;
-    if (loadedExtensionPaths.has(key)) continue;
-    loadedExtensionPaths.add(key);
-    args.push("--extension", registration.path);
-  }
+  args.push(...buildInheritedExtensionArgs(teammateExtensionPath()));
 
   if (resumeSessionFile) {
     args.push("--session", resumeSessionFile);
@@ -2007,7 +2445,7 @@ export function buildPiArgs(
       : agentConfig.tools.filter((tool) => !hiddenLegacyObservationTools.includes(tool));
     const legacyObservationTools = exposeLegacyObservationTools ? hiddenLegacyObservationTools : [];
     const proxyTools = ["teammate", "teammate-send", "teammate-list", "observe", ...legacyObservationTools];
-    const inheritedTools = inheritedExtensions.flatMap((registration) => registration.tools);
+    const inheritedTools = getTeammateChildExtensions().flatMap((registration) => registration.tools);
     const toolSet = new Set([...configuredTools, ...proxyTools, ...inheritedTools]);
     if (schemaFile) toolSet.add("structured_output");
     args.push("--tools", [...toolSet].join(","));
@@ -2152,6 +2590,13 @@ export function readRegularTextFile(filePath: string): string {
   }
 }
 
+function inlineLegacySearchTemplateReferences(systemPrompt: string): string {
+  return systemPrompt.replace(
+    /@?~\/\.maestro\/templates\/search-tools\.md/g,
+    "the built-in search discipline below",
+  );
+}
+
 export function writeSystemPromptFile(
   agentConfig: AgentConfig,
   correlationId: string,
@@ -2161,13 +2606,40 @@ export function writeSystemPromptFile(
   const tmpDir = teammateTempRoot();
   ensurePrivateDirectory(tmpDir);
   const promptFile = path.join(tmpDir, `prompt-${correlationSessionDirectoryName(correlationId)}.md`);
+  const systemPrompt = inlineLegacySearchTemplateReferences(agentConfig.systemPrompt);
   const structuredOutputInstruction = outputSchema
     ? "\n\n## Required structured output\nYou must finish by calling the structured_output tool exactly once with a value that satisfies its JSON Schema. A prose-only final answer is invalid. Do not emit any answer after that tool call."
     : "";
   const todoInstruction = todos && todos.length > 0
     ? `\n\n## Assigned Todo tasks\nYour assigned Todo tasks, in priority order (you manage them yourself): ${todos.map((id) => `#${id.replace(/^#/, "")}`).join(", ")}.\nCheck \`todo list\` for their current states: the first runnable task (pending, not blocked, and no other active task for you) is already active (status=in_progress); if it is not active yet, activate it with \`todo update <id> status=in_progress\`.\nFinish each task with \`todo update <id> status=completed summary=<one-line result>\`, then activate the next one with \`todo update <id> status=in_progress\` and continue in order. Drive your queue with \`todo update\` only — \`todo next\` is root's self-drive channel.\nIf a task is blocked by a dependency or you cannot complete it, leave it pending and explain why in your final answer.`
     : "";
-  writePrivateTextFile(promptFile, `${agentConfig.systemPrompt}${structuredOutputInstruction}${todoInstruction}`);
+  // B1: result publication discipline. A text-only turn emitted while tool
+  // calls are still in flight can be misread as the final answer and publish
+  // a consumable result before the work is done. Keep narration inside the
+  // active turn; emit the final text answer only after tool work is complete.
+  const resultPublicationDiscipline =
+    "\n\n## Result publication discipline\n" +
+    "Do not emit a stop-terminated text-only turn while tool calls are still in flight. " +
+    "If you need to narrate progress mid-task, continue the turn (do not stop) or use a tool call. " +
+    "Emit your final text answer only after all tool calls have completed.";
+  // B1: coordination reporting discipline. teammate-send steer interrupts
+  // the parent's active turn; streaming each intermediate finding as a separate
+  // steer fragments the parent's final synthesis and is not a coordination
+  // use. Accumulate intermediate findings into the single final result; send
+  // teammate-send only for a hard blocker the parent must resolve, a safety/
+  // lifecycle constraint, or the one consolidated result when an explicit
+  // reply target requires it.
+  const coordinationReportingDiscipline =
+    "\n\n## Coordination reporting discipline\n" +
+    "Do not send teammate-send for routine intermediate findings. A steer message interrupts the parent's active turn; streaming each discovery as a separate steer fragments the parent's final answer and is not a coordination use.\n" +
+    "Accumulate intermediate findings into your single final result and return them there. Use teammate-send only for: a hard blocker the parent must resolve before you can continue, a safety or lifecycle constraint, or the one consolidated result when the dispatch prompt names an explicit reply target. Batch all findings into that single message instead of sending them one at a time.\n" +
+    "Never send routine acknowledgements, status pings, or incremental progress reports. Do not resend a queued or accepted message.";
+  const toolPathAndSearchDiscipline =
+    "\n\n## Tool path and search discipline\n" +
+    "This section is self-contained and supersedes any role instruction to load a user-home search template. Do not load external user-home search templates or guess a user home to locate one.\n" +
+    "Search only within the task working directory, paths explicitly named in the task, or another path whose existence you verified directly. Never search a filesystem root or drive root; forbidden examples include `find /`, `rg <pattern> /`, `Get-ChildItem C:\\\\ -Recurse`, and recursive scans of `C:/`.\n" +
+    "If an expected file is absent, report the exact missing path and continue with bounded known roots when possible; do not broaden to a root-wide search. Use the narrowest available search or read tool, and give shell searches an explicit timeout.";
+  writePrivateTextFile(promptFile, `${systemPrompt}${structuredOutputInstruction}${todoInstruction}${resultPublicationDiscipline}${coordinationReportingDiscipline}${toolPathAndSearchDiscipline}`);
   return promptFile;
 }
 
@@ -2216,6 +2688,22 @@ export const CHILD_TERMINATION_GRACE_MS = 5_000;
 // lifecycle confirmation (agent_settled/close) is this late, so aggregation never
 // blocks indefinitely on a missing terminal event.
 export const RESULT_READY_GRACE_MS = 60_000;
+
+// C2: when an agent performed tool work before publishing its result-ready turn,
+// the agent_settled confirmation may trail behind the last tool result by more
+// than the default grace (tool I/O latency, retry, compaction). Give those runs
+// a wider window so legitimate post-tool convergence is not misterminated.
+// Pure Q&A runs (no tool work) keep the default 60s.
+export const RESULT_READY_GRACE_EXTENDED_MS = 120_000;
+
+/** Select one consistent lifecycle grace for text and structured-output lanes. */
+export function resultReadyGraceMsFor(
+  completedToolCount: number,
+  overrideMs?: number,
+): number {
+  return overrideMs
+    ?? (completedToolCount > 0 ? RESULT_READY_GRACE_EXTENDED_MS : RESULT_READY_GRACE_MS);
+}
 
 // A corrective structured-output continuation is one model round-trip, but
 // still bounded so a child that never responds settles as a failure instead of
@@ -2469,7 +2957,12 @@ export function findStructuredOutputSchemaHazard(
 }
 
 export type ChildReclamationOutcome =
-  | { status: "reclaimed"; forced: boolean }
+  | {
+      status: "reclaimed";
+      forced: boolean;
+      /** False when the direct child exited but Windows taskkill never confirmed its tree sweep. */
+      treeCleanupConfirmed?: false;
+    }
   | {
       status: "unreaped";
       forced: boolean;
@@ -2529,10 +3022,16 @@ export function createChildTerminationController(
   };
   const isAlive = (): boolean =>
     !exitObserved && child.exitCode === null && child.signalCode === null;
-  const markReclaimed = (): void => {
+  const markReclaimed = (
+    treeCleanupConfirmed = platform !== "win32" || !terminationStarted || windowsTreeCleanupConfirmed,
+  ): void => {
     clearForceTimer();
     clearConfirmationTimer();
-    settleOutcome({ status: "reclaimed", forced });
+    settleOutcome({
+      status: "reclaimed",
+      forced,
+      ...(treeCleanupConfirmed ? {} : { treeCleanupConfirmed: false as const }),
+    });
   };
   const onExit = (): void => {
     exitObserved = true;
@@ -2545,7 +3044,8 @@ export function createChildTerminationController(
     confirmationTimer = setTimeout(() => {
       confirmationTimer = undefined;
       if (platform === "win32" && terminationStarted && !windowsTreeCleanupConfirmed) {
-        settleOutcome({ status: "unreaped", forced: true, reason: "exit-unconfirmed" });
+        if (!isAlive()) markReclaimed(false);
+        else settleOutcome({ status: "unreaped", forced: true, reason: "exit-unconfirmed" });
       } else if (!isAlive()) markReclaimed();
       else settleOutcome({ status: "unreaped", forced: true, reason: "exit-unconfirmed" });
     }, reclamationTimeoutMs);
@@ -2589,7 +3089,12 @@ export function createChildTerminationController(
       const killer = spawnProcess(
         "taskkill",
         ["/PID", String(child.pid), "/T", ...(force ? ["/F"] : [])],
-        { windowsHide: true, stdio: "ignore", shell: false },
+        {
+          windowsHide: true,
+          stdio: "ignore",
+          shell: false,
+          timeout: reclamationTimeoutMs,
+        },
       );
       let fallbackStarted = false;
       const fallbackOnce = (): void => {
@@ -2628,11 +3133,20 @@ export function createChildTerminationController(
       if (platform !== "win32" && !isAlive()) return;
       forceTimer = setTimeout(() => {
         forceTimer = undefined;
-        forced = true;
         if (platform === "win32") {
-          if (!windowsTreeCleanupConfirmed) killWindowsTree(true);
+          if (!windowsTreeCleanupConfirmed) {
+            // Once the root PID has exited, a second taskkill by that PID cannot
+            // discover descendants that the in-flight graceful tree sweep did
+            // not already capture. Avoid doubling a concurrent graph's taskkill
+            // fan-out; retain a bounded confirmation window for that first sweep.
+            if (!isAlive()) {
+              if (!child.pid) markReclaimed(false);
+              else armExitConfirmation();
+            } else killWindowsTree(true);
+          }
           return;
         }
+        forced = true;
         if (!isAlive()) {
           markReclaimed();
           return;
@@ -2640,7 +3154,7 @@ export function createChildTerminationController(
         const delivered = killDirect("SIGKILL");
         if (delivered && isAlive()) armExitConfirmation();
       }, graceMs);
-      forceTimer.unref?.();
+      if (child.pid) forceTimer.unref?.();
     },
     cleanup(): void {
       child.removeListener("exit", onExit);

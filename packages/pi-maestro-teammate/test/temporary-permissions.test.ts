@@ -64,7 +64,9 @@ test("prompt schema and reserved result files are private on creation", () => {
   const promptFile = writeSystemPromptFile(promptAgent, correlationId);
   const { schemaFile, outputFile } = writeSchemaFile({ type: "object" }, correlationId);
   try {
-    assert.equal(fs.readFileSync(promptFile, "utf8"), "private prompt");
+    assert.match(fs.readFileSync(promptFile, "utf8"), /^private prompt/);
+    assert.match(fs.readFileSync(promptFile, "utf8"), /## Result publication discipline/);
+    assert.match(fs.readFileSync(promptFile, "utf8"), /## Coordination reporting discipline/);
     assert.deepEqual(JSON.parse(fs.readFileSync(schemaFile, "utf8")), { type: "object" });
     assert.equal(fs.readFileSync(outputFile, "utf8"), "");
     if (process.platform !== "win32") {
@@ -77,6 +79,25 @@ test("prompt schema and reserved result files are private on creation", () => {
     fs.rmSync(promptFile, { force: true });
     fs.rmSync(schemaFile, { force: true });
     fs.rmSync(outputFile, { force: true });
+  }
+});
+
+test("child prompt inlines bounded search guidance instead of loading user-home templates", () => {
+  const promptFile = writeSystemPromptFile({
+    ...promptAgent,
+    systemPrompt:
+      "Review the target.\n~/.maestro/templates/search-tools.md\n@~/.maestro/templates/search-tools.md",
+  }, `search-discipline-${randomUUID()}`);
+  try {
+    const promptText = fs.readFileSync(promptFile, "utf8");
+    assert.doesNotMatch(promptText, /@?~\/\.maestro\/templates\/search-tools\.md/);
+    assert.match(promptText, /## Tool path and search discipline/);
+    assert.match(promptText, /supersedes any role instruction to load a user-home search template/);
+    assert.match(promptText, /Never search a filesystem root or drive root/);
+    assert.match(promptText, /`find \/`/);
+    assert.match(promptText, /give shell searches an explicit timeout/);
+  } finally {
+    fs.rmSync(promptFile, { force: true });
   }
 });
 
@@ -120,13 +141,17 @@ test("todo binding appends an assigned-task instruction to the child system prom
   const plain = writeSystemPromptFile(promptAgent, correlationId);
   const bound = writeSystemPromptFile(promptAgent, `todo-prompt-2-${randomUUID()}`, undefined, ["#12", "7"]);
   try {
-    assert.equal(fs.readFileSync(plain, "utf8"), "private prompt");
+    assert.match(fs.readFileSync(plain, "utf8"), /^private prompt/);
+    assert.match(fs.readFileSync(plain, "utf8"), /## Result publication discipline/);
+    assert.match(fs.readFileSync(plain, "utf8"), /## Coordination reporting discipline/);
     const boundText = fs.readFileSync(bound, "utf8");
     assert.match(boundText, /## Assigned Todo tasks/);
     assert.match(boundText, /#12, #7/);
     assert.match(boundText, /already active \(status=in_progress\)/);
     assert.match(boundText, /Drive your queue with \`todo update\` only/);
     assert.match(boundText, /private prompt/);
+    assert.match(boundText, /## Result publication discipline/);
+    assert.match(boundText, /## Coordination reporting discipline/);
   } finally {
     fs.rmSync(plain, { force: true });
     fs.rmSync(bound, { force: true });
@@ -137,7 +162,9 @@ test("child system prompt does not append taskType behavior instructions", () =>
   const promptFile = writeSystemPromptFile(promptAgent, `tasktype-prompt-${randomUUID()}`);
   try {
     const promptText = fs.readFileSync(promptFile, "utf8");
-    assert.equal(promptText, "private prompt");
+    assert.match(promptText, /^private prompt/);
+    assert.match(promptText, /## Result publication discipline/);
+    assert.match(promptText, /## Coordination reporting discipline/);
     assert.doesNotMatch(promptText, /Assigned taskType|routed as `explore`/);
   } finally {
     fs.rmSync(promptFile, { force: true });

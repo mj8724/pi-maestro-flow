@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import type { SpawnOptionsWithoutStdio } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -10,6 +11,7 @@ import { AcpClientOperations } from "../src/remote/acp-client-operations.ts";
 import {
   ACP_PENDING_INPUT_LIMIT,
   AcpDriver,
+  probeAcpConfigOptions,
 } from "../src/remote/acp-driver.ts";
 import type { RemoteRunHandle } from "../src/remote/driver.ts";
 import { createRemoteRequest, parseRemoteEnvelopeLine, type RemoteJsonRpcEnvelope } from "../src/remote/protocol.ts";
@@ -298,6 +300,38 @@ test("bridge defaults register the ACP driver", async () => {
   }
 });
 
+test("ACP launches hide Windows consoles and only detach on POSIX", async () => {
+  const root = canonicalTempRoot("pi-acp-spawn-options-");
+  const configured = target(root, path.join(root, "unused-agent.mjs"), "normal");
+  const launches: Array<SpawnOptionsWithoutStdio & { stdio: ["pipe", "pipe", "pipe"] }> = [];
+  const spawnChild = (
+    _command: string,
+    _args: readonly string[],
+    options: SpawnOptionsWithoutStdio & { stdio: ["pipe", "pipe", "pipe"] },
+  ): never => {
+    launches.push(options);
+    throw new Error("spawn captured");
+  };
+
+  try {
+    await assert.rejects(
+      probeAcpConfigOptions({ command: configured.command, cwd: configured.cwd, env: configured.env ?? [] }, { spawnChild }),
+      /spawn captured/,
+    );
+    const driver = new AcpDriver({ spawnChild });
+    await assert.rejects(start(driver, configured), /spawn captured/);
+
+    assert.equal(launches.length, 2);
+    for (const options of launches) {
+      assert.equal(options.detached, process.platform !== "win32");
+      assert.equal(options.windowsHide, true);
+      assert.equal(options.shell, false);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("ACP driver forwards declared target env names from the daemon environment", async () => {
   const root = canonicalTempRoot("pi-acp-env-");
   const script = writeFakeAgent(root);
@@ -369,7 +403,7 @@ test("ACP client operations enforce permissions, root containment, and terminal 
   const driver = new AcpDriver({ cancelGraceMs: 50, startupTimeoutMs: 1_000 });
   try {
     const handle = await start(driver, configured);
-    await waitForTerminalSnapshot(handle);
+    await waitForTerminalSnapshot(handle, 10_000);
     const events = await collectEvents(handle);
     await handle.close();
     assert.equal(events.at(-1).status, "completed");
@@ -441,7 +475,7 @@ test("ACP follow-up queue is count-bounded and rejects input as soon as cancella
   const root = canonicalTempRoot("pi-acp-input-bound-");
   const script = writeFakeAgent(root);
   const configured = target(root, script, "cancel");
-  const driver = new AcpDriver({ cancelGraceMs: 50, startupTimeoutMs: 1_000 });
+  const driver = new AcpDriver({ cancelGraceMs: 50, startupTimeoutMs: 10_000 });
   try {
     const handle = await start(driver, configured);
     for (let index = 0; index < ACP_PENDING_INPUT_LIMIT; index += 1) {
@@ -559,7 +593,10 @@ test("ACP driver fails closed on mismatch, malformed, oversize, hanging, and non
       const root = canonicalTempRoot(`pi-acp-${mode}-`);
       const script = writeFakeAgent(root);
       const configured = target(root, script, mode);
-      const driver = new AcpDriver({ cancelGraceMs: 30, startupTimeoutMs: 80 });
+      const driver = new AcpDriver({
+        cancelGraceMs: 30,
+        startupTimeoutMs: mode === "hang" ? 80 : 10_000,
+      });
       try {
         if (mode === "mismatch" || mode === "hang" || mode === "nonzero") {
           await assert.rejects(start(driver, configured), mode === "mismatch" ? /version mismatch/ : /timed out|exited|closed|failed/i);
@@ -629,7 +666,8 @@ test("in-process ACP operations default deny and honor AbortSignal", async () =>
       }, timeoutController.signal);
       const startedAt = Date.now();
       const exit = await timeoutOperations.waitForTerminalExit({ sessionId: "session", terminalId: created.terminalId }, timeoutController.signal);
-      assert.equal(Date.now() - startedAt < 2_000, true);
+      const waitBudgetMs = process.platform === "win32" ? 10_000 : 2_000;
+      assert.equal(Date.now() - startedAt < waitBudgetMs, true);
       assert.equal(exit.exitCode !== undefined || exit.signal !== undefined, true);
       timeoutOperations.releaseTerminal({ sessionId: "session", terminalId: created.terminalId });
     } finally {

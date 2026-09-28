@@ -11,12 +11,16 @@ import type {
   AgentProgressSnapshot,
   AgentRunOutcome,
   AgentStatus,
+  MessageProvenanceV1,
+  SessionProjectionIdentity,
   StructuredResult,
   TeammateResultPublishedEvent,
 } from "../../shared/types.ts";
 import type { SessionHostSnapshot, WindowThreadSnapshot } from "../../sessions/session-core.ts";
 
 export type {
+  MessageProvenanceV1,
+  SessionProjectionIdentity,
   StructuredResult,
   TeammateExecutionProvenance,
   TeammateResultPublishedEvent,
@@ -33,6 +37,13 @@ export {
   SESSION_HOST_REGISTRY_EVENT,
   WINDOW_THREAD_EVENT,
 } from "../../sessions/session-core.ts";
+
+/** Monitor tool exposure lifecycle emitted after the active variant changes. */
+export const MONITOR_TOOL_EXPOSURE_EVENT = "teammate:monitor-tool-exposure" as const;
+export interface MonitorToolExposureEventV1 {
+  active: boolean;
+  generation: number;
+}
 
 /** Flow diagnostics query for current session/Monitor availability authority. */
 export const TEAMMATE_MODEL_SESSION_QUERY_EVENT = "teammate:model-session-query";
@@ -64,9 +75,13 @@ export interface TeammateEventTool {
  */
 export interface TeammateStartedEvent {
   correlationId: string;
+  /** Exact session/source incarnation that owns this lifecycle projection. */
+  projection?: SessionProjectionIdentity;
   /** Role name, or `graph(<n>)` for a DAG run. */
   agent: string;
   name?: string;
+  /** Original dispatch prompt for work-detail consumers. */
+  task?: string;
   /** `correlationId` of the dispatching agent; absent for a root dispatch. */
   spawnedBy?: string;
   /** Epoch milliseconds. */
@@ -106,6 +121,8 @@ export interface TeammateStartedEvent {
  * classifying it as failure; cancellation is a distinct outcome.
  */
 export interface TeammateCompleteEvent {
+  /** Exact session/source incarnation that owns this lifecycle projection. */
+  projection?: SessionProjectionIdentity;
   /** Tool-call id when a root tool call owns the dispatch; absent for nested IPC. */
   id?: string;
   agent: string;
@@ -121,6 +138,8 @@ export interface TeammateCompleteEvent {
    * completed run produced structured output or a final assistant text.
    */
   structuredResults?: StructuredResult[];
+  /** Attribution for the automatic completion message, when one is published. */
+  provenance?: MessageProvenanceV1;
 }
 
 /**
@@ -129,6 +148,8 @@ export interface TeammateCompleteEvent {
  * can rebuild an entire graph view from a single event.
  */
 export interface TeammateProgressMessageEvent extends Omit<AgentProgressSnapshot, "correlationId"> {
+  /** Exact session/source incarnation that owns this progress snapshot. */
+  projection?: SessionProjectionIdentity;
   /** `correlationId` of the run that owns the graph. */
   correlationId: string;
   /** `correlationId` of the individual task the delta belongs to. */
@@ -152,6 +173,8 @@ export interface TeammateSendMessageEvent {
   message: string;
   /** Epoch milliseconds of the send operation. */
   lastActivityAt?: number;
+  /** Structured send attribution; absent on events from older emitters. */
+  provenance?: MessageProvenanceV1;
   isSend: true;
   isInteraction?: undefined;
 }

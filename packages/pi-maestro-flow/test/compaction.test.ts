@@ -59,6 +59,7 @@ import {
   effectiveReserveTokens,
   estimateContextTokens,
   isOutputLimitContextConstrained,
+  latestProviderUsageEpoch,
   MAX_CONSECUTIVE_COMPACTION_FAILURES,
   LOOP_CRITICAL_PERSIST_EVALUATIONS,
   MAX_OFF_BRANCH_PRUNE_BYTES,
@@ -85,6 +86,7 @@ import {
   runObservedCompaction,
 } from "../src/compaction/compaction-arbiter.ts";
 import { DEFAULT_SOFT_COMPACTION } from "../src/compaction/compaction-settings.ts";
+import { isTeammateForkStartup } from "../src/compaction/teammate-compaction-relay.ts";
 import { cleanupSpillDir, spillDir, spillPath } from "../src/compaction/tool-result-spill.ts";
 import {
   initTodo,
@@ -141,6 +143,24 @@ test("compaction lifecycle clears active state independently of the auto mode", 
 
   await runWithCompactionStatus(event, ctx, async () => undefined);
   assert.deepEqual(statuses, ["COMPACT 91000/90000 native configured", undefined]);
+});
+
+test("pressure snapshot mirrors the linked threshold and clears after compaction", async () => {
+  const fx = loopCriticalFixture();
+  await fx.guard.evaluate(highUsageToolBatch(300_000), fx.ctx);
+  const snapshot = fx.guard.describeState().pressureSnapshot;
+  assert.ok(snapshot, "a complete pressure cycle publishes a snapshot");
+  assert.equal(snapshot.generation, 0);
+  assert.equal(snapshot.contextWindow, 400_000);
+  assert.equal(snapshot.hardThresholdTokens, 360_000);
+  assert.equal(snapshot.estimatedTokens, 300_030);
+  assert.equal(snapshot.remainingToHard, 59_970);
+  assert.equal(snapshot.band, "nudge");
+  if (snapshot.nudgeTokens !== undefined) assert.ok(snapshot.nudgeTokens > 0);
+  if (snapshot.pruneTokens !== undefined) assert.ok(snapshot.pruneTokens > 0);
+
+  fx.guard.onCompact(undefined, fx.ctx);
+  assert.equal(fx.guard.describeState().pressureSnapshot, undefined);
 });
 
 function details(): MaestroCompactionDetails {
@@ -213,12 +233,13 @@ test("compaction input keeps operator focus as non-privileged structured data", 
 test("compaction summary completion disables provider prompt caching", () => {
   const options = buildSummaryCompletionOptions({
     apiKey: "test-key",
-    headers: { "x-test": "yes" },
+    headers: { "x-test": "yes", "x-delete": null },
     maxTokens: 512,
     signal: new AbortController().signal,
   });
   assert.equal(options.cacheRetention, "none");
   assert.equal(options.headers?.["x-test"], "yes");
+  assert.equal(options.headers?.["x-delete"], null, "Pi header deletion markers pass through to pi-ai");
   assert.equal(options.maxRetries, SUMMARY_PROVIDER_MAX_RETRIES, "provider-level transient retries stay enabled");
 });
 
@@ -283,6 +304,33 @@ test("compaction arbiter serializes extension requests while only observing nati
   assert.equal(arbiter.request("mid-turn"), undefined);
   native.releaseIfNative();
   assert.equal(arbiter.currentOwner(), undefined);
+});
+
+test("compaction arbiter fences a started extension compaction until settlement", () => {
+  const arbiter = new CompactionArbiter();
+  const lease = arbiter.request("mid-turn");
+  assert.ok(lease);
+  const request = compactionRequestFromInstructions(lease.tagInstructions("summary"));
+  assert.ok(request);
+
+  const started = arbiter.observeStart(request);
+  assert.equal(started.allowed, true);
+  assert.equal(started.owner, "mid-turn");
+
+  const competingNative = arbiter.observeStart();
+  assert.equal(competingNative.allowed, false, "native compaction cannot overlap an active host operation");
+  assert.equal(competingNative.owner, "mid-turn");
+  competingNative.releaseIfNative();
+  assert.equal(arbiter.currentOwner(), "mid-turn", "a denied native observation cannot revoke the active owner");
+
+  const duplicate = arbiter.observeStart(request);
+  assert.equal(duplicate.allowed, false, "the same tagged operation cannot start twice");
+  assert.equal(started.finalize("success"), true);
+
+  const nativeAfterSettlement = arbiter.observeStart();
+  assert.equal(nativeAfterSettlement.allowed, true);
+  assert.equal(nativeAfterSettlement.owner, "native");
+  nativeAfterSettlement.finalize("cancel");
 });
 
 test("runObservedCompaction finalizes ownership when projection fails", async () => {
@@ -445,7 +493,7 @@ test("a timed-out mid-turn submission holds new submissions until it settles", a
 test("a late zombie completion resumes the interrupted task", async () => {
   const compactCalls: Array<{ onComplete: () => void; onError: (error: Error) => void }> = [];
   const sent: string[] = [];
-  const guard = createMidTurnAutoCompaction({ sendUserMessage(message: string) { sent.push(message); } } as never, {
+  const guard = createMidTurnAutoCompaction({ appendEntry() {}, sendUserMessage(message: string) { sent.push(message); } } as never, {
     leaseTimeoutMs: 100,
     arbiter: new CompactionArbiter(100),
     loadInternals: async () => ({ prepareCompaction: () => ({ messagesToSummarize: [{}] }) }),
@@ -497,17 +545,17 @@ test("a late zombie completion resumes the interrupted task", async () => {
   await guard.onAgentEnd(ctx);
   assert.equal(compactCalls.length, 1, "an exhausted intent submits immediately");
 
-  // The watchdog fires before the host settles: ownership is revoked.
+  // The watchdog fires before the host settles and dispatches the single
+  // recovery wake. A later host callback may update bookkeeping but must not
+  // enqueue a second continuation for the same interrupted task.
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.notEqual(guard.describeState().zombieOwner, undefined, "the watchdog marks the unsettled submission");
+  assert.equal(sent.length, 1);
+  assert.match(sent[0] ?? "", /Retry compaction, then continue the interrupted task/);
 
-  // The host eventually completes successfully: the task must resume.
   compactCalls[0].onComplete();
   assert.equal(guard.describeState().zombieOwner, undefined, "a late completion clears the zombie");
-  assert.ok(
-    sent.some((message) => message.startsWith("Continue the interrupted task")),
-    "a late zombie completion sends the continuation prompt",
-  );
+  assert.equal(sent.length, 1, "late success does not dispatch a duplicate recovery wake");
 });
 
 test("compaction arbiter preserves output-limit ownership through instruction tags", () => {
@@ -649,6 +697,91 @@ test("mid-turn token estimate adds tool results after the last assistant usage",
     contextWindow: 200,
     settings: { enabled: true, reserveTokens: 20, keepRecentTokens: 10 },
   }), true);
+});
+
+test("mid-turn token estimate ignores provider usage retained from before compaction", () => {
+  const epoch = {
+    oldUsage: 1_787_891_309_000,
+    oldResult: 1_787_891_309_001,
+    summary: 1_787_891_309_745,
+    newUsage: 1_787_891_310_000,
+  };
+  assert.ok(epoch.oldUsage < epoch.summary && epoch.summary < epoch.newUsage);
+
+  const iso = (timestamp: number): string => new Date(timestamp).toISOString();
+  const timestampCases: Array<{
+    name: string;
+    oldUsage: number | string;
+    oldResult: number | string;
+    summary: number | string;
+    newUsage: number | string;
+  }> = [{
+    name: "number",
+    ...epoch,
+  }, {
+    name: "numeric-string",
+    oldUsage: String(epoch.oldUsage),
+    oldResult: String(epoch.oldResult),
+    summary: String(epoch.summary),
+    newUsage: String(epoch.newUsage),
+  }, {
+    name: "ISO string",
+    oldUsage: iso(epoch.oldUsage),
+    oldResult: iso(epoch.oldResult),
+    summary: iso(epoch.summary),
+    newUsage: iso(epoch.newUsage),
+  }, {
+    name: "mixed formats",
+    oldUsage: epoch.oldUsage,
+    oldResult: String(epoch.oldResult),
+    summary: iso(epoch.summary),
+    newUsage: String(epoch.newUsage),
+  }];
+
+  for (const timestamps of timestampCases) {
+    const messages = [{
+      role: "compactionSummary",
+      content: "checkpoint",
+      timestamp: timestamps.summary,
+    }, {
+      role: "assistant",
+      content: [{ type: "toolCall", id: "old-call", name: "read", arguments: {} }],
+      timestamp: timestamps.oldUsage,
+      usage: { input: 39_309, output: 1_556, cacheRead: 218_624, cacheWrite: 0, totalTokens: 259_489, cost: { total: 0 } },
+    }, {
+      role: "toolResult",
+      toolCallId: "old-call",
+      toolName: "read",
+      content: [{ type: "text", text: "deferred" }],
+      timestamp: timestamps.oldResult,
+      isError: true,
+    }] as unknown as Parameters<typeof estimateContextTokens>[0];
+
+    const staleEstimate = estimateContextTokens(messages);
+    assert.equal(staleEstimate.usageTokens, 0, `${timestamps.name}: pre-compaction usage is filtered`);
+    assert.ok(
+      staleEstimate.tokens < 1_000,
+      `${timestamps.name}: structural fallback stays small, got ${staleEstimate.tokens}`,
+    );
+    assert.equal(latestProviderUsageEpoch(messages), undefined, `${timestamps.name}: stale usage has no epoch`);
+
+    messages.push({
+      role: "assistant",
+      content: [{ type: "text", text: "continued" }],
+      timestamp: timestamps.newUsage,
+      usage: { input: 31_000, output: 72, cacheRead: 0, cacheWrite: 0, totalTokens: 31_072, cost: { total: 0 } },
+    } as never);
+
+    assert.deepEqual(estimateContextTokens(messages), {
+      tokens: 31_072,
+      usageTokens: 31_072,
+      trailingTokens: 0,
+    }, `${timestamps.name}: post-compaction usage is exact`);
+    assert.ok(
+      latestProviderUsageEpoch(messages)?.startsWith(`timestamp:${String(timestamps.newUsage)}:`),
+      `${timestamps.name}: latest epoch points to the new timestamp`,
+    );
+  }
 });
 
 test("pressure policy prunes stale large tool results but preserves the recent frontier", () => {
@@ -1201,13 +1334,15 @@ test("mid-turn compaction watchdog releases the run lock when the host never set
   }
 });
 
-test("internals load failure warns once per cooldown and keeps retrying", async () => {
+test("internals load failure falls back to host mid-turn compaction", async () => {
   let loads = 0;
+  let compactCalls = 0;
+  let complete: (() => void) | undefined;
   const notifications: string[] = [];
   const guard = createMidTurnAutoCompaction({ sendUserMessage() {} } as never, {
     loadInternals: async () => {
       loads++;
-      throw new Error("resolve failed");
+      throw new Error("Cannot find module '@earendil-works/pi-coding-agent'");
     },
     readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100 }),
   });
@@ -1215,7 +1350,10 @@ test("internals load failure warns once per cooldown and keeps retrying", async 
     cwd: "D:\\repo",
     model: { contextWindow: 1_000 },
     abort() {},
-    compact() {},
+    compact(options: { onComplete(): void }) {
+      compactCalls++;
+      complete = options.onComplete;
+    },
     hasPendingMessages: () => false,
     sessionManager: { getBranch: () => [{ type: "message" }] },
     ui: {
@@ -1223,18 +1361,75 @@ test("internals load failure warns once per cooldown and keeps retrying", async 
       notify(message: string) { notifications.push(message); },
     },
   } as never;
-  // Exhausted estimates settle every turn, so each allowed turn retries the loader.
-  const messages = highUsageToolBatch(1_050);
-  for (let turn = 0; turn < 8; turn++) {
-    await guard.evaluate(messages, ctx);
-    await guard.onAgentEnd(ctx);
-  }
-  assert.equal(loads, 4, "the loader is retried after the breaker cooldown (turns 1-3, then 8)");
-  assert.equal(
-    notifications.filter((message) => /Mid-turn compaction disabled/.test(message)).length,
-    2,
-    "the warning re-arms after the cooldown instead of going silent forever",
-  );
+
+  await guard.evaluate(highUsageToolBatch(1_050), ctx);
+  await guard.onAgentEnd(ctx);
+
+  assert.equal(loads, 1);
+  assert.equal(compactCalls, 1, "missing optional Pi internals must not disable host compaction");
+  assert.ok(notifications.some((message) => /preflight unavailable; using host validation/.test(message)));
+  assert.ok(notifications.every((message) => !/compaction disabled/.test(message)));
+  complete?.();
+});
+
+test("internals load failure falls back to host output-limit compaction", async () => {
+  let compactCalls = 0;
+  let complete: (() => void) | undefined;
+  const notifications: string[] = [];
+  const guard = createMidTurnAutoCompaction({ sendUserMessage() {} } as never, {
+    loadInternals: async () => {
+      throw new Error("Cannot find module '@earendil-works/pi-coding-agent'");
+    },
+    readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100 }),
+  });
+  const ctx = {
+    cwd: "D:\\repo",
+    model: { contextWindow: 1_000 },
+    getContextUsage: () => ({ tokens: 950, contextWindow: 1_000, percent: 95 }),
+    hasPendingMessages: () => false,
+    compact(options: { onComplete(): void }) {
+      compactCalls++;
+      complete = options.onComplete;
+    },
+    sessionManager: { getBranch: () => [{ type: "message" }] },
+    ui: {
+      setStatus() {},
+      notify(message: string) { notifications.push(message); },
+    },
+  } as never;
+
+  guard.onSessionStart(ctx);
+  await guard.onOutputLimit(lengthTruncatedBatch(), ctx);
+  await guard.onAgentEnd(ctx);
+
+  assert.equal(compactCalls, 1, "output-limit recovery must also rely on host validation");
+  assert.ok(notifications.some((message) => /preflight unavailable; using host validation/.test(message)));
+  assert.ok(notifications.every((message) => !/compaction disabled/.test(message)));
+  complete?.();
+});
+
+test("a throwing UI warning cannot block host compaction fallback", async () => {
+  let compactCalls = 0;
+  const guard = createMidTurnAutoCompaction({ sendUserMessage() {} } as never, {
+    loadInternals: async () => { throw new Error("optional peer missing"); },
+    readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100 }),
+  });
+  const ctx = {
+    cwd: "D:\\repo",
+    model: { contextWindow: 1_000 },
+    abort() {},
+    compact() { compactCalls++; },
+    hasPendingMessages: () => false,
+    sessionManager: { getBranch: () => [{ type: "message" }] },
+    ui: {
+      setStatus() {},
+      notify() { throw new Error("UI disconnected"); },
+    },
+  } as never;
+
+  await guard.evaluate(highUsageToolBatch(1_050), ctx);
+  await guard.onAgentEnd(ctx);
+  assert.equal(compactCalls, 1);
 });
 
 test("applyContextPressurePolicy honors output-clamp derived soft bands", () => {
@@ -1398,6 +1593,7 @@ test("provider request hook aborts invalid thinking, compacts once, and resumes 
   const sent: string[] = [];
   const notifications: Array<{ message: string; level: string | undefined }> = [];
   const guard = createMidTurnAutoCompaction({
+    appendEntry() {},
     sendUserMessage(message: string) { sent.push(message); },
   } as never, {
     loadInternals: async () => ({ prepareCompaction: () => ({ messagesToSummarize: [{}] }) }),
@@ -1719,7 +1915,7 @@ test("blocked intent notification and tombstone failures stay fail-closed and re
   await run(true);
 });
 
-test("pending intent v2 rejects malformed blocked state and v1 loads only as ordinary legacy pressure", async () => {
+test("pending intent v1-v3 remain compatible and v4 rejects malformed blocked state", async () => {
   const journal: Array<{ type: string; data: unknown }> = [];
   let branch: Array<{ type?: string; customType?: string; data?: unknown }> = [];
   let compacted = 0;
@@ -1757,7 +1953,7 @@ test("pending intent v2 rejects malformed blocked state and v1 loads only as ord
     const data = entry.data as { pending?: unknown } | undefined;
     return entry.type === "maestro-auto-compaction-intent" && data?.pending;
   })?.data as { version: number; sessionId: string; pending: Record<string, unknown> };
-  assert.equal(encoded.version, 2);
+  assert.equal(encoded.version, 4);
 
   branch = [{
     type: "custom",
@@ -1767,8 +1963,25 @@ test("pending intent v2 rejects malformed blocked state and v1 loads only as ord
   const legacy = createMidTurnAutoCompaction({ sendUserMessage() {} } as never, dependencies);
   legacy.onSessionStart(ctx, { reason: "resume" });
   assert.equal(legacy.isProviderPressureRecoveryActive(), false);
+  assert.ok(legacy.describeState().pendingIntent, "v1 decodes as ordinary deferred pressure");
   await legacy.onAgentEnd(ctx);
   assert.equal(compacted, 0, "v1 intent is ordinary deferred pressure, never a blocked request");
+
+  for (const version of [2, 3]) {
+    branch = [{
+      type: "custom",
+      customType: "maestro-auto-compaction-intent",
+      data: {
+        ...encoded,
+        version,
+        recoveryWake: undefined,
+        pending: { ...encoded.pending, requestBlocked: false },
+      },
+    }];
+    const compatible = createMidTurnAutoCompaction({ sendUserMessage() {} } as never, dependencies);
+    compatible.onSessionStart(ctx, { reason: "resume" });
+    assert.ok(compatible.describeState().pendingIntent, `v${version} remains decodable`);
+  }
 
   branch = [{
     type: "custom",
@@ -1778,7 +1991,7 @@ test("pending intent v2 rejects malformed blocked state and v1 loads only as ord
   const malformed = createMidTurnAutoCompaction({ sendUserMessage() {} } as never, dependencies);
   malformed.onSessionStart(ctx, { reason: "resume" });
   await malformed.onAgentEnd(ctx);
-  assert.equal(compacted, 0, "malformed v2 intent is rejected");
+  assert.equal(compacted, 0, "malformed v4 intent is rejected");
 });
 
 test("direct compaction completion applies the final payload guard", async () => {
@@ -1892,6 +2105,7 @@ test("mid-turn guard falls back to native compaction after exhausted failures tr
   let aborted = 0;
   let pending = false;
   const guard = createMidTurnAutoCompaction({
+    appendEntry() {},
     sendUserMessage(message: string, options: unknown) {
       sent.push({ message, options });
       pending = true;
@@ -1924,13 +2138,22 @@ test("mid-turn guard falls back to native compaction after exhausted failures tr
     await guard.evaluate(highUsageToolBatch(1_100), ctx);
     await guard.onAgentEnd(ctx);
     callbacks.at(-1)?.onError(new Error(`failure ${attempt + 1}`));
+    const recoveryPrompt = sent.at(-1)?.message;
+    if (attempt < MAX_CONSECUTIVE_COMPACTION_FAILURES - 1 && recoveryPrompt) {
+      pending = false;
+      guard.onBeforeAgentStart(recoveryPrompt, ctx);
+      guard.onAgentStart(ctx);
+    }
   }
 
   assert.equal(aborted, MAX_CONSECUTIVE_COMPACTION_FAILURES);
   assert.equal(callbacks.length, MAX_CONSECUTIVE_COMPACTION_FAILURES);
   assert.equal(sent.length, MAX_CONSECUTIVE_COMPACTION_FAILURES - 1, "the tripping failure uses native fallback instead of another retry turn");
   assert.ok(sent.every(({ message }) => /compaction failed.*context was exhausted/i.test(message)));
-  assert.ok(sent.every(({ options }) => JSON.stringify(options) === JSON.stringify({ deliverAs: "followUp" })));
+  assert.ok(
+    sent.every(({ options }) => JSON.stringify(options) === JSON.stringify({ deliverAs: "followUp" })),
+    "recovery follow-ups wake a stopped or sleeping agent session",
+  );
   assert.equal(nativeFallbacks.length, 1, "a breaker trip triggers exactly one untagged native fallback");
   assert.equal(
     nativeFallbacks[0]?.customInstructions,
@@ -2140,6 +2363,7 @@ test("mid-turn reset fences stale compaction callbacks from the next lifecycle",
   const sent: string[] = [];
   const statuses: Array<string | undefined> = [];
   const guard = createMidTurnAutoCompaction({
+    appendEntry() {},
     sendUserMessage(message: string) { sent.push(message); },
   } as never, {
     loadInternals: async () => ({ prepareCompaction: () => ({ messagesToSummarize: [{}] }) }),
@@ -2215,6 +2439,38 @@ test("session start fences a settled compaction awaiting internals from the prev
 
   assert.equal(oldSessionAborts, 0);
   assert.equal(oldSessionCompactions, 0);
+});
+
+test("stale session_compact cannot mutate a replacement session or its arbiter owner", async () => {
+  const guard = createMidTurnAutoCompaction({ sendUserMessage() {} } as never, {
+    readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100 }),
+  });
+  const oldCtx = {
+    cwd: "D:\\repo",
+    model: { contextWindow: 1_000 },
+    sessionManager: { getSessionId: () => "old-session", getBranch: () => [] },
+    ui: { setStatus() {}, notify() {} },
+  } as never;
+  const newCtx = {
+    ...oldCtx,
+    abort() {},
+    sessionManager: { getSessionId: () => "new-session", getBranch: () => [{ type: "message" }] },
+  } as never;
+  guard.onSessionStart(oldCtx);
+  guard.onSessionStart(newCtx);
+  await guard.evaluate(highUsageToolBatch(1_050), newCtx);
+  const pending = guard.describeState().pendingIntent;
+  const pressure = guard.describeState().pressureSnapshot;
+  const arbiter = new CompactionArbiter();
+  assert.ok(arbiter.request("mid-turn"));
+
+  const accepted = guard.onCompact("mid-turn", oldCtx);
+  if (accepted) arbiter.complete("success");
+
+  assert.equal(accepted, false);
+  assert.deepEqual(guard.describeState().pendingIntent, pending);
+  assert.deepEqual(guard.describeState().pressureSnapshot, pressure);
+  assert.equal(arbiter.currentOwner(), "mid-turn", "the extension must not settle a new-session owner");
 });
 
 test("concurrent context evaluations serialize instead of leaking an untransformed request", async () => {
@@ -2972,7 +3228,7 @@ test("custom compaction captures the persisted active Todo skill", async () => {
       },
     );
     const captured = result?.compaction?.details as MaestroCompactionDetails;
-    assert.equal(captured.schemaVersion, 3);
+    assert.equal(captured.schemaVersion, 4);
     assert.equal(captured.todo.activeTaskId, "active");
     assert.deepEqual(captured.goal, { stateVersion: 2, goals: [] });
     assert.deepEqual(captured.plan, {
@@ -2995,7 +3251,7 @@ test("custom compaction captures the persisted active Todo skill", async () => {
   }
 });
 
-test("createMaestroCompaction records the observed trigger without bumping the schema version", async () => {
+test("createMaestroCompaction records the observed trigger in details v4", async () => {
   initTodo({ appendEntry() {} } as never);
   const todoContext = {
     cwd: "D:\\repo",
@@ -3036,8 +3292,7 @@ test("createMaestroCompaction records the observed trigger without bumping the s
       },
     );
     const captured = result?.compaction?.details as MaestroCompactionDetails;
-    // Additive optional field: the schema version is unchanged.
-    assert.equal(captured.schemaVersion, 3);
+    assert.equal(captured.schemaVersion, 4);
     assert.deepEqual(captured.trigger, trigger);
   } finally {
     onSessionShutdown(todoContext);
@@ -3095,7 +3350,7 @@ test("createMaestroCompaction omits trigger for native compaction and still read
       },
     );
     const captured = result?.compaction?.details as MaestroCompactionDetails;
-    assert.equal(captured.schemaVersion, 3);
+    assert.equal(captured.schemaVersion, 4);
     // No observed trigger was supplied, so none is fabricated; the trigger-less
     // previous details were still read for lineage.
     assert.equal(captured.trigger, undefined);
@@ -3634,6 +3889,43 @@ test("deriveCompactionThreshold reports configured and ratio-floor reasons", () 
   assert.equal(explicit.reason, "configured");
 });
 
+test("deriveCompactionThreshold honors a usable per-model trigger override", () => {
+  const pinned = deriveCompactionThreshold({
+    reserveTokens: 20_000,
+    contextWindow: 372_000,
+    modelMaxTokens: 64_000,
+    thresholdTokensOverride: 216_000,
+  });
+  assert.ok(pinned.usable);
+  assert.equal(pinned.thresholdTokens, 216_000, "the override replaces the derived trigger");
+  assert.equal(pinned.effectiveReserveTokens, 20_000, "the reported reserve is untouched by the override");
+  assert.equal(pinned.reason, "configured");
+});
+
+test("deriveCompactionThreshold ignores unusable overrides and keeps the derived trigger", () => {
+  for (const thresholdTokensOverride of [0, -1, 1.5, Number.NaN, 400_000, 500_000]) {
+    const model = deriveCompactionThreshold({
+      reserveTokens: 16_384,
+      contextWindow: 400_000,
+      thresholdTokensOverride,
+    });
+    assert.ok(model.usable);
+    assert.equal(model.thresholdTokens, 380_000, `override ${thresholdTokensOverride} falls back to the derived trigger`);
+  }
+});
+
+test("deriveLinkedCompactionThreshold applies the session model's override", () => {
+  const linked = deriveLinkedCompactionThreshold({
+    reserveTokens: 20_000,
+    sessionContextWindow: 372_000,
+    sessionMaxTokens: 64_000,
+    sessionThresholdTokensOverride: 216_000,
+  });
+  assert.ok(linked.usable);
+  assert.equal(linked.limiter, "session");
+  assert.equal(linked.thresholdTokens, 216_000);
+});
+
 test("deriveCompactionThreshold degrades without a usable context window", () => {
   const missing = deriveCompactionThreshold({ reserveTokens: 16_384, contextWindow: undefined });
   assert.equal(missing.usable, false);
@@ -3705,6 +3997,7 @@ test("output-limit guard compacts and continues when a length stop hits high con
   let complete: (() => void) | undefined;
   let compactCalls = 0;
   const guard = createMidTurnAutoCompaction({
+    appendEntry() {},
     sendUserMessage(message: string) { sent.push(message); },
   } as never, {
     loadInternals: async () => ({ prepareCompaction: () => ({ messagesToSummarize: [{}] }) }),
@@ -3728,6 +4021,514 @@ test("output-limit guard compacts and continues when a length stop hits high con
   assert.equal(sent.length, 1);
   assert.match(sent[0] ?? "", /output token limit/);
   assert.match(sent[0] ?? "", /Continue/);
+});
+
+test("output-limit recovery survives shutdown and completes only at correlated lifecycle receipts", async () => {
+  let branch: Array<Record<string, unknown>> = [];
+  const journal: Array<{ type: string; data: unknown }> = [];
+  const sent: string[] = [];
+  const createGuard = (capture: string[]) => createMidTurnAutoCompaction({
+    appendEntry(type: string, data: unknown) { journal.push({ type, data }); },
+    sendUserMessage(message: string) { capture.push(message); },
+  } as never, {
+    readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100 }),
+  });
+  const ctx = {
+    cwd: "D:\\repo",
+    model: { contextWindow: 400_000, maxTokens: 32_000 },
+    getContextUsage: () => ({ tokens: 200_000, contextWindow: 400_000, percent: 50 }),
+    hasPendingMessages: () => false,
+    sessionManager: {
+      getSessionId: () => "output-limit-resume",
+      getBranch: () => branch,
+    },
+    ui: { setStatus() {}, notify() {} },
+  } as never;
+
+  const initial = createGuard([]);
+  initial.onSessionStart(ctx);
+  await initial.onOutputLimit(lengthTruncatedBatch(), ctx);
+  initial.onSessionShutdown(ctx);
+  const pending = journal.findLast((entry) => {
+    const data = entry.data as { outputLimit?: unknown };
+    return data.outputLimit !== null && data.outputLimit !== undefined;
+  });
+  assert.ok(pending, "the truncated response is journaled before shutdown");
+
+  branch = [{ type: "custom", customType: pending.type, data: pending.data }];
+  const resumed = createGuard(sent);
+  resumed.onSessionStart(ctx, { reason: "resume" });
+  await resumed.onAgentEnd(ctx);
+  assert.equal(sent.length, 1, "resume delivers the persisted continuation exactly once");
+
+  const staged = journal.findLast((entry) => {
+    const data = entry.data as { outputLimit?: { phase?: string } };
+    return data.outputLimit?.phase === "continuation";
+  });
+  assert.ok(staged, "delivery is staged before sendUserMessage");
+  branch = [
+    { type: "custom", customType: staged.type, data: staged.data },
+    { type: "message", message: { role: "user", content: sent[0] } },
+  ];
+  const replayed: string[] = [];
+  const afterCrash = createGuard(replayed);
+  afterCrash.onSessionStart(ctx, { reason: "resume" });
+  await afterCrash.onAgentEnd(ctx);
+  assert.equal(replayed.length, 0, "a matching session input suppresses duplicate prompt insertion");
+  const beforeReceipt = journal.at(-1)?.data as { phase?: string; recoveryWake?: { state?: string } };
+  assert.equal(beforeReceipt.recoveryWake?.state, "turn-started", "a delivered marker plus a settled turn boundary promotes the wake");
+  afterCrash.onBeforeAgentStart(sent[0] ?? "", ctx);
+  afterCrash.onAgentStart(ctx);
+  const completed = journal.at(-1)?.data as { phase?: string; outputLimit?: unknown; recoveryWake?: { state?: string } };
+  assert.equal(completed.phase, "cleared");
+  assert.equal(completed.outputLimit, null);
+  assert.equal(completed.recoveryWake?.state, "turn-started");
+});
+
+test("durable wake replays one wakeId across restart and lifecycle receipts are strictly correlated", async () => {
+  let branch: Array<Record<string, unknown>> = [];
+  const journal: Array<{ type: string; data: Record<string, unknown> }> = [];
+  const sent: string[] = [];
+  const makeGuard = (capture: string[]) => createMidTurnAutoCompaction({
+    appendEntry(type: string, data: Record<string, unknown>) { journal.push({ type, data }); },
+    sendUserMessage(message: string) {
+      capture.push(message);
+      // Model the installed fire-and-forget binding swallowing an asynchronous rejection.
+      void Promise.reject(new Error("async prompt rejection")).catch(() => {});
+    },
+  } as never, { readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100 }) });
+  const ctx = {
+    cwd: "D:\\repo",
+    model: { contextWindow: 400_000, maxTokens: 32_000 },
+    getContextUsage: () => ({ tokens: 200_000, contextWindow: 400_000, percent: 50 }),
+    hasPendingMessages: () => false,
+    sessionManager: { getSessionId: () => "wake-crash-cuts", getBranch: () => branch },
+    ui: { setStatus() {}, notify() {} },
+  } as never;
+
+  const first = makeGuard(sent);
+  first.onSessionStart(ctx);
+  await first.onOutputLimit(lengthTruncatedBatch(), ctx);
+  await first.onAgentEnd(ctx);
+  assert.equal(sent.length, 1, "settled idle recovery dispatch is explicit");
+  const prepared = journal.at(-1)!.data as { recoveryWake: { wakeId: string; state: string; deadlineAt: number; wakeAttempts: number } };
+  assert.equal(prepared.recoveryWake.state, "prepared", "sync return and later async rejection do not clear or claim queued");
+  const { wakeId, deadlineAt } = prepared.recoveryWake;
+
+  branch = [{ type: "custom", customType: "maestro-auto-compaction-intent", data: prepared }];
+  const replayed: string[] = [];
+  const second = makeGuard(replayed);
+  second.onSessionStart(ctx, { reason: "resume" });
+  assert.equal(replayed.length, 1);
+  const replay = journal.at(-1)!.data as { recoveryWake: { wakeId: string; deadlineAt: number; wakeAttempts: number; state: string } };
+  assert.equal(replay.recoveryWake.wakeId, wakeId, "ACK loss/replay reuses the logical wake id");
+  assert.equal(replay.recoveryWake.deadlineAt, deadlineAt, "restart cannot extend the absolute deadline");
+  assert.equal(replay.recoveryWake.wakeAttempts, 2);
+
+  second.onAgentStart(ctx);
+  assert.equal((journal.at(-1)!.data as { recoveryWake: { state: string } }).recoveryWake.state, "prepared", "an uncorrelated lifecycle event cannot consume the wake");
+
+  const prompt = replayed[0] ?? "";
+  branch = [
+    { type: "custom", customType: "maestro-auto-compaction-intent", data: replay },
+    { type: "message", id: "wake-message", message: { role: "user", content: prompt } },
+  ];
+  second.onBeforeAgentStart(prompt, ctx);
+  const consumed = journal.at(-1)!.data as { recoveryWake: { wakeId: string; state: string; messageId?: string } };
+  assert.equal(consumed.recoveryWake.state, "consumed");
+  assert.equal(consumed.recoveryWake.messageId, "wake-message");
+
+  branch = [{ type: "custom", customType: "maestro-auto-compaction-intent", data: consumed }, branch[1]];
+  const afterConsumedCrash: string[] = [];
+  const third = makeGuard(afterConsumedCrash);
+  third.onSessionStart(ctx, { reason: "resume" });
+  assert.equal(afterConsumedCrash.length, 0, "consumed crash recovery never inserts a duplicate prompt");
+  third.onAgentStart(ctx);
+  assert.equal((journal.at(-1)!.data as { recoveryWake: { state: string } }).recoveryWake.state, "consumed", "an unassociated post-restart agent_start is stale");
+
+  second.onAgentStart(ctx);
+  const started = journal.at(-1)!.data as { phase: string; outputLimit: unknown; recoveryWake: { wakeId: string; state: string } };
+  assert.equal(started.phase, "cleared");
+  assert.equal(started.outputLimit, null);
+  assert.equal(started.recoveryWake.state, "turn-started");
+  second.onBeforeAgentStart(prompt, ctx);
+  second.onAgentStart(ctx);
+  assert.equal((journal.at(-1)!.data as { recoveryWake: { state: string } }).recoveryWake.state, "turn-started", "terminal receipts absorb replay");
+});
+
+test("a follow-up drained without before_agent_start is promoted at the turn boundary", async () => {
+  let branch: Array<Record<string, unknown>> = [];
+  const journal: Array<{ type: string; data: Record<string, unknown> }> = [];
+  const sent: string[] = [];
+  const guard = createMidTurnAutoCompaction({
+    appendEntry(type: string, data: Record<string, unknown>) { journal.push({ type, data }); },
+    sendUserMessage(message: string) { sent.push(message); },
+  } as never, { readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100 }) });
+  const ctx = {
+    cwd: "D:\\repo",
+    model: { contextWindow: 400_000, maxTokens: 32_000 },
+    getContextUsage: () => ({ tokens: 200_000, contextWindow: 400_000, percent: 50 }),
+    hasPendingMessages: () => false,
+    sessionManager: { getSessionId: () => "wake-drained-followup", getBranch: () => branch },
+    ui: { setStatus() {}, notify() {} },
+  } as never;
+
+  guard.onSessionStart(ctx);
+  await guard.onOutputLimit(lengthTruncatedBatch(), ctx);
+  await guard.onAgentEnd(ctx);
+  assert.equal(sent.length, 1, "idle settle dispatches the staged recovery input");
+  const prepared = journal.at(-1)!.data as { recoveryWake: { state: string } };
+  assert.equal(prepared.recoveryWake.state, "prepared");
+
+  // Pi drains the queued follow-up with agent.continue(): the marker lands
+  // mid-run and agent_start fires WITHOUT a preceding before_agent_start.
+  branch = [
+    { type: "custom", customType: "maestro-auto-compaction-intent", data: prepared },
+    { type: "message", id: "drained-marker", message: { role: "user", content: sent[0] } },
+  ];
+  guard.onAgentStart(ctx);
+  assert.equal(
+    (journal.at(-1)!.data as { recoveryWake: { state: string } }).recoveryWake.state,
+    "prepared",
+    "agent_start cannot consume a wake that before_agent_start never saw",
+  );
+
+  await guard.onAgentEnd(ctx);
+  const promoted = journal.at(-1)!.data as { phase: string; recoveryWake: { state: string; messageId?: string; turnId?: string } };
+  assert.equal(promoted.recoveryWake.state, "turn-started", "the settled turn promotes the drained wake from branch evidence");
+  assert.equal(promoted.recoveryWake.messageId, "drained-marker");
+  assert.equal(promoted.phase, "cleared");
+
+  guard.onBeforeAgentStart(sent[0] ?? "", ctx);
+  guard.onAgentStart(ctx);
+  assert.equal(
+    (journal.at(-1)!.data as { recoveryWake: { state: string } }).recoveryWake.state,
+    "turn-started",
+    "terminal receipts absorb later lifecycle replay",
+  );
+});
+
+test("a drained wake with a superseding input cancels at the turn boundary", async () => {
+  let branch: Array<Record<string, unknown>> = [];
+  const journal: Array<{ type: string; data: Record<string, unknown> }> = [];
+  const sent: string[] = [];
+  const guard = createMidTurnAutoCompaction({
+    appendEntry(type: string, data: Record<string, unknown>) { journal.push({ type, data }); },
+    sendUserMessage(message: string) { sent.push(message); },
+  } as never, { readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100 }) });
+  const ctx = {
+    cwd: "D:\\repo",
+    model: { contextWindow: 400_000, maxTokens: 32_000 },
+    getContextUsage: () => ({ tokens: 200_000, contextWindow: 400_000, percent: 50 }),
+    hasPendingMessages: () => false,
+    sessionManager: { getSessionId: () => "wake-drained-superseded", getBranch: () => branch },
+    ui: { setStatus() {}, notify() {} },
+  } as never;
+
+  guard.onSessionStart(ctx);
+  await guard.onOutputLimit(lengthTruncatedBatch(), ctx);
+  await guard.onAgentEnd(ctx);
+  const prepared = journal.at(-1)!.data as { recoveryWake: { state: string } };
+  branch = [
+    { type: "custom", customType: "maestro-auto-compaction-intent", data: prepared },
+    { type: "message", message: { role: "user", content: sent[0] } },
+    { type: "message", message: { role: "user", content: "a newer request" } },
+  ];
+  await guard.onAgentEnd(ctx);
+  const cancelled = journal.at(-1)!.data as { recoveryWake: { state: string; reason?: string } };
+  assert.equal(cancelled.recoveryWake.state, "cancelled");
+  assert.match(cancelled.recoveryWake.reason ?? "", /superseded/);
+});
+
+test("a different post-dispatch input cancels the wake even when it copies the marker", async () => {
+  const journal: Array<Record<string, unknown>> = [];
+  const sent: string[] = [];
+  const guard = createMidTurnAutoCompaction({
+    appendEntry(_type: string, data: Record<string, unknown>) { journal.push(data); },
+    sendUserMessage(message: string) { sent.push(message); },
+  } as never, { readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100 }) });
+  const ctx = {
+    cwd: "D:\\repo",
+    model: { contextWindow: 400_000, maxTokens: 32_000 },
+    getContextUsage: () => ({ tokens: 200_000, contextWindow: 400_000, percent: 50 }),
+    hasPendingMessages: () => false,
+    sessionManager: { getSessionId: () => "wake-copied-marker", getBranch: () => [] },
+    ui: { setStatus() {}, notify() {} },
+  } as never;
+
+  guard.onSessionStart(ctx);
+  await guard.onOutputLimit(lengthTruncatedBatch(), ctx);
+  await guard.onAgentEnd(ctx);
+  const recoveryPrompt = sent[0] ?? "";
+  guard.onBeforeAgentStart(`${recoveryPrompt}\nquoted by a newer request`, ctx);
+  const cancelled = journal.at(-1) as { outputLimit: unknown; recoveryWake: { state: string; reason?: string } };
+  assert.equal(cancelled.outputLimit, null);
+  assert.equal(cancelled.recoveryWake.state, "cancelled");
+  assert.match(cancelled.recoveryWake.reason ?? "", /newer user input/);
+  guard.onAgentStart(ctx);
+  assert.equal((journal.at(-1) as { recoveryWake: { state: string } }).recoveryWake.state, "cancelled");
+});
+
+test("consumed receipt persistence failure clears the dispatch fence for the same wake retry", async () => {
+  const journal: Array<Record<string, unknown>> = [];
+  const sent: string[] = [];
+  let rejectConsumed = true;
+  const guard = createMidTurnAutoCompaction({
+    appendEntry(_type: string, data: Record<string, unknown>) {
+      if (rejectConsumed && (data.recoveryWake as { state?: string } | undefined)?.state === "consumed") {
+        rejectConsumed = false;
+        throw new Error("consumed receipt write failed");
+      }
+      journal.push(data);
+    },
+    sendUserMessage(message: string) { sent.push(message); },
+  } as never, { readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100 }) });
+  const ctx = {
+    cwd: "D:\\repo",
+    model: { contextWindow: 400_000, maxTokens: 32_000 },
+    getContextUsage: () => ({ tokens: 200_000, contextWindow: 400_000, percent: 50 }),
+    hasPendingMessages: () => false,
+    sessionManager: { getSessionId: () => "wake-consumed-write", getBranch: () => [] },
+    ui: { setStatus() {}, notify() {} },
+  } as never;
+
+  guard.onSessionStart(ctx);
+  await guard.onOutputLimit(lengthTruncatedBatch(), ctx);
+  await guard.onAgentEnd(ctx);
+  guard.onBeforeAgentStart(sent[0] ?? "", ctx);
+  assert.equal((journal.at(-1) as { recoveryWake: { state: string } }).recoveryWake.state, "prepared");
+  assert.equal(guard.ensureRecoveryWake(ctx), true);
+  assert.equal(sent.length, 2, "the retry reuses the prepared logical wake instead of remaining fenced");
+});
+
+test("terminal cancellation retries a transient journal failure without redispatch", async () => {
+  const journal: Array<Record<string, unknown>> = [];
+  const sent: string[] = [];
+  let rejectCancellation = true;
+  const guard = createMidTurnAutoCompaction({
+    appendEntry(_type: string, data: Record<string, unknown>) {
+      if (rejectCancellation && (data.recoveryWake as { state?: string } | undefined)?.state === "cancelled") {
+        rejectCancellation = false;
+        throw new Error("cancel receipt write failed");
+      }
+      journal.push(data);
+    },
+    sendUserMessage(message: string) { sent.push(message); },
+  } as never, { readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100 }) });
+  const ctx = {
+    cwd: "D:\\repo",
+    model: { contextWindow: 400_000, maxTokens: 32_000 },
+    getContextUsage: () => ({ tokens: 200_000, contextWindow: 400_000, percent: 50 }),
+    hasPendingMessages: () => false,
+    sessionManager: { getSessionId: () => "wake-cancel-write", getBranch: () => [] },
+    ui: { setStatus() {}, notify() {} },
+  } as never;
+
+  guard.onSessionStart(ctx);
+  await guard.onOutputLimit(lengthTruncatedBatch(), ctx);
+  await guard.onAgentEnd(ctx);
+  guard.onBeforeAgentStart(`${sent[0] ?? ""}\nnew request`, ctx);
+  assert.equal(guard.ensureRecoveryWake(ctx), false, "terminal-in-memory state remains fail-closed");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const cancelled = journal.at(-1) as { outputLimit: unknown; recoveryWake: { state: string } };
+  assert.equal(cancelled.outputLimit, null);
+  assert.equal(cancelled.recoveryWake.state, "cancelled");
+  assert.equal(sent.length, 1);
+});
+
+test("session shutdown preserves the durable wake identity for restart", async () => {
+  let branch: Array<Record<string, unknown>> = [];
+  const journal: Array<{ type: string; data: Record<string, unknown> }> = [];
+  const sent: string[] = [];
+  const makeGuard = (capture: string[]) => createMidTurnAutoCompaction({
+    appendEntry(type: string, data: Record<string, unknown>) { journal.push({ type, data }); },
+    sendUserMessage(message: string) { capture.push(message); },
+  } as never, { readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100 }) });
+  const ctx = {
+    cwd: "D:\\repo",
+    model: { contextWindow: 400_000, maxTokens: 32_000 },
+    getContextUsage: () => ({ tokens: 200_000, contextWindow: 400_000, percent: 50 }),
+    hasPendingMessages: () => false,
+    sessionManager: { getSessionId: () => "wake-shutdown", getBranch: () => branch },
+    ui: { setStatus() {}, notify() {} },
+  } as never;
+
+  const first = makeGuard(sent);
+  first.onSessionStart(ctx);
+  await first.onOutputLimit(lengthTruncatedBatch(), ctx);
+  await first.onAgentEnd(ctx);
+  const beforeShutdown = journal.at(-1)!.data as {
+    recoveryWake: { wakeId: string; state: string; deadlineAt: number };
+  };
+  first.onSessionShutdown(ctx);
+  const parked = journal.at(-1)!.data as {
+    recoveryWake?: { wakeId: string; state: string; deadlineAt: number };
+  };
+  assert.equal(parked.recoveryWake?.wakeId, beforeShutdown.recoveryWake.wakeId);
+  assert.equal(parked.recoveryWake?.state, "prepared");
+  assert.equal(parked.recoveryWake?.deadlineAt, beforeShutdown.recoveryWake.deadlineAt);
+
+  branch = [{ type: "custom", customType: "maestro-auto-compaction-intent", data: parked }];
+  first.onSessionStart(ctx, { reason: "resume" });
+  assert.equal(sent.length, 2, "the same guard instance explicitly redispatches after restart");
+  assert.equal(
+    (journal.at(-1)!.data as { recoveryWake: { wakeId: string } }).recoveryWake.wakeId,
+    beforeShutdown.recoveryWake.wakeId,
+  );
+});
+
+test("a newer user message durably cancels its matching output-limit wake", async () => {
+  let pending = false;
+  const sent: string[] = [];
+  const journal: Array<Record<string, unknown>> = [];
+  const guard = createMidTurnAutoCompaction({
+    appendEntry(_type: string, data: Record<string, unknown>) { journal.push(data); },
+    sendUserMessage(message: string) { sent.push(message); },
+  } as never, { readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100 }) });
+  const ctx = {
+    cwd: "D:\\repo",
+    model: { contextWindow: 400_000, maxTokens: 32_000 },
+    getContextUsage: () => ({ tokens: 200_000, contextWindow: 400_000, percent: 50 }),
+    hasPendingMessages: () => pending,
+    sessionManager: { getSessionId: () => "wake-superseded", getBranch: () => [] },
+    ui: { setStatus() {}, notify() {} },
+  } as never;
+
+  guard.onSessionStart(ctx);
+  await guard.onOutputLimit(lengthTruncatedBatch(), ctx);
+  await guard.onAgentEnd(ctx);
+  assert.equal(sent.length, 1);
+  pending = true;
+  await guard.onOutputLimit(lengthTruncatedBatch(), ctx);
+  const cancelled = journal.at(-1) as { outputLimit: unknown; recoveryWake: { state: string; reason?: string } };
+  assert.equal(cancelled.outputLimit, null);
+  assert.equal(cancelled.recoveryWake.state, "cancelled");
+  assert.match(cancelled.recoveryWake.reason ?? "", /newer user message/);
+  assert.equal(guard.ensureRecoveryWake(ctx), false, "a superseded wake cannot become a ghost continuation");
+
+  pending = false;
+  await guard.onOutputLimit(lengthTruncatedBatch(), ctx);
+  await guard.onAgentEnd(ctx);
+  assert.equal(sent.length, 2, "a later independent truncation can create a new logical wake");
+});
+
+test("expired pre-depth v4 recovery wake migrates and fails without extending its deadline", async () => {
+  const sessionId = "wake-deadline";
+  const deadlineAt = Date.now() - 1;
+  const data = {
+    version: 4,
+    sessionId,
+    phase: "continuation",
+    pending: null,
+    outputLimit: {
+      recoveryId: `${sessionId}:output-limit:1`, phase: "continuation",
+      settings: { enabled: true, reserveTokens: 100, keepRecentTokens: 100 },
+      usage: { tokens: 200_000, contextWindow: 400_000, percent: 50 }, threshold: 0.8,
+    },
+    recoveryWake: {
+      version: 1, recoveryId: `${sessionId}:output-limit:1`, wakeId: "stable-wake", producer: "output-limit",
+      sessionId, branchCheckpointId: "checkpoint", producerGeneration: 1, runtimeGeneration: 0,
+      state: "prepared", promptKind: "continue", prompt: "continue", sequence: 2,
+      deadlineAt, wakeAttempts: 1,
+    },
+  };
+  const journal: Array<Record<string, unknown>> = [];
+  const sent: string[] = [];
+  const guard = createMidTurnAutoCompaction({
+    appendEntry(_type: string, value: Record<string, unknown>) { journal.push(value); },
+    sendUserMessage(message: string) { sent.push(message); },
+  } as never);
+  const ctx = {
+    cwd: "D:\\repo", hasPendingMessages: () => false,
+    sessionManager: { getSessionId: () => sessionId, getBranch: () => [{ type: "custom", customType: "maestro-auto-compaction-intent", data }] },
+    ui: { setStatus() {}, notify() {} },
+  } as never;
+  guard.onSessionStart(ctx, { reason: "resume" });
+  assert.equal(sent.length, 0);
+  const failed = journal.at(-1) as { recoveryWake: { state: string; deadlineAt: number } };
+  assert.equal(failed.recoveryWake.state, "failed");
+  assert.equal(failed.recoveryWake.deadlineAt, deadlineAt);
+});
+
+test("a recovery input arriving after its deadline cannot become consumed or turn-started", async () => {
+  const sessionId = "wake-late-input";
+  const deadlineAt = Date.now() + 100;
+  const data = {
+    version: 4,
+    sessionId,
+    phase: "continuation",
+    pending: null,
+    outputLimit: {
+      recoveryId: `${sessionId}:output-limit:1`, phase: "continuation",
+      settings: { enabled: true, reserveTokens: 100, keepRecentTokens: 100 },
+      usage: { tokens: 200_000, contextWindow: 400_000, percent: 50 }, threshold: 0.8,
+    },
+    recoveryWake: {
+      version: 1, recoveryId: `${sessionId}:output-limit:1`, wakeId: "late-wake", producer: "output-limit",
+      sessionId, branchCheckpointId: "checkpoint", branchCheckpointDepth: 1, producerGeneration: 1, runtimeGeneration: 0,
+      state: "prepared", promptKind: "continue", prompt: "continue", sequence: 2,
+      deadlineAt, wakeAttempts: 1,
+    },
+  };
+  const journal: Array<Record<string, unknown>> = [];
+  const sent: string[] = [];
+  const branch = [
+    { type: "custom", customType: "maestro-auto-compaction-intent", data },
+    { type: "message", id: "checkpoint", message: { role: "assistant", content: "checkpoint" } },
+  ];
+  const guard = createMidTurnAutoCompaction({
+    appendEntry(_type: string, value: Record<string, unknown>) { journal.push(value); },
+    sendUserMessage(message: string) { sent.push(message); },
+  } as never);
+  const ctx = {
+    cwd: "D:\\repo", hasPendingMessages: () => false,
+    sessionManager: { getSessionId: () => sessionId, getBranch: () => branch },
+    ui: { setStatus() {}, notify() {} },
+  } as never;
+
+  guard.onSessionStart(ctx, { reason: "resume" });
+  assert.equal(sent.length, 1);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  guard.onBeforeAgentStart(sent[0] ?? "", ctx);
+  guard.onAgentStart(ctx);
+  const failed = journal.at(-1) as { recoveryWake: { state: string; deadlineAt: number } };
+  assert.equal(failed.recoveryWake.state, "failed");
+  assert.equal(failed.recoveryWake.deadlineAt, deadlineAt);
+});
+
+test("turn-started tombstone append failure remains fail-closed", async () => {
+  const journal: Array<Record<string, unknown>> = [];
+  const sent: string[] = [];
+  let rejectCleared = true;
+  const guard = createMidTurnAutoCompaction({
+    appendEntry(_type: string, data: Record<string, unknown>) {
+      if (rejectCleared && data.phase === "cleared") throw new Error("tombstone failed");
+      journal.push(data);
+    },
+    sendUserMessage(message: string) { sent.push(message); },
+  } as never, { readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100 }) });
+  const branch: Array<Record<string, unknown>> = [];
+  const ctx = {
+    cwd: "D:\\repo", model: { contextWindow: 400_000, maxTokens: 32_000 },
+    getContextUsage: () => ({ tokens: 200_000, contextWindow: 400_000, percent: 50 }), hasPendingMessages: () => false,
+    sessionManager: { getSessionId: () => "wake-tombstone", getBranch: () => branch },
+    ui: { setStatus() {}, notify() {} },
+  } as never;
+  guard.onSessionStart(ctx);
+  await guard.onOutputLimit(lengthTruncatedBatch(), ctx);
+  await guard.onAgentEnd(ctx);
+  const prompt = sent[0] ?? "";
+  branch.push({ type: "message", id: "input", message: { role: "user", content: prompt } });
+  guard.onBeforeAgentStart(prompt, ctx);
+  guard.onAgentStart(ctx);
+  const durable = journal.at(-1) as { phase: string; outputLimit: unknown; recoveryWake: { state: string } };
+  assert.equal(durable.phase, "continuation");
+  assert.ok(durable.outputLimit, "failed tombstone keeps the obligation attached");
+  assert.equal(durable.recoveryWake.state, "turn-started", "the authoritative receipt itself remains durable and absorbing");
+  assert.equal(guard.ensureRecoveryWake(ctx), false, "fail-closed cleanup never redispatches a terminal wake");
+  rejectCleared = false;
+  guard.onSessionShutdown(ctx);
+  assert.equal((journal.at(-1) as { phase: string }).phase, "cleared", "a later boundary retries the tombstone");
 });
 
 test("output-limit capture uses the linked summary-model absolute threshold", async () => {
@@ -3763,8 +4564,10 @@ test("output-limit capture uses the linked summary-model absolute threshold", as
 
 test("output-limit compaction failure queues a bounded recovery turn", async () => {
   const sent: string[] = [];
+  const journal: Array<Record<string, unknown>> = [];
   let fail: ((error: Error) => void) | undefined;
   const guard = createMidTurnAutoCompaction({
+    appendEntry(_type: string, data: Record<string, unknown>) { journal.push(data); },
     sendUserMessage(message: string) { sent.push(message); },
   } as never, {
     loadInternals: async () => ({ prepareCompaction: () => ({ messagesToSummarize: [{}] }) }),
@@ -3786,12 +4589,15 @@ test("output-limit compaction failure queues a bounded recovery turn", async () 
 
   assert.equal(sent.length, 1);
   assert.match(sent[0] ?? "", /Automatic compaction failed/);
+  assert.equal((journal.at(-1)?.recoveryWake as { promptKind?: string })?.promptKind, "retry-compaction");
 });
 
 test("exhausted pre-submission failure queues recovery", async () => {
   const sent: string[] = [];
+  const journal: Array<Record<string, unknown>> = [];
   let aborted = 0;
   const guard = createMidTurnAutoCompaction({
+    appendEntry(_type: string, data: Record<string, unknown>) { journal.push(data); },
     sendUserMessage(message: string) { sent.push(message); },
   } as never, {
     loadInternals: async () => { throw new Error("internals unavailable"); },
@@ -3812,12 +4618,13 @@ test("exhausted pre-submission failure queues recovery", async () => {
   assert.equal(aborted, 1);
   assert.equal(sent.length, 1);
   assert.match(sent[0] ?? "", /context was exhausted/);
+  assert.equal((journal.at(-1)?.recoveryWake as { promptKind?: string })?.promptKind, "retry-compaction");
 });
 
 test("output-limit guard continues directly when a fixed cap is hit below context pressure", async () => {
   const sent: string[] = [];
   let compactCalls = 0;
-  const guard = createMidTurnAutoCompaction({ sendUserMessage(message: string) { sent.push(message); } } as never, {
+  const guard = createMidTurnAutoCompaction({ appendEntry() {}, sendUserMessage(message: string) { sent.push(message); } } as never, {
     loadInternals: async () => ({ prepareCompaction: () => ({ messagesToSummarize: [{}] }) }),
     readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100, soft: { enabled: true, nudgeRatio: 0.7, pruneRatio: 0.8, pruneTargetRatio: 0.7 } }),
   });
@@ -3845,6 +4652,7 @@ test("direct output-limit continuation has an independent bound and counts only 
   let pending = false;
   let throwSend = false;
   const guard = createMidTurnAutoCompaction({
+    appendEntry() {},
     sendUserMessage(message: string) {
       if (throwSend) throw new Error("queue unavailable");
       sent.push(message);
@@ -3864,6 +4672,10 @@ test("direct output-limit continuation has an independent bound and counts only 
   for (let attempt = 0; attempt < 3; attempt++) {
     await guard.onOutputLimit(lengthTruncatedBatch(), ctx);
     await guard.onAgentEnd(ctx);
+    const recoveryPrompt = sent.at(-1);
+    assert.ok(recoveryPrompt);
+    guard.onBeforeAgentStart(recoveryPrompt, ctx);
+    guard.onAgentStart(ctx);
   }
   assert.equal(sent.length, 3, "direct continuation is not capped by the two-compaction breaker");
 
@@ -3879,8 +4691,7 @@ test("direct output-limit continuation has an independent bound and counts only 
   throwSend = false;
   assert.equal(sent.length, 3, "a failed enqueue consumes no direct-continuation attempt");
 
-  await guard.onOutputLimit(lengthTruncatedBatch(), ctx);
-  await guard.onAgentEnd(ctx);
+  assert.equal(guard.ensureRecoveryWake(ctx), true, "the same durable wake can retry after a synchronous dispatch failure");
   assert.equal(sent.length, 4);
 });
 
@@ -3888,7 +4699,7 @@ test("output-limit guard recovers even when context usage is unavailable", async
   const sent: string[] = [];
   let complete: (() => void) | undefined;
   let compactCalls = 0;
-  const guard = createMidTurnAutoCompaction({ sendUserMessage(message: string) { sent.push(message); } } as never, {
+  const guard = createMidTurnAutoCompaction({ appendEntry() {}, sendUserMessage(message: string) { sent.push(message); } } as never, {
     loadInternals: async () => ({ prepareCompaction: () => ({ messagesToSummarize: [{}] }) }),
     readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100 }),
   });
@@ -3937,7 +4748,8 @@ test("output-limit guard stops compacting after the breaker cap across compact l
   let compactCalls = 0;
   let complete: (() => void) | undefined;
   const notifications: string[] = [];
-  const guard = createMidTurnAutoCompaction({ sendUserMessage() {} } as never, {
+  const sent: string[] = [];
+  const guard = createMidTurnAutoCompaction({ appendEntry() {}, sendUserMessage(message: string) { sent.push(message); } } as never, {
     loadInternals: async () => ({ prepareCompaction: () => ({ messagesToSummarize: [{}] }) }),
     readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100, soft: { enabled: true, nudgeRatio: 0.7, pruneRatio: 0.8, pruneTargetRatio: 0.7 } }),
   });
@@ -3956,6 +4768,10 @@ test("output-limit guard stops compacting after the breaker cap across compact l
     await guard.onAgentEnd(ctx);
     guard.onCompact();
     complete?.();
+    const recoveryPrompt = sent.at(-1);
+    assert.ok(recoveryPrompt);
+    guard.onBeforeAgentStart(recoveryPrompt, ctx);
+    guard.onAgentStart(ctx);
   }
   await guard.onOutputLimit(lengthTruncatedBatch(), ctx);
   await guard.onAgentEnd(ctx);
@@ -4051,10 +4867,17 @@ function loopCriticalFixture(options: { hasPendingMessages?: () => boolean } = {
   let aborted = 0;
   const compactCalls: Array<{ customInstructions?: string; onComplete(): void; onError(error: Error): void }> = [];
   const sent: string[] = [];
+  const sendOptions: unknown[] = [];
   const notifications: Array<{ message: string; level: string | undefined }> = [];
+  const journal: Array<{ type: string; data: unknown }> = [];
+  const sessionId = "loop-critical-session";
   const arbiter = new CompactionArbiter(100);
   const guard = createMidTurnAutoCompaction({
-    sendUserMessage(message: string) { sent.push(message); },
+    appendEntry(type: string, data: unknown) { journal.push({ type, data }); },
+    sendUserMessage(message: string, options: unknown) {
+      sent.push(message);
+      sendOptions.push(options);
+    },
   } as never, {
     leaseTimeoutMs: 100,
     arbiter,
@@ -4069,7 +4892,7 @@ function loopCriticalFixture(options: { hasPendingMessages?: () => boolean } = {
     abort() { aborted++; },
     compact(options: { customInstructions?: string; onComplete(): void; onError(error: Error): void }) { compactCalls.push(options); },
     hasPendingMessages: options.hasPendingMessages ?? (() => false),
-    sessionManager: { getBranch: () => [{ type: "message" }] },
+    sessionManager: { getSessionId: () => sessionId, getBranch: () => [{ type: "message" }] },
     ui: {
       setStatus() {},
       notify(message: string, level: string | undefined) { notifications.push({ message, level }); },
@@ -4079,9 +4902,12 @@ function loopCriticalFixture(options: { hasPendingMessages?: () => boolean } = {
     guard,
     ctx,
     arbiter,
+    sessionId,
+    journal,
     aborted: () => aborted,
     compactCalls,
     sent,
+    sendOptions,
     notifications,
   };
 }
@@ -4106,10 +4932,61 @@ test("sustained critical-band pressure inside a tool loop aborts once and settle
   assert.equal(fx.compactCalls.length, 1, "a loop-critical intent bypasses the two-turn defer");
   fx.compactCalls[0].onComplete();
   assert.match(fx.sent.at(-1) ?? "", /Continue the interrupted task/, "the interrupted loop resumes automatically");
+  assert.deepEqual(
+    fx.sendOptions.at(-1),
+    { deliverAs: "followUp" },
+    "recovery follow-up wakes the already-settled agent session",
+  );
 
   await fx.guard.evaluate(highUsageToolBatch(385_000), fx.ctx);
   await fx.guard.evaluate(highUsageToolBatch(385_000), fx.ctx);
   assert.equal(fx.aborted(), 1, "a fresh run counts the critical streak from zero");
+});
+
+test("tool-boundary compaction publishes typed teammate recovery phases", async () => {
+  const previousChild = process.env.PI_TEAMMATE_CHILD;
+  const previousCorrelation = process.env.PI_TEAMMATE_CORRELATION_ID;
+  const originalSend = process.send;
+  const events: Array<Record<string, unknown>> = [];
+  process.env.PI_TEAMMATE_CHILD = "1";
+  process.env.PI_TEAMMATE_CORRELATION_ID = "typed-compaction-test";
+  Object.defineProperty(process, "send", {
+    configurable: true,
+    writable: true,
+    value: (message: Record<string, unknown>) => {
+      events.push(message);
+      return true;
+    },
+  });
+
+  try {
+    const fx = loopCriticalFixture();
+    await fx.guard.evaluate(highUsageToolBatch(365_000), fx.ctx);
+    assert.equal(fx.guard.onToolCall(fx.ctx)?.block, true);
+    await fx.guard.onAgentEnd(fx.ctx);
+    assert.equal(fx.compactCalls.length, 1);
+    fx.compactCalls[0].onComplete();
+
+    const legacyEvents = events.filter((event) => event.type === "teammate_compaction_state");
+    const wakeEvents = events.filter((event) => event.type === "teammate_compaction_wake_receipt");
+    assert.deepEqual(
+      legacyEvents.map((event) => event.phase),
+      ["pending", "pending", "completed", "continuation"],
+      "legacy producer phases remain unchanged",
+    );
+    assert.deepEqual(wakeEvents.map((event) => event.state), ["prepared", "prepared"]);
+    assert.ok(wakeEvents.every((event) => event.version === 1));
+    assert.ok(events.every((event) => event.producer === "auto"));
+    assert.ok(events.every((event) => event.correlationId === "typed-compaction-test"));
+    assert.equal(new Set(events.map((event) => event.recoveryId)).size, 1);
+  } finally {
+    if (previousChild === undefined) delete process.env.PI_TEAMMATE_CHILD;
+    else process.env.PI_TEAMMATE_CHILD = previousChild;
+    if (previousCorrelation === undefined) delete process.env.PI_TEAMMATE_CORRELATION_ID;
+    else process.env.PI_TEAMMATE_CORRELATION_ID = previousCorrelation;
+    if (originalSend === undefined) delete (process as { send?: typeof process.send }).send;
+    else Object.defineProperty(process, "send", { configurable: true, writable: true, value: originalSend });
+  }
 });
 
 test("a brief critical spike defers to the ordinary completed-turn path", async () => {
@@ -4162,6 +5039,106 @@ test("the first tool call after the hard threshold interrupts and compacts at se
   assert.match(fx.sent.at(-1) ?? "", /Continue the interrupted task/, "compaction resumes the interrupted tool loop");
 });
 
+test("submitted mid-turn intent stays durable until settlement and recovers after restart", async () => {
+  const fx = loopCriticalFixture();
+  fx.guard.onSessionStart(fx.ctx);
+  await fx.guard.evaluate(highUsageToolBatch(365_000), fx.ctx);
+  assert.equal(fx.guard.onToolCall(fx.ctx)?.block, true);
+  await fx.guard.onAgentEnd(fx.ctx);
+  assert.equal(fx.compactCalls.length, 1);
+
+  const submitted = fx.journal.findLast((entry) => entry.type === "maestro-auto-compaction-intent")?.data as {
+    version?: number;
+    phase?: string;
+    pending?: unknown;
+  } | undefined;
+  assert.equal(submitted?.version, 4);
+  assert.equal(submitted?.phase, "submitted");
+  assert.ok(submitted?.pending, "submission keeps the interrupted intent durable");
+
+  const resumedJournal: Array<{ type: string; data: unknown }> = [];
+  const resumedCompactions: Array<{ onComplete(): void; onError(error: Error): void }> = [];
+  const resumed = createMidTurnAutoCompaction({
+    appendEntry(type: string, data: unknown) { resumedJournal.push({ type, data }); },
+    sendUserMessage() {},
+  } as never, {
+    arbiter: new CompactionArbiter(100),
+    leaseTimeoutMs: 100,
+    loadInternals: async () => ({ prepareCompaction: () => ({ messagesToSummarize: [{}] }) }),
+    readSettings: () => ({ enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 }),
+  });
+  const resumedCtx = {
+    ...fx.ctx,
+    compact(options: { onComplete(): void; onError(error: Error): void }) { resumedCompactions.push(options); },
+    sessionManager: {
+      getSessionId: () => fx.sessionId,
+      getBranch: () => [{ type: "custom", customType: "maestro-auto-compaction-intent", data: submitted }],
+    },
+  } as never;
+  resumed.onSessionStart(resumedCtx, { reason: "resume" });
+  assert.equal(resumed.describeState().pendingIntent?.loopCritical, true);
+  const recovered = resumedJournal.findLast((entry) => entry.type === "maestro-auto-compaction-intent")?.data as {
+    phase?: string;
+    pending?: unknown;
+  } | undefined;
+  assert.equal(recovered?.phase, "pending", "a new lifecycle re-arms an uncertain submitted intent");
+  assert.ok(recovered?.pending);
+  await resumed.onAgentEnd(resumedCtx);
+  assert.equal(resumedCompactions.length, 1, "the recovered intent submits once in the new lifecycle");
+
+  const continuationJournal: Array<{ type: string; data: unknown }> = [];
+  const replayedContinuations: string[] = [];
+  const settled = createMidTurnAutoCompaction({
+    appendEntry(type: string, data: unknown) { continuationJournal.push({ type, data }); },
+    sendUserMessage(message: string) { replayedContinuations.push(message); },
+  } as never);
+  settled.onSessionStart({
+    ...resumedCtx,
+    hasPendingMessages: () => false,
+    sessionManager: {
+      getSessionId: () => fx.sessionId,
+      getBranch: () => [
+        { type: "custom", customType: "maestro-auto-compaction-intent", data: submitted },
+        { type: "compaction", id: "completed-after-submit" },
+      ],
+    },
+  } as never, { reason: "resume" });
+  assert.equal(settled.describeState().pendingIntent, undefined);
+  assert.equal(replayedContinuations.length, 1, "a newer compaction boundary replays the interrupted continuation");
+  const replayedState = continuationJournal.findLast((entry) => entry.type === "maestro-auto-compaction-intent")?.data as {
+    phase?: string;
+    pending?: unknown;
+  } | undefined;
+  assert.equal(replayedState?.phase, "continuation", "fire-and-forget dispatch retains the durable continuation");
+  assert.ok(replayedState?.pending);
+  const replayedPrompt = replayedContinuations[0] ?? "";
+  const receiptCtx = {
+    ...resumedCtx,
+    sessionManager: {
+      getSessionId: () => fx.sessionId,
+      getBranch: () => [
+        { type: "compaction", id: "completed-after-submit" },
+        { type: "message", id: "recovery-input", message: { role: "user", content: replayedPrompt } },
+      ],
+    },
+  } as never;
+  settled.onBeforeAgentStart(replayedPrompt, receiptCtx);
+  settled.onAgentStart(receiptCtx);
+  const receiptDrivenClear = continuationJournal.at(-1)?.data as { phase?: string; pending?: unknown; recoveryWake?: { state?: string } };
+  assert.equal(receiptDrivenClear.phase, "cleared");
+  assert.equal(receiptDrivenClear.pending, null);
+  assert.equal(receiptDrivenClear.recoveryWake?.state, "turn-started");
+
+  fx.guard.onCompact("mid-turn", fx.ctx);
+  fx.compactCalls[0].onComplete();
+  const cleared = fx.journal.findLast((entry) => entry.type === "maestro-auto-compaction-intent")?.data as {
+    phase?: string;
+    pending?: unknown;
+  } | undefined;
+  assert.equal(cleared?.phase, "continuation", "synchronous send return cannot clear the wake");
+  assert.ok(cleared?.pending);
+});
+
 test("a tool-boundary gate survives post-block pressure relief and resumes after compaction", async () => {
   const fx = loopCriticalFixture();
   await fx.guard.evaluate(highUsageToolBatch(365_000), fx.ctx);
@@ -4184,6 +5161,31 @@ test("a tool-boundary gate survives post-block pressure relief and resumes after
   assert.match(fx.sent.at(-1) ?? "", /Continue the interrupted task/);
 });
 
+test("a late tool-boundary compaction resumes when session_compact precedes onComplete", async () => {
+  const fx = loopCriticalFixture();
+  await fx.guard.evaluate(highUsageToolBatch(365_000), fx.ctx);
+  assert.equal(fx.guard.onToolCall(fx.ctx)?.block, true);
+  await fx.guard.onAgentEnd(fx.ctx);
+  assert.equal(fx.compactCalls.length, 1);
+
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.notEqual(fx.guard.describeState().zombieOwner, undefined, "the slow compaction becomes a zombie");
+
+  // Pi emits session_compact before the ctx.compact onComplete callback.
+  fx.guard.onCompact(undefined, fx.ctx);
+  assert.notEqual(
+    fx.guard.describeState().zombieOwner,
+    undefined,
+    "session_compact preserves late-completion ownership for the callback",
+  );
+  assert.equal(fx.sent.length, 1, "the watchdog dispatched one recovery wake");
+  assert.match(fx.sent[0] ?? "", /Retry compaction, then continue the interrupted task/);
+  fx.compactCalls[0].onComplete();
+
+  assert.equal(fx.guard.describeState().zombieOwner, undefined);
+  assert.equal(fx.sent.length, 1, "session_compact plus late onComplete cannot double-wake the task");
+});
+
 test("tool-call usage creates a hard-threshold intent when the context frame could not", async () => {
   const fx = loopCriticalFixture();
   Object.assign(fx.ctx, {
@@ -4203,6 +5205,20 @@ test("tool-call usage creates a hard-threshold intent when the context frame cou
 
   await fx.guard.onAgentEnd(fx.ctx);
   assert.equal(fx.compactCalls.length, 1, "usage-derived pressure compacts at the same settlement");
+});
+
+test("tool-call usage clears a stale non-interrupted intent after pressure falls", async () => {
+  const fx = loopCriticalFixture();
+  await fx.guard.evaluate(highUsageToolBatch(365_000), fx.ctx);
+  assert.equal(fx.guard.describeState().pendingIntent?.loopCritical, false);
+
+  Object.assign(fx.ctx, {
+    getContextUsage: () => ({ tokens: 31_072, contextWindow: 400_000, percent: 7.768 }),
+  });
+
+  assert.equal(fx.guard.onToolCall(fx.ctx), undefined);
+  assert.equal(fx.guard.describeState().pendingIntent, undefined);
+  assert.equal(fx.aborted(), 0);
 });
 
 test("usage-derived intent judges exhaustion against the active session window", async () => {
@@ -4296,6 +5312,73 @@ test("queued user messages suppress the loop interruption", async () => {
   assert.equal(fx.guard.describeState().pendingIntent?.loopCritical, false);
 });
 
+test("native threshold compaction resumes a loop-critical task when no extension compaction owns it", async () => {
+  const fx = loopCriticalFixture();
+  // Drive the tool loop into a loop-critical interruption, exactly as a
+  // sustained critical band would mid-run.
+  for (let evaluation = 0; evaluation < LOOP_CRITICAL_PERSIST_EVALUATIONS; evaluation++) {
+    await fx.guard.evaluate(highUsageToolBatch(385_000), fx.ctx);
+  }
+  assert.equal(fx.aborted(), 1, "the persistent critical loop is interrupted exactly once");
+  assert.equal(fx.guard.describeState().pendingIntent?.loopCritical, true);
+
+  // The Pi-native threshold compaction (case 3) reaches session_compact before
+  // the extension's settlePendingCompaction submits its own ctx.compact(): the
+  // native completion has no owned onComplete, so onCompact must send the
+  // continuation itself instead of stranding the interrupted task.
+  fx.guard.onCompact("native", fx.ctx);
+  assert.match(fx.sent.at(-1) ?? "", /Continue the interrupted task/, "the interrupted loop resumes after a native compaction");
+});
+
+test("native threshold compaction does not resume a loop-critical task when a user message is queued", async () => {
+  let pending = false;
+  const fx = loopCriticalFixture({ hasPendingMessages: () => pending });
+  for (let evaluation = 0; evaluation < LOOP_CRITICAL_PERSIST_EVALUATIONS; evaluation++) {
+    await fx.guard.evaluate(highUsageToolBatch(385_000), fx.ctx);
+  }
+  assert.equal(fx.aborted(), 1);
+  assert.equal(fx.guard.describeState().pendingIntent?.loopCritical, true);
+  // A queued user message arrives between the interruption and the native
+  // compaction completion: the host's own queued message resumes the run, so
+  // onCompact must not also inject a duplicate continuation.
+  pending = true;
+  fx.guard.onCompact("native", fx.ctx);
+  assert.deepEqual(fx.sent, [], "the host's queued message resumes the run without an injected continuation");
+});
+
+test("session_compact never starts a provider-pressure continuation", async () => {
+  // A requestBlocked (provider-pressure) intent is fail-closed by design;
+  // onCompact must keep mirroring that even after a native completion.
+  const arbiter = new CompactionArbiter();
+  const sent: string[] = [];
+  const guard = createMidTurnAutoCompaction({
+    sendUserMessage(message: string) { sent.push(message); },
+  } as never, {
+    arbiter,
+    loadInternals: async () => ({ prepareCompaction: () => ({ messagesToSummarize: [{}] }) }),
+    readSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 100 }),
+  });
+  const ctx = {
+    cwd: "D:\\repo",
+    model: { contextWindow: 10_000, maxTokens: 4_000 },
+    abort() {},
+    compact() {},
+    hasPendingMessages: () => false,
+    sessionManager: { getBranch: () => [{ type: "message" }] },
+    ui: { setStatus() {}, notify() {} },
+  } as never;
+  await guard.evaluate([{ role: "user", content: [{ type: "text", text: "finish" }] }] as never, ctx);
+  await guard.beforeProviderRequest({
+    max_tokens: 1,
+    thinking: { type: "enabled", budget_tokens: 1_024 },
+  }, ctx);
+  const native = arbiter.observeStart();
+  await guard.onAgentEnd(ctx);
+  native.finalize("success");
+  guard.onCompact("native", ctx);
+  assert.deepEqual(sent, [], "a provider-pressure intent stays fail-closed under a native completion");
+});
+
 test("window exhaustion keeps priority over the loop-critical interruption", async () => {
   const fx = loopCriticalFixture();
   for (let evaluation = 0; evaluation < LOOP_CRITICAL_PERSIST_EVALUATIONS; evaluation++) {
@@ -4385,10 +5468,14 @@ test("loop-critical flag survives persistence and legacy intents hydrate without
     const data = entry.data as { pending?: unknown } | undefined;
     return entry.type === "maestro-auto-compaction-intent" && data?.pending;
   })?.data as { version: number; sessionId: string; pending: Record<string, unknown> };
-  assert.equal(encoded.version, 2);
+  assert.equal(encoded.version, 4);
   assert.equal(encoded.pending.loopCritical, true, "the interruption flag is durable");
 
-  branch = [{ type: "custom", customType: "maestro-auto-compaction-intent", data: encoded }];
+  branch = [{
+    type: "custom",
+    customType: "maestro-auto-compaction-intent",
+    data: { ...encoded, version: 2 },
+  }];
   const resumed = createMidTurnAutoCompaction({ sendUserMessage() {} } as never, dependencies);
   resumed.onSessionStart(ctx, { reason: "resume" });
   assert.equal(resumed.describeState().pendingIntent?.loopCritical, true);
@@ -4461,20 +5548,15 @@ test("a zombie submission suppresses the loop interruption until it settles", as
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.notEqual(fx.guard.describeState().zombieOwner, undefined, "the unsettled submission becomes a zombie");
 
+  assert.equal(fx.sent.length, 1, "the timed-out interruption receives one recovery wake");
   for (let evaluation = 0; evaluation < LOOP_CRITICAL_PERSIST_EVALUATIONS; evaluation++) {
     await fx.guard.evaluate(highUsageToolBatch(386_000 + evaluation), fx.ctx);
   }
   assert.equal(fx.aborted(), 1, "no new interruption while the zombie may still settle");
-  assert.equal(fx.guard.describeState().pendingIntent?.loopCritical, false, "a suppressed interruption never flags the intent");
 
   fx.compactCalls[0].onComplete();
   assert.equal(fx.guard.describeState().zombieOwner, undefined);
-  for (let evaluation = 0; evaluation < LOOP_CRITICAL_PERSIST_EVALUATIONS; evaluation++) {
-    await fx.guard.evaluate(highUsageToolBatch(387_000 + evaluation), fx.ctx);
-  }
-  // The streak kept counting through the suppressed burst, so every evaluation
-  // of the next burst re-asserts the interruption (bounded resend semantics).
-  assert.equal(fx.aborted(), 1 + LOOP_CRITICAL_PERSIST_EVALUATIONS, "after the zombie settles the interruption re-asserts");
+  assert.equal(fx.sent.length, 1, "late settlement cannot duplicate the queued recovery wake");
 });
 
 test("an active foreign compaction owner suppresses the loop interruption", async () => {
@@ -4512,6 +5594,12 @@ test("a breaker trip during loop-critical recovery resumes via continuation, nev
     }
     await fx.guard.onAgentEnd(fx.ctx);
     fx.compactCalls.at(-1)?.onError(new Error('OpenAI API error (502): {"message":"Upstream service temporarily unavailable","type":"upstream_error"}'));
+    if (cycle < MAX_CONSECUTIVE_COMPACTION_FAILURES - 1) {
+      const recoveryPrompt = fx.sent.at(-1);
+      assert.ok(recoveryPrompt);
+      fx.guard.onBeforeAgentStart(recoveryPrompt, fx.ctx);
+      fx.guard.onAgentStart(fx.ctx);
+    }
   }
   assert.equal(fx.compactCalls.length, MAX_CONSECUTIVE_COMPACTION_FAILURES);
   assert.ok(
@@ -5163,9 +6251,9 @@ test("token estimate treats image content blocks as fixed ~1200 tokens, not base
   assert.ok(estimate.trailingTokens >= 1200, `must include at least the fixed image estimate`);
 });
 
-test("token estimate scales linearly with image count, ignoring data size", () => {
+test("token estimate scales linearly with image count, and grows with data size", () => {
   const small = "A".repeat(100);
-  const large = "A".repeat(1_000_000);
+  const large = "A".repeat(2_000_000);
   const mk = (data: string, count: number) => [{
     role: "assistant",
     content: [{ type: "toolCall", id: "c", name: "read", arguments: {} }],
@@ -5180,9 +6268,10 @@ test("token estimate scales linearly with image count, ignoring data size", () =
   const smallOne = estimateContextTokens(mk(small, 1)).trailingTokens;
   const largeOne = estimateContextTokens(mk(large, 1)).trailingTokens;
   const smallThree = estimateContextTokens(mk(small, 3)).trailingTokens;
-  // Same image count → same estimate regardless of data size
-  assert.ok(Math.abs(smallOne - largeOne) < 50, `data size must not affect estimate: ${smallOne} vs ${largeOne}`);
-  // Three images ≈ 3× one image (plus small structural overhead)
+  // Larger image data raises the size-aware estimate (per-image floor applies
+  // to the small case, where 100B base64 is still under the minimum).
+  assert.ok(largeOne > smallOne, `larger image must estimate higher: ${smallOne} vs ${largeOne}`);
+  // Three images ≈ 3× one image (per-image floor 1200 dominates here).
   assert.ok(smallThree > smallOne * 2, `three images must estimate more than double one image: ${smallThree} vs ${smallOne}`);
 });
 
@@ -5682,6 +6771,136 @@ test("L2 token growth is re-accounted before choosing the critical L4 replacemen
   assert.match(JSON.stringify(transformed?.[1]), /context pressure: pruned\. File:/);
   assert.ok(!JSON.stringify(transformed?.[1]).includes("<persisted-output>"));
   guard.reset(ctx);
+});
+
+test("turn_end boundary drafts commit recorded prunes as context edits", async () => {
+  const journal: Array<{ type: string; data: unknown }> = [];
+  let payloadLimitBytes: number | undefined;
+  const settings = { enabled: true, reserveTokens: 1_000, keepRecentTokens: 1_000 };
+  const oldResult = {
+    role: "toolResult",
+    toolCallId: "old-edit",
+    toolName: "read",
+    content: [{ type: "text", text: "x".repeat(16_000) }],
+    isError: false,
+  } as never;
+  const frontier = { role: "user", content: [{ type: "text", text: "keep".repeat(1_500) }] };
+  const imageResult = {
+    role: "toolResult",
+    toolCallId: "old-img",
+    toolName: "read",
+    content: [{ type: "image", data: "a".repeat(2_000), mimeType: "image/png" }],
+    isError: false,
+  } as never;
+  const latestResult = {
+    role: "toolResult",
+    toolCallId: "latest-edit",
+    toolName: "read",
+    content: [{ type: "text", text: "ok" }],
+    isError: false,
+  } as never;
+  const messages = [{
+    role: "assistant",
+    content: [{ type: "toolCall", id: "old-edit", name: "read", arguments: {} }],
+    usage: { input: 100, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 100, cost: { total: 0 } },
+  }, oldResult, frontier, {
+    role: "assistant",
+    content: [{ type: "toolCall", id: "latest-edit", name: "read", arguments: {} }],
+    usage: { input: 8_700, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 8_700, cost: { total: 0 } },
+  }, latestResult, {
+    role: "assistant",
+    content: [{ type: "toolCall", id: "old-img", name: "read", arguments: {} }],
+  }, imageResult] as never;
+  const ctx = {
+    cwd: "D:\\repo",
+    model: { contextWindow: 10_000 },
+    abort() {},
+    sessionManager: { getSessionId: () => "context-edit-session", getBranch: () => [] },
+    ui: { setStatus() {}, notify() {} },
+  } as never;
+  const guard = createMidTurnAutoCompaction({
+    appendEntry(type: string, data: unknown) { journal.push({ type, data }); },
+    sendUserMessage() {},
+  } as never, {
+    readSettings: () => ({
+      ...settings,
+      ...(payloadLimitBytes !== undefined ? { payloadLimitBytes } : {}),
+    }),
+    loadInternals: async () => { throw new Error("stop after transform"); },
+  });
+
+  guard.onSessionStart(ctx);
+  const transformed = await guard.evaluate(messages, ctx);
+  const prunedReplacement = (transformed?.[1] as { content?: unknown } | undefined)?.content;
+  assert.ok(prunedReplacement !== undefined, "the stale result must be pruned before a draft exists");
+
+  // File-backed spill replacements embed a tmp path the journal re-validates
+  // on resume — they stay journaled and never become context edits. If the
+  // spill write failed the entry froze into a self-contained placeholder,
+  // which is committable like any other plain prune.
+  const fileBacked = JSON.stringify(transformed?.[1]).includes("persisted-output");
+  const projected = [
+    { sourceEntry: { id: "entry-old" }, messages: [oldResult] },
+    { sourceEntry: { id: "entry-img" }, messages: [imageResult] },
+    { sourceEntry: { id: "entry-latest" }, messages: [latestResult] },
+  ] as never;
+  const spilledDrafts = guard.contextEditDrafts(projected);
+  assert.deepEqual(
+    spilledDrafts.map((draft) => draft.targetId),
+    fileBacked ? [] : ["entry-old"],
+    "file-backed replacements keep journal coverage for path revalidation",
+  );
+
+  // A self-contained payload prune is committable.
+  payloadLimitBytes = 500;
+  guard.refreshSettings();
+  const transformed2 = await guard.evaluate(messages, ctx);
+  const imgReplacement = (transformed2?.at(-1) as { content?: unknown } | undefined)?.content;
+  assert.ok(imgReplacement !== undefined, "the oversize image payload must be pruned");
+
+  const drafts = guard.contextEditDrafts(projected);
+  assert.deepEqual(
+    drafts.map((draft) => draft.targetId),
+    fileBacked ? ["entry-img"] : ["entry-old", "entry-img"],
+    "only committable prunes earn edits",
+  );
+  const imgDraft = drafts.find((draft) => draft.targetId === "entry-img");
+  assert.equal(imgDraft?.type, "context_edit");
+  assert.equal(
+    JSON.stringify(imgDraft?.replacement),
+    JSON.stringify({ content: imgReplacement }),
+    "the edit must carry the same replacement bytes the transform applies",
+  );
+  // Emission is not commitment: while the projection still serves the original
+  // bytes the draft is re-emitted (a dropped boundary batch must self-heal).
+  assert.equal(guard.contextEditDrafts(projected).length, drafts.length, "unobserved commits are re-drafted");
+
+  // Once the projection serves the replacement bytes the commit is observed:
+  // no more drafts, and journal coverage can retire.
+  const committed = [
+    { sourceEntry: { id: "entry-old" }, messages: [fileBacked ? oldResult : transformed?.[1]] },
+    { sourceEntry: { id: "entry-img" }, messages: [transformed2?.at(-1)] },
+    { sourceEntry: { id: "entry-latest" }, messages: [latestResult] },
+  ] as never;
+  assert.deepEqual(guard.contextEditDrafts(committed), [], "observed commits are not re-drafted");
+
+  // The next persist retires the committed prune as a removal while the
+  // uncommitted (or file-backed) entry keeps its journal coverage.
+  await guard.evaluate(messages, ctx);
+  const lastState = journal.filter((entry) => entry.type === "maestro-auto-prune-state").at(-1)?.data as {
+    mode?: string;
+    prunes?: Array<{ callId?: string }>;
+    upserts?: Array<{ callId?: string }>;
+    removals?: string[];
+  } | undefined;
+  assert.ok(lastState?.removals?.includes("old-img") === true, "committed edits retire from the journal");
+  assert.equal(
+    lastState?.removals?.includes("old-edit") ?? false,
+    !fileBacked,
+    "only observed commits retire; file-backed prunes stay journaled",
+  );
+  guard.reset(ctx);
+  await cleanupSpillDir("context-edit-session");
 });
 
 test("L4 minimal replacement remains byte-identical across turns and restore", async () => {
@@ -7110,6 +8329,78 @@ test("cache stability: a dead persisted spill path downgrades to a stable plain 
   }
 });
 
+test("fork startup restores inherited prune state under the child provenance marker", async () => {
+  const parentSessionId = `fork-parent-${Date.now()}`;
+  const childSessionId = `fork-child-${Date.now()}`;
+  const callId = "fork-inherited-call";
+  const appended: Array<{ type: string; data: unknown }> = [];
+  const messages = [{
+    role: "assistant",
+    content: [{ type: "toolCall", id: callId, name: "read", arguments: {} }],
+  }, {
+    role: "toolResult",
+    toolCallId: callId,
+    toolName: "read",
+    content: [{ type: "text", text: "x".repeat(16_000) }],
+    isError: false,
+  }, {
+    role: "user",
+    content: [{ type: "text", text: "review the inherited context" }],
+  }];
+  const persisted = {
+    version: 6,
+    sessionId: parentSessionId,
+    checkpointId: "parent-checkpoint",
+    mode: "checkpoint",
+    prunes: [{ callId, level: "pruned", checkpointId: "parent-checkpoint" }],
+  };
+  const guard = createMidTurnAutoCompaction({
+    appendEntry(type: string, data: unknown) { appended.push({ type, data }); },
+    sendUserMessage() {},
+  } as never, {
+    readSettings: () => ({ enabled: true, reserveTokens: 1_000, keepRecentTokens: 1_000 }),
+  });
+  const ctx = {
+    cwd: "D:\\repo",
+    model: { contextWindow: 100_000 },
+    sessionManager: {
+      getSessionId: () => childSessionId,
+      getBranch: () => [{
+        type: "message",
+        id: "parent-checkpoint",
+      }, {
+        type: "custom",
+        id: "parent-prune-entry",
+        customType: "maestro-auto-prune-state",
+        data: persisted,
+      }],
+    },
+    ui: { setStatus() {}, notify() {} },
+  } as never;
+  const previousChild = process.env.PI_TEAMMATE_CHILD;
+  const previousMode = process.env.PI_TEAMMATE_CONTEXT_MODE;
+  process.env.PI_TEAMMATE_CHILD = "1";
+  process.env.PI_TEAMMATE_CONTEXT_MODE = "fork";
+
+  try {
+    assert.equal(isTeammateForkStartup("startup"), true);
+    guard.onSessionStart(ctx, { reason: "startup" });
+    const restored = await guard.evaluate(messages as never, ctx);
+    assert.match(JSON.stringify(restored?.[1]), /stale large output/);
+    const checkpoint = appended
+      .filter((entry) => entry.type === "maestro-auto-prune-state")
+      .at(-1)?.data as { sessionId?: string; mode?: string } | undefined;
+    assert.equal(checkpoint?.sessionId, childSessionId);
+    assert.equal(checkpoint?.mode, "checkpoint");
+  } finally {
+    guard.reset(ctx);
+    if (previousChild === undefined) delete process.env.PI_TEAMMATE_CHILD;
+    else process.env.PI_TEAMMATE_CHILD = previousChild;
+    if (previousMode === undefined) delete process.env.PI_TEAMMATE_CONTEXT_MODE;
+    else process.env.PI_TEAMMATE_CONTEXT_MODE = previousMode;
+  }
+});
+
 test("lifecycle: production-order shutdown preserves prune identity across resume", async () => {
   const sessionId = `shutdown-resume-${Date.now()}`;
   const appended: Array<{ type: string; data: unknown }> = [];
@@ -7429,14 +8720,14 @@ test("tripped watchdog holds overlapping submissions and never starts native fal
   assert.equal(nativeFallbacks, 0, "watchdog never overlaps an unknown in-flight host compaction");
   assert.ok(notifications.some((message) => /may still be settling/i.test(message)));
 
-  // Once the bounded grace window elapses without any settle callback the
-  // swallowed call is presumed dead and a fresh attempt is allowed.
+  // Time alone cannot prove the host operation died. Even after another lease
+  // interval, fail closed until an authoritative completion/error callback.
   await new Promise((resolve) => setTimeout(resolve, 150));
   await guard.evaluate(messages, ctx);
   await guard.onAgentEnd(ctx);
   await guard.evaluate(messages, ctx);
   await guard.onAgentEnd(ctx);
-  assert.equal(primaryCompactions, 2, "a fresh attempt resumes after the grace window");
+  assert.equal(primaryCompactions, 1, "no second unknown-state compaction starts after a wall-clock grace period");
   assert.equal(nativeFallbacks, 0);
 });
 

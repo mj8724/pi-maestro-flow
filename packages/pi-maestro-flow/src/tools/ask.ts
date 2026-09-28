@@ -1,7 +1,15 @@
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { makeFrameBorderLine, resolveGlyphs } from "pi-maestro-settings-core/ui";
+
+const FRAME_GLYPHS = resolveGlyphs("nerd");
+const FRAME_UTILS = {
+  measure: visibleWidth,
+  clip: (text: string, width: number, ellipsis: string) => truncateToWidth(text, width, ellipsis),
+};
 import { isTeammateChild, requestTeammateInteraction } from "../permissions/teammate-relay.ts";
+import type { UserAttentionHandler } from "../notify/user-attention.ts";
 import {
   BracketedPasteDecoder,
   removeLastGrapheme,
@@ -18,6 +26,7 @@ const NONE_OPTION_LABEL = "以上都不是";
 
 const TWO_COL_MIN_WIDTH = 84;
 const TWO_COL_MIN_ROWS = 16;
+let nextQuestionAttentionId = 0;
 
 interface QuestionSpec {
   question: string;
@@ -50,18 +59,22 @@ type AskToolResult = AgentToolResult<AskResultDetails> & { isError?: boolean };
 export async function executeAsk(
   params: AskParams,
   ctx: ExtensionContext,
+  options: { onUserAttention?: UserAttentionHandler; requestId?: string; signal?: AbortSignal } = {},
 ): Promise<AskToolResult> {
   const questions = params.questions?.slice(0, 4) ?? [];
   if (questions.length === 0) {
     return askError("At least one question is required.");
   }
+  const signal = options.signal ?? ctx.signal;
+  if (signal?.aborted) return cancelledAsk();
 
   if (isTeammateChild()) {
     const relay = await requestTeammateInteraction<{
       action: "answer" | "cancel";
       answers?: AskAnswer[];
-    }>("question", { questions });
+    }>("question", { questions }, undefined, signal);
     if (!relay.ok) {
+      if (relay.reason === "aborted") return cancelledAsk();
       const detail = relay.error ? `: ${relay.error}` : "";
       return askError(`Teammate questionnaire relay ${relay.reason}${detail}.`);
     }
@@ -77,15 +90,20 @@ export async function executeAsk(
     return askError("Interactive questions require a dialog-capable Pi mode.");
   }
 
+  options.onUserAttention?.({
+    id: options.requestId ?? `question:${++nextQuestionAttentionId}`,
+    kind: "question",
+  }, ctx);
+
   const mode = (ctx as ExtensionContext & { mode?: string }).mode;
   const terminalUi = mode === "tui"
     || (mode === undefined && Boolean(ctx.ui.custom) && Boolean(ctx.ui.onTerminalInput));
   if (!terminalUi) {
-    const answers = await showAskDialogs(questions, ctx);
+    const answers = await showAskDialogs(questions, ctx, signal);
     return answers ? askSuccess(answers) : cancelledAsk();
   }
 
-  const answers = await showAskWizard(questions, ctx);
+  const answers = await showAskWizard(questions, ctx, signal);
   if (!answers) {
     return cancelledAsk();
   }
@@ -104,6 +122,7 @@ function cancelledAsk(): AskToolResult {
 async function showAskDialogs(
   questions: QuestionSpec[],
   ctx: ExtensionContext,
+  signal?: AbortSignal,
 ): Promise<AskAnswer[] | undefined> {
   const answers: AskAnswer[] = [];
   for (let index = 0; index < questions.length; index++) {
@@ -111,7 +130,7 @@ async function showAskDialogs(
     const title = `${question.header ?? `问题 ${index + 1}`}\n${question.question}`;
     const baseOptions = question.options ?? [];
     if (baseOptions.length === 0) {
-      const text = await ctx.ui.input(title, "输入回答");
+      const text = await ctx.ui.input(title, "输入回答", { signal });
       if (text === undefined) return undefined;
       answers.push({
         question: question.question,
@@ -126,12 +145,12 @@ async function showAskDialogs(
       ? baseOptions
       : [...baseOptions, { label: NONE_OPTION_LABEL }];
     const selected = question.multiSelect
-      ? await selectMultipleDialog(ctx, title, options)
-      : await selectOneDialog(ctx, title, options);
+      ? await selectMultipleDialog(ctx, title, options, signal)
+      : await selectOneDialog(ctx, title, options, signal);
     if (!selected) return undefined;
     let text: string | undefined;
     if (selected.includes(NONE_OPTION_LABEL)) {
-      const custom = await ctx.ui.input(title, "你想要什么方案？（可选）");
+      const custom = await ctx.ui.input(title, "你想要什么方案？（可选）", { signal });
       if (custom === undefined) return undefined;
       text = custom.trim() || undefined;
     }
@@ -149,11 +168,12 @@ async function selectOneDialog(
   ctx: ExtensionContext,
   title: string,
   options: QuestionOption[],
+  signal?: AbortSignal,
 ): Promise<string[] | undefined> {
   const labels = options.map((option, index) =>
     `${index + 1}. ${option.label}${option.description ? ` — ${option.description}` : ""}`
   );
-  const choice = await ctx.ui.select(title, labels);
+  const choice = await ctx.ui.select(title, labels, { signal });
   const index = choice ? labels.indexOf(choice) : -1;
   return index >= 0 ? [options[index].label] : undefined;
 }
@@ -162,6 +182,7 @@ async function selectMultipleDialog(
   ctx: ExtensionContext,
   title: string,
   options: QuestionOption[],
+  signal?: AbortSignal,
 ): Promise<string[] | undefined> {
   const selected = new Set<number>();
   while (true) {
@@ -169,7 +190,7 @@ async function selectMultipleDialog(
       `${selected.has(index) ? "[x]" : "[ ]"} ${index + 1}. ${option.label}`
     );
     const done = `完成（${selected.size}）`;
-    const choice = await ctx.ui.select(title, [...labels, done]);
+    const choice = await ctx.ui.select(title, [...labels, done], { signal });
     if (choice === undefined) return undefined;
     if (choice === done) {
       return [...selected].sort((a, b) => a - b).map((index) => options[index].label);
@@ -220,13 +241,26 @@ function askError(message: string): AskToolResult {
 async function showAskWizard(
   questions: QuestionSpec[],
   ctx: ExtensionContext,
+  signal?: AbortSignal,
 ): Promise<AskAnswer[] | undefined> {
+  if (signal?.aborted) return undefined;
   // Rendered as an in-composer interactive panel (the default ui.custom
   // path), not an overlay: the cockpit's ambient ←/→/Shift+↑↓ hooks yield
   // to any custom component holding input focus, so the wizard owns those
   // keys while it is up without covering the rest of the UI.
   return ctx.ui.custom<AskAnswer[] | undefined>(
     (tui, theme, _keybindings, done) => {
+      let settled = false;
+      const finish = (result: AskAnswer[] | undefined) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        done(result);
+      };
+      const onAbort = () => finish(undefined);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) queueMicrotask(onAbort);
+
       const optionsList = questions.map((q) => {
         const options = q.options ?? [];
         if (options.length === 0 || options.some((option) => option.label === NONE_OPTION_LABEL)) {
@@ -534,22 +568,16 @@ async function showAskWizard(
         return truncateToWidth(text, width, "", true);
       }
 
-      function fillRule(text: string, width: number, ch: string): string {
-        const used = visibleWidth(text);
-        return used >= width ? text : text + ch.repeat(width - used);
-      }
-
       function frameTop(width: number, title: string): string {
-        const inner = Math.max(0, width - 2);
-        return "┌" + truncateToWidth(fillRule(`─ ${title} `, inner, "─"), inner, "") + "┐";
+        return makeFrameBorderLine("top", width, FRAME_GLYPHS, { corners: "square", utils: FRAME_UTILS, title });
       }
 
       function frameBottom(width: number, status: string): string {
-        const inner = Math.max(0, width - 2);
-        if (!status) return "└" + "─".repeat(inner) + "┘";
-        const label = ` ${status} `;
-        const left = Math.max(1, inner - visibleWidth(label) - 1);
-        return "└" + truncateToWidth(fillRule("─".repeat(left) + label, inner, "─"), inner, "") + "┘";
+        return makeFrameBorderLine("bottom", width, FRAME_GLYPHS, {
+          corners: "square",
+          utils: FRAME_UTILS,
+          label: status || undefined,
+        });
       }
 
       function choiceRow(i: number, leftW: number, q: QuestionSpec): string {
@@ -844,7 +872,7 @@ async function showAskWizard(
           } else if (step > 0) {
             enterStep(step - 1);
           } else {
-            done(undefined);
+            finish(undefined);
           }
           return;
         }
@@ -996,7 +1024,7 @@ async function showAskWizard(
         const value = token.text;
         if (step === questions.length) {
           if (value === "\r" || value === "\n" || value === "\x1bOM") {
-            done(submitActionCursor === 0 ? collectAnswers() : undefined);
+            finish(submitActionCursor === 0 ? collectAnswers() : undefined);
           } else if (value === "\x1b") {
             enterStep(step - 1);
           } else if (value === "k" || value === "\x1b[A" || value === "\x1bOA") {
@@ -1027,7 +1055,7 @@ async function showAskWizard(
         }
         if (value === "\x1b") {
           if (step > 0) enterStep(step - 1);
-          else done(undefined);
+          else finish(undefined);
           return;
         }
         if (value === "h" || value === "\x1b[D" || value === "\x1bOD" || value === "\x1b[Z") {
@@ -1074,7 +1102,7 @@ async function showAskWizard(
 
         handleInput(data: string): void {
           if (lastWidth < 20) {
-            if (data === "\x1b" || data === "\x03") done(undefined);
+            if (data === "\x1b" || data === "\x03") finish(undefined);
             return;
           }
           decodeInput(data === "\x03" ? "\x1b" : data);
@@ -1083,7 +1111,7 @@ async function showAskWizard(
         invalidate() {},
         dispose() {
           if (pasteFlushTimer) clearTimeout(pasteFlushTimer);
-          done(undefined);
+          finish(undefined);
         },
       };
       return createdPanel;

@@ -9,6 +9,8 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { logDiagnosticError, logDiagnosticWarn } from "../shared/diagnostic-log.ts";
+
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -35,6 +37,12 @@ import type {
   AgentRunPhase,
   RecentToolInfo,
   TeammateExecutionProvenance,
+  AgentTurnEvent,
+  AgentTurnTriggerContextV1,
+} from "../shared/types.ts";
+import {
+  AGENT_TURN_VERSION,
+  normalizeMessageProvenanceV1,
 } from "../shared/types.ts";
 import { wrapLeasedMessage, type LeaseToken } from "./session-handoff.ts";
 import {
@@ -47,6 +55,12 @@ import {
   type TeammateTaskType,
 } from "../models/model-routing.ts";
 import type { TeammateModelCapability } from "../models/model-catalog.ts";
+import {
+  deriveModelRuntimeDescriptor,
+  exactBackendCapabilities,
+  isFabricSourceLocalTransport,
+  type ModelRuntimeDescriptor,
+} from "../models/model-registry.ts";
 import {
   rankModelsByHealth,
   sharedModelCircuitBreaker,
@@ -65,6 +79,7 @@ import {
 import {
   classifyModelHealthFailure,
   classifyRetryError,
+  classifyRetryInput,
   extractRetryAfterMs,
   isFallbackProviderError,
   ModelHealthAttemptState,
@@ -72,9 +87,16 @@ import {
 } from "./retry.ts";
 import {
   MODEL_FALLBACK_RESUME_PROMPT,
+  TeammatePublicationCaptureError,
 } from "./execution-infra.ts";
-import { buildReplayFence } from "./recovery-protocol.ts";
+import {
+  buildReplayFence,
+  hasExternalReplayRisk,
+  type RecoveryFailureChainV1,
+  type RecoveryFailureRecordV1,
+} from "./recovery-protocol.ts";
 import { cliToolNameFromModel, isCliToolModel } from "../cli-tools/local-acp.ts";
+import { resolveSshHostRef } from "../public/v1/ssh-hosts.ts";
 
 export * from "./execution-infra.ts";
 import {
@@ -130,7 +152,14 @@ import {
   writeSchemaFile,
   writeSystemPromptFile,
 } from "./execution-infra.ts";
+import { runtimeBrokerModeFromEnv } from "../runtime-broker/rollout.ts";
+import { AgentRunRuntimeActor } from "./runtime-actor.ts";
 import { assembleTaskPrompt } from "./briefing.ts";
+import {
+  appendTodoPromptContext,
+  resolveTodoPromptContext,
+  type ResolvedTodoPromptContext,
+} from "../public/v1/todo-context.ts";
 import type {
   JsonLineEvent,
   ModelRegistryDispatchContext,
@@ -152,15 +181,20 @@ import { outcomeOf } from "../backends/pi-subprocess.ts";
 import { closeBackendControlStdin, createBackendControlStdin } from "../backends/control-shim.ts";
 import {
   backendRegistryConfigSync,
+  dispatchFabricPlacementRegistrySync,
   dispatchRegistryForProjectionSync,
   dispatchRegistrySync,
+  dispatchSourceAttemptRegistrySync,
+  FABRIC_BACKEND,
   modelRegistryPairSync,
   PI_SUBPROCESS,
+  REMOTE_WORKERS,
 } from "../backends/registry-host.ts";
 import { runSingleAttempt } from "./pi-subprocess-attempt.ts";
 import type {
   AttemptOutcome,
   BackendCapabilities,
+  BackendRun,
   BackendRunOptions,
   ConfigValue,
 } from "pi-maestro-backend-core/v1/backend";
@@ -169,10 +203,13 @@ import type {
   ResolvedBackend,
 } from "pi-maestro-backend-core/v1/registry";
 import type { TeammateRunSpec } from "pi-maestro-backend-core/v1/spec";
+import { assertFabricIdentifier } from "pi-maestro-fabric-core/v1/common";
+import { assertValidTeammatePlacement } from "pi-maestro-fabric-core/v1/validation";
 
 export {
   TOOL_EXECUTION_HEARTBEAT_MS,
   resolveAgentCacheRetention,
+  hasRpcTurnSidecar,
   sendRpcMessage,
   sendChildIpcMessage,
   dispatchChildIpcMessage,
@@ -240,6 +277,7 @@ function createModelRegistryDispatchContext(
       return binding;
     },
     options.remoteManagerOf,
+    options.fabricRouteResolverOf,
   );
   const context: MutableModelRegistryDispatchContext = {
     authority,
@@ -306,16 +344,23 @@ function modelRegistrationBackendSpecOf(
     agent: params.agent,
     task: params.task ?? "",
     ...(params.name === undefined ? {} : { name: params.name }),
-    // TeammateBackend v1 has no deployment field. The selected canonical
-    // deployment travels through its existing registration selector.
-    backend: candidate.route.deploymentId,
+    // Placement selects the Fabric route, while the captured model registry
+    // still translates canonical registration ids into adapter selectors.
+    // Without placement, the canonical candidate's deployment remains the
+    // backend selector exactly as before.
+    backend: params.placement === undefined ? candidate.route.deploymentId : FABRIC_BACKEND,
     ...(params.context === undefined ? {} : { context: params.context }),
-    // Fixed and deployment-default routes are selected by registration alone.
-    // Only adapter-model owns a backend model selector value.
-    ...(selector.kind === "adapter-model" ? { model: selector.value } : {}),
+    // Fabric's wire namespace is always the canonical model registration id.
+    // Only a source Device may translate it to an adapter-owned selector.
+    ...(params.placement !== undefined
+      ? { model: candidate.modelRegistrationId }
+      : selector.kind === "adapter-model"
+        ? { model: selector.value }
+        : {}),
     ...(params.thinking === undefined ? {} : { thinking: params.thinking as TeammateRunSpec["thinking"] }),
     ...(params.outputSchema === undefined ? {} : { outputSchema: params.outputSchema }),
     ...(params.todos === undefined ? {} : { todos: params.todos }),
+    ...(params.placement === undefined ? {} : { placement: params.placement }),
     ...(isRemoteModelRegistration(candidate) ? {} : { cwd }),
   };
 }
@@ -328,6 +373,7 @@ async function preflightModelRegistrationPlan(
   plan: ResolvedModelRegistrationRouting,
   options: RunTeammateOptions,
   graphTaskCount = 1,
+  registry: BackendRegistry = context.registry,
 ): Promise<string[]> {
   const resolutions = new Map<string, ResolvedBackend>();
   const warnings = (await Promise.all(plan.candidates.map(async (candidate) => {
@@ -344,7 +390,7 @@ async function preflightModelRegistrationPlan(
       }
     }
     const spec = modelRegistrationBackendSpecOf(params, cwd, candidate);
-    const resolved = await context.registry.resolve(spec, candidate.route.deploymentId);
+    const resolved = await registry.resolve(spec, spec.backend);
     const verdict = validateBackendCapabilities(
       [{ spec, ...(spec.name === undefined ? {} : { name: spec.name }) }],
       () => ({ name: resolved.backend.name, capabilities: resolved.capabilities }),
@@ -455,6 +501,10 @@ function backendNameOf(
   remote?: RemoteLocationRouting,
 ): string | undefined {
   if (remote !== undefined) return remote.backend;
+  // A placed task is served by the Fabric adapter, never by the default
+  // backend: falling through would run on this machine a task that was placed
+  // on another Endpoint, which is the one outcome a placement must not have.
+  if (params.placement !== undefined) return FABRIC_BACKEND;
   if (params.backend !== undefined) return params.backend;
   // A `cli/<tool>` model names its own registration: the tool is the registered
   // backend, so a deployment adds a CLI by registering one and changes no host
@@ -494,6 +544,7 @@ function backendSpecOf(
     ...(params.thinking === undefined ? {} : { thinking: params.thinking as TeammateRunSpec["thinking"] }),
     ...(params.outputSchema === undefined ? {} : { outputSchema: params.outputSchema }),
     ...(params.todos === undefined ? {} : { todos: params.todos }),
+    ...(params.placement === undefined ? {} : { placement: params.placement }),
     // A remote location is a target, not a directory: the working directory a
     // remote run uses comes from that target's own configuration, and passing
     // the literal `remote:beta` down as a path is what made the old bypass
@@ -514,6 +565,11 @@ function backendSpecOf(
  */
 const PROGRESS_STATUSES: readonly AgentProgressStatus[] = [
   "pending", "running", "retrying", "completed", "failed", "terminated",
+];
+
+const PROGRESS_PHASES: readonly AgentRunPhase[] = [
+  "waiting-dependency", "waiting-capacity", "starting", "restoring", "prompting",
+  "tool-execution", "result-ready", "retrying", "compacting", "continuing", "settling",
 ];
 
 /**
@@ -569,6 +625,7 @@ export function projectBackendProgress(
 ): AgentProgress {
   const now = Date.now();
   const status = PROGRESS_STATUSES.find((candidate) => candidate === data.status) ?? "running";
+  const phase = PROGRESS_PHASES.find((candidate) => candidate === data.phase);
   return {
     agent,
     status,
@@ -580,6 +637,7 @@ export function projectBackendProgress(
     lastActivityAt: progressNumber(data.lastActivityAt, now),
     ...(typeof data.name === "string" ? { name: data.name } : {}),
     ...(typeof data.correlationId === "string" ? { correlationId: data.correlationId } : {}),
+    ...(phase === undefined ? {} : { phase }),
     ...(typeof data.lastMessage === "string" ? { lastMessage: data.lastMessage } : {}),
     ...(typeof data.resolvedModel === "string" ? { resolvedModel: data.resolvedModel } : {}),
     ...(typeof data.requestedModel === "string" ? { requestedModel: data.requestedModel } : {}),
@@ -614,6 +672,7 @@ function backendOptionsOf(
     // reaches. An absent broker is a configuration failure, not a hang, so it
     // is reported by name rather than waited on.
     host: {
+      resolveSshHost: resolveSshHostRef,
       async proxyToolCall(request: {
         toolName: string;
         args: unknown;
@@ -642,7 +701,299 @@ function backendOptionsOf(
   };
 }
 
+class BackendCapabilityAdmissionError extends Error {
+  constructor(readonly errors: readonly string[]) {
+    super(errors.join("\n"));
+    this.name = "BackendCapabilityAdmissionError";
+  }
+}
+
+interface PreparedBackendAttempt {
+  readonly backendName: string;
+  readonly config: Record<string, ConfigValue>;
+  readonly capabilities: BackendCapabilities;
+  start(spec: TeammateRunSpec, options: BackendRunOptions): Promise<BackendRun>;
+}
+
+/** Resolve and adjudicate once, then expose a one-shot start closure. */
+async function prepareBackendAttemptOnce(
+  registry: BackendRegistry,
+  spec: TeammateRunSpec,
+  requestedBackend?: string,
+  preflight?: ResolvedBackend,
+): Promise<PreparedBackendAttempt> {
+  const { backend, config, capabilities } = preflight ?? await registry.resolve(spec, requestedBackend);
+  const exactCapabilities = exactBackendCapabilities(capabilities);
+  if (exactCapabilities === undefined) {
+    throw new BackendCapabilityAdmissionError([
+      `Teammate backend ${JSON.stringify(backend.name)} must expose exactly the nine valid BackendCapabilities entries`,
+    ]);
+  }
+  const errors = validateBackendCapabilities(
+    [{ spec, ...(spec.name === undefined ? {} : { name: spec.name }) }],
+    () => ({ name: backend.name, capabilities: exactCapabilities }),
+  ).errors;
+  if (errors.length > 0) throw new BackendCapabilityAdmissionError(errors);
+  let started = false;
+  return {
+    backendName: backend.name,
+    config,
+    capabilities: exactCapabilities,
+    async start(startSpec, options) {
+      if (started) throw new Error(`teammate backend ${JSON.stringify(backend.name)} attempt was already started`);
+      started = true;
+      return backend.start(startSpec, options);
+    },
+  };
+}
+
+interface FabricSourceRuntimeOptions {
+  readonly backendRegistry?: BackendRegistry;
+}
+
+function sourceModelRegistrationPlan(
+  projection: ModelRegistryDispatchContext["authority"],
+  requestedModel: string | undefined,
+): ResolvedModelRegistrationRouting {
+  if (requestedModel === undefined
+    || projection.routesByRegistrationId.has(requestedModel)
+    || projection.modelAliases.has(requestedModel)) {
+    return resolveModelRegistrationRouting(projection, { model: requestedModel });
+  }
+  const selectorMatches: string[] = [];
+  for (const [registrationId, route] of projection.routesByRegistrationId) {
+    if (route.selector.kind === "adapter-model" && route.selector.value === requestedModel) {
+      selectorMatches.push(registrationId);
+    }
+  }
+  if (selectorMatches.length > 1) {
+    throw new TypeError(
+      `Fabric source model selector ${JSON.stringify(requestedModel)} is ambiguous across canonical registrations: `
+      + selectorMatches.map((id) => JSON.stringify(id)).join(", "),
+    );
+  }
+  return resolveModelRegistrationRouting(projection, {
+    model: selectorMatches[0] ?? requestedModel,
+  });
+}
+
+function assertFabricSourceLocalDeployment(
+  deploymentId: string,
+  runtime: ModelRuntimeDescriptor,
+): void {
+  if (!isFabricSourceLocalTransport(runtime)) {
+    throw new Error(
+      `Fabric source runtime refuses non-local deployment ${JSON.stringify(deploymentId)} `
+      + `with transport ${JSON.stringify(runtime.transport.kind)}`,
+    );
+  }
+}
+
+const SOURCE_SPEC_KEYS = new Set([
+  "agent", "task", "name", "context", "model", "thinking", "cwd", "outputSchema",
+]);
+
+function assertSourceAttemptInput(input: {
+  placement: unknown;
+  spec: TeammateRunSpec;
+  correlationId: string;
+  baseCwd: string;
+  signal: AbortSignal;
+}): string {
+  // The source runtime must defend its public seam when invoked directly, not
+  // rely only on the Flow bridge that normally constructs this request.
+  if (!input.spec || typeof input.spec !== "object" || Array.isArray(input.spec)) {
+    throw new TypeError("Fabric source attempt spec must be an object");
+  }
+  for (const key of Object.keys(input.spec)) {
+    if (!SOURCE_SPEC_KEYS.has(key)) {
+      throw new TypeError(`Fabric source attempt spec contains forbidden field ${JSON.stringify(key)}`);
+    }
+  }
+  if (typeof input.spec.agent !== "string" || input.spec.agent.trim() === "") {
+    throw new TypeError("Fabric source attempt spec.agent must be a non-empty string");
+  }
+  if (typeof input.spec.task !== "string" || input.spec.task.trim() === "") {
+    throw new TypeError("Fabric source attempt spec.task must be a non-empty string");
+  }
+  assertFabricIdentifier(input.correlationId, "correlationId");
+  if (typeof input.baseCwd !== "string" || !path.isAbsolute(input.baseCwd)) {
+    throw new TypeError("Fabric source attempt baseCwd must be an absolute source-local path");
+  }
+  let trustedCwd: string;
+  try {
+    const stat = fs.statSync(input.baseCwd);
+    if (!stat.isDirectory()) throw new Error("not a directory");
+    trustedCwd = fs.realpathSync(input.baseCwd);
+  } catch (cause) {
+    throw new TypeError(`Fabric source attempt baseCwd is not an accessible directory: ${input.baseCwd}`, { cause });
+  }
+  if (typeof input.spec.cwd !== "string" || !path.isAbsolute(input.spec.cwd)) {
+    throw new TypeError("Fabric source attempt spec.cwd must be the absolute source-local workspace path");
+  }
+  let requestedCwd: string;
+  try {
+    requestedCwd = fs.realpathSync(input.spec.cwd);
+  } catch (cause) {
+    throw new TypeError(`Fabric source attempt spec.cwd is not accessible: ${input.spec.cwd}`, { cause });
+  }
+  if (requestedCwd !== trustedCwd) {
+    throw new TypeError("Fabric source attempt spec.cwd must equal the trusted source-local baseCwd");
+  }
+  if (!input.signal || typeof input.signal.aborted !== "boolean"
+    || typeof input.signal.addEventListener !== "function") {
+    throw new TypeError("Fabric source attempt signal must be an AbortSignal");
+  }
+  return trustedCwd;
+}
+
+/**
+ * Start one source-local backend attempt for the public Fabric runtime port.
+ * This path deliberately omits orchestration, fallback, publication and any
+ * remote/Fabric backend wiring.
+ *
+ * @internal Public consumers use createFabricTeammateRuntimePort().
+ */
+export async function startFabricSourceBackendAttempt(
+  input: {
+    placement: import("pi-maestro-fabric-core/v1/placement").TeammatePlacementV1;
+    spec: TeammateRunSpec;
+    correlationId: string;
+    baseCwd: string;
+    signal: AbortSignal;
+    onChildEvent?: (event: Record<string, unknown>) => void;
+    onTurnComplete?: (result: SingleResult, terminalStatus?: AgentTerminalStatus) => void;
+  },
+  runtimeOptions: FabricSourceRuntimeOptions = {},
+): Promise<{
+  acceptedBackend: string;
+  acceptedModel?: string;
+  acceptedCapabilities: BackendCapabilities;
+  outcome: Promise<AttemptOutcome>;
+  send: BackendRun["send"];
+  abort: BackendRun["abort"];
+}> {
+  const cwd = assertSourceAttemptInput(input);
+  assertValidTeammatePlacement(input.placement);
+  if (input.signal.aborted) throw new Error("Fabric source attempt was aborted before launch");
+
+  let acceptedModel = input.spec.model;
+  const canonicalResult = (result: SingleResult): SingleResult => acceptedModel === undefined
+    ? result
+    : { ...result, model: acceptedModel };
+  const hostOptions: RunTeammateOptions = {
+    baseCwd: cwd,
+    signal: input.signal,
+    ...(input.onChildEvent === undefined ? {} : { onChildEvent: input.onChildEvent }),
+    ...(input.onTurnComplete === undefined ? {} : {
+      onTurnComplete: (result, terminalStatus) => input.onTurnComplete!(canonicalResult(result), terminalStatus),
+    }),
+  };
+  const extrasOf = () => ({ hostOptions, cwd, replyTo: "caller" as const });
+  let registry = runtimeOptions.backendRegistry;
+  let requestedBackend: string | undefined;
+  let selectedModule: string | undefined;
+  let localSpec: TeammateRunSpec = { ...input.spec, cwd };
+
+  if (registry === undefined) {
+    const config = backendRegistryConfigSync(cwd);
+    if (config.mode === "model-registry") {
+      const pair = modelRegistryPairSync(cwd);
+      if (pair === undefined) throw new Error("Fabric source model registry has no live dispatch projection");
+      const plan = sourceModelRegistrationPlan(pair.dispatch, input.spec.model);
+      const candidate = plan.candidates[0];
+      if (candidate === undefined || plan.candidates.length !== 1) {
+        throw new Error("Fabric source runtime must resolve exactly one local model registration");
+      }
+      assertFabricSourceLocalDeployment(
+        candidate.route.deploymentId,
+        candidate.deployment.runtime,
+      );
+      requestedBackend = candidate.route.deploymentId;
+      selectedModule = candidate.deployment.registration.module;
+      acceptedModel = candidate.modelRegistrationId;
+      const selector = candidate.route.selector;
+      localSpec = {
+        ...localSpec,
+        backend: requestedBackend,
+        ...(selector.kind === "adapter-model" ? { model: selector.value } : { model: undefined }),
+      };
+      registry = dispatchRegistryForProjectionSync(pair.dispatch, extrasOf);
+    } else {
+      requestedBackend = config.default;
+      const selectedRegistration = config.backends[requestedBackend];
+      selectedModule = selectedRegistration?.module;
+      if (selectedRegistration !== undefined) {
+        assertFabricSourceLocalDeployment(
+          requestedBackend,
+          deriveModelRuntimeDescriptor(requestedBackend, selectedRegistration),
+        );
+      }
+      localSpec = { ...localSpec, backend: requestedBackend };
+      registry = dispatchSourceAttemptRegistrySync(cwd, extrasOf);
+    }
+  }
+
+  if (selectedModule === FABRIC_BACKEND || selectedModule === REMOTE_WORKERS) {
+    throw new Error(`Fabric source runtime refuses recursive backend module ${JSON.stringify(selectedModule)}`);
+  }
+  const prepared = await prepareBackendAttemptOnce(registry, localSpec, requestedBackend);
+  if (prepared.backendName === FABRIC_BACKEND || prepared.backendName === REMOTE_WORKERS) {
+    throw new Error(`Fabric source runtime refuses recursive backend ${JSON.stringify(prepared.backendName)}`);
+  }
+  if (input.signal.aborted) {
+    throw new Error("Fabric source attempt was aborted while preparing its local backend");
+  }
+  assertFabricIdentifier(prepared.backendName, "acceptedBackend");
+  const backendOptions = backendOptionsOf(
+    input.correlationId,
+    cwd,
+    hostOptions,
+    input.spec.agent,
+    Date.now(),
+    prepared.config,
+  );
+  const run = await prepared.start(localSpec, backendOptions);
+  const outcome = acceptedModel !== undefined && localSpec.model !== acceptedModel
+    ? run.outcome.then((settled) => ({ ...settled, result: canonicalResult(settled.result) }))
+    : run.outcome;
+  const abortRun = (): void => { run.abort(); };
+  input.signal.addEventListener("abort", abortRun, { once: true });
+  if (input.signal.aborted) abortRun();
+  void outcome.then(
+    () => input.signal.removeEventListener("abort", abortRun),
+    () => input.signal.removeEventListener("abort", abortRun),
+  );
+  return {
+    acceptedBackend: prepared.backendName,
+    ...(acceptedModel === undefined ? {} : { acceptedModel }),
+    acceptedCapabilities: prepared.capabilities,
+    outcome,
+    send: run.send.bind(run),
+    abort: run.abort.bind(run),
+  };
+}
+
 export async function runSingleTeammate(
+  params: RunSingleTeammateParams,
+  options: RunTeammateOptions,
+): Promise<SingleResult> {
+  const correlationId = options.correlationId ?? randomUUID();
+  const admittedOptions = { ...options, correlationId };
+  const actorMode = options.runtimeActorHost?.mode ?? runtimeBrokerModeFromEnv();
+  if (actorMode === "off") return runSingleTeammateV1(params, admittedOptions);
+  const runtimeActor = await AgentRunRuntimeActor.start(correlationId, params, admittedOptions);
+  try {
+    const result = await runSingleTeammateV1(params, runtimeActor.wrap(admittedOptions));
+    await runtimeActor.finish();
+    return result;
+  } catch (error) {
+    await runtimeActor.abort();
+    throw error;
+  }
+}
+
+async function runSingleTeammateV1(
   params: RunSingleTeammateParams,
   options: RunTeammateOptions,
 ): Promise<SingleResult> {
@@ -653,14 +1004,54 @@ export async function runSingleTeammate(
   }
   const startTime = Date.now();
   const correlationId = options.correlationId ?? randomUUID();
+  const publicTaskPrompt = params.task ?? "";
+  let latestTurnEvent: AgentTurnEvent | undefined;
+  let cancellationTurnRecorded = false;
   let rejectionModel = params.model;
   let resolvedRunCwd: string | undefined;
   let publicationAwaitingCompletion: { publicationId: string; originCwd: string } | undefined;
   let agentDiscoveryWarning: string | undefined;
+  let todoPromptContext: ResolvedTodoPromptContext | undefined;
+  let todoPromptContextApplied = false;
+  let todoPromptContextWarnings: readonly string[] = [];
 
-  const attachDiscoveryWarning = (result: SingleResult): SingleResult => {
-    if (agentDiscoveryWarning && !result.warnings?.includes(agentDiscoveryWarning)) {
-      result.warnings = [...(result.warnings ?? []), agentDiscoveryWarning];
+  const applyTodoPromptContext = async (): Promise<void> => {
+    if (todoPromptContextApplied || !params.todos || params.todos.length === 0) return;
+    todoPromptContext ??= await resolveTodoPromptContext({
+      correlationId,
+      cwd: resolvedRunCwd ?? options.baseCwd,
+      todoIds: params.todos,
+      signal: options.signal,
+    });
+    todoPromptContextWarnings = todoPromptContext.warnings;
+    params = {
+      ...params,
+      task: appendTodoPromptContext(publicTaskPrompt, todoPromptContext),
+    };
+    todoPromptContextApplied = true;
+  };
+
+  const initialTurnContext: AgentTurnTriggerContextV1 = options.initialTurnContext ?? {
+    version: AGENT_TURN_VERSION,
+    turnId: randomUUID(),
+    correlationId,
+    runtimeGeneration: options.runtimeGeneration ?? 0,
+    promptSeq: 1,
+    trigger: normalizeMessageProvenanceV1(
+      options.initialMessageProvenanceOf?.(correlationId) ?? options.initialMessageProvenance,
+    ),
+  };
+
+  const attachPublicResultContext = (result: SingleResult): SingleResult => {
+    result.task = publicTaskPrompt;
+    const warnings = [
+      ...(agentDiscoveryWarning ? [agentDiscoveryWarning] : []),
+      ...todoPromptContextWarnings,
+    ];
+    for (const warning of warnings) {
+      if (!result.warnings?.includes(warning)) {
+        result.warnings = [...(result.warnings ?? []), warning];
+      }
     }
     return result;
   };
@@ -668,7 +1059,7 @@ export async function runSingleTeammate(
   const rejectWith = (content: string): SingleResult => ({
     agent: params.agent,
     name: params.name,
-    task: params.task ?? "",
+    task: publicTaskPrompt,
     exitCode: 1,
     messages: [{ role: "system", content }],
     usage: emptyUsage(),
@@ -681,18 +1072,15 @@ export async function runSingleTeammate(
     result: SingleResult,
     terminalStatus?: AgentTerminalStatus,
   ): void => {
-    attachDiscoveryWarning(result);
+    attachPublicResultContext(result);
     if (resolvedRunCwd) result.originCwd ??= resolvedRunCwd;
     if (publicationAwaitingCompletion) {
       result.publicationId ??= publicationAwaitingCompletion.publicationId;
       result.originCwd ??= publicationAwaitingCompletion.originCwd;
       publicationAwaitingCompletion = undefined;
     } else {
-      // Pre-launch rejections (rejectAndPublish) and caller cancellations
-      // (cancelAtBoundary) never reach publishResult, so the result has no
-      // publicationId. Durable completion delivery requires one for every
-      // result; mint a fresh id here rather than letting durableResources
-      // throw "has no immutable publicationId".
+      // Compatibility for completion callbacks from third-party backends that
+      // do not expose a result-publication boundary.
       result.publicationId ??= randomUUID();
     }
     const canonicalStatus = terminalStatus
@@ -707,7 +1095,7 @@ export async function runSingleTeammate(
   };
 
   const publishResult = async (result: SingleResult, originCwd: string): Promise<void> => {
-    attachDiscoveryWarning(result);
+    attachPublicResultContext(result);
     result.publicationId ??= randomUUID();
     result.originCwd ??= originCwd;
     publicationAwaitingCompletion = {
@@ -715,29 +1103,43 @@ export async function runSingleTeammate(
       originCwd: result.originCwd,
     };
     try {
-      await options.onResultPublished?.(result, originCwd);
+      const publication = await options.onResultPublished?.(result, originCwd);
+      if (publication && !publication.resourceAcknowledged) {
+        throw new TeammatePublicationCaptureError(result.correlationId, publication.captureError);
+      }
     } catch (error) {
-      console.warn(
+      if (error instanceof TeammatePublicationCaptureError) throw error;
+      logDiagnosticWarn(
         `[pi-maestro-teammate] result publication observer failed for ${result.correlationId}: `
         + `${error instanceof Error ? error.message : String(error)}`,
       );
-      // Publication observers are advisory; the in-memory result remains authoritative.
+      // Unrelated publication observers are advisory; the in-memory result remains authoritative.
     }
+  };
+
+  const publishTerminalResult = async (
+    result: SingleResult,
+    terminalStatus?: AgentTerminalStatus,
+  ): Promise<SingleResult> => {
+    if (!publicationAwaitingCompletion) {
+      await publishResult(result, resolvedRunCwd ?? options.baseCwd);
+    }
+    publishTurnComplete(result, terminalStatus);
+    return result;
   };
 
   const rejectAndPublish = (
     content: string,
     terminalStatus?: AgentTerminalStatus,
-  ): SingleResult => {
-    const result = rejectWith(content);
-    publishTurnComplete(result, terminalStatus);
-    return result;
-  };
+  ): Promise<SingleResult> => publishTerminalResult(rejectWith(content), terminalStatus);
 
   if (options.signal?.aborted) {
     return rejectAndPublish("Teammate run aborted before launch.", "terminated");
   }
 
+  // Placement changes the backend route, not the model identity namespace.
+  // Keep the captured model-registry authority so canonical ids are translated
+  // to their adapter selectors before the Fabric backend sends the wire spec.
   let modelRegistryContext = options.modelRegistryDispatch as MutableModelRegistryDispatchContext | undefined;
   try {
     const authority = captureModelRegistryAuthority(options);
@@ -769,6 +1171,48 @@ export async function runSingleTeammate(
         `Teammate task requests remote location "${params.cwd}", but .pi/teammate-backends.json is in `
         + `legacy execution mode; set mode "backend-registry" and register "${remoteRouting.backend}" — `
         + "refusing to run a remote task on this machine",
+      );
+    }
+  }
+
+  if (params.placement !== undefined) {
+    // A route is a target, not a directory: a task that names an absolute cwd
+    // alongside a placement is confusing a Device with a path, and honouring
+    // either one silently would run the task somewhere the caller did not
+    // select.
+    if (params.cwd !== undefined && path.isAbsolute(params.cwd)) {
+      return rejectAndPublish(
+        `Teammate task carries a Fabric placement and an absolute "cwd" (${params.cwd}); a placed `
+        + "Agent Endpoint runs in its own workspace directory, so an origin path here selects nothing. "
+        + 'Drop "cwd" and dispatch the placed task without it.',
+      );
+    }
+    if (remoteRouting !== undefined) {
+      return rejectAndPublish(
+        `Teammate task carries both a Fabric placement and remote location "${params.cwd}"; `
+        + "a placement already selects its Agent Endpoint, so these two cannot both be set",
+      );
+    }
+    if (params.backend !== undefined && params.backend !== FABRIC_BACKEND) {
+      return rejectAndPublish(
+        `Teammate task carries a Fabric placement and names backend "${params.backend}"; a placed task is `
+        + `served by "${FABRIC_BACKEND}" because the selected route is the target. Remove the backend selector `
+        + "or drop the placement.",
+      );
+    }
+    if (params.todos !== undefined && params.todos.length > 0) {
+      return rejectAndPublish(
+        "Teammate task carries a Fabric placement and binds Todo ids; a placed Agent Endpoint runs in its own "
+        + "workspace and cannot serve this host's Todo queue. Drop the todo binding and dispatch without it.",
+      );
+    }
+    // Placement is opt-in only while the host has a live route resolver. The
+    // reserved registry entry is overlaid later for this dispatch alone; no
+    // provider means there is no transport authority and must fail closed.
+    if (options.fabricRouteResolverOf === undefined) {
+      return rejectAndPublish(
+        "Teammate task carries a Fabric placement, but this dispatch has no live Fabric route resolver provider; "
+        + "refusing to run a placed task on this machine",
       );
     }
   }
@@ -847,6 +1291,16 @@ export async function runSingleTeammate(
         ?? modelRegistrationPlan(modelRegistryContext.authority, params, agentConfig);
       rejectionModel = registrationPlan.candidates[0]?.modelRegistrationId ?? rejectionModel;
       if (!modelRegistryContext.resolutionsByCorrelationId.has(correlationId)) {
+        const registry = params.placement === undefined
+          ? modelRegistryContext.registry
+          : options.backendRegistry ?? dispatchFabricPlacementRegistrySync(
+              options.baseCwd,
+              () => {
+                throw new Error("model-registration preflight never starts a run");
+              },
+              options.fabricRouteResolverOf!,
+              options.remoteManagerOf,
+            );
         await preflightModelRegistrationPlan(
           modelRegistryContext,
           correlationId,
@@ -854,6 +1308,8 @@ export async function runSingleTeammate(
           cwd,
           registrationPlan,
           options,
+          1,
+          registry,
         );
       }
       candidates = registrationPlan.candidates.map((candidate) => candidate.modelRegistrationId);
@@ -935,7 +1391,7 @@ export async function runSingleTeammate(
     }
   };
 
-  const cancelAtBoundary = (phase: string): SingleResult => {
+  const cancelAtBoundary = async (phase: string): Promise<SingleResult> => {
     const cancellationMessage = `Teammate run cancelled by its caller ${phase} (reason: ${formatCancellationReason()}).`;
     const previousMessages = lastResult?.messages ?? [];
     const result: SingleResult = {
@@ -956,12 +1412,33 @@ export async function runSingleTeammate(
       hostRegistryProvenanceResults.set(result, structuredClone(trustedProvenance));
     }
     if (resolvedRunCwd) result.originCwd ??= resolvedRunCwd;
-    publishTurnComplete(result, "terminated");
-    return result;
+    if (!cancellationTurnRecorded && latestTurnEvent && options.recordTurnEvent) {
+      cancellationTurnRecorded = true;
+      const timestamp = Math.max(Date.now(), latestTurnEvent.timestamp + 1);
+      options.recordTurnEvent({
+        version: latestTurnEvent.version,
+        turnId: latestTurnEvent.turnId,
+        correlationId: latestTurnEvent.correlationId,
+        runtimeGeneration: latestTurnEvent.runtimeGeneration,
+        promptSeq: latestTurnEvent.promptSeq,
+        loopSeq: latestTurnEvent.loopSeq,
+        trigger: latestTurnEvent.trigger,
+        timestamp,
+        type: "terminated",
+        outcome: "terminated",
+        reason: cancellationMessage,
+        ...("lastMessage" in latestTurnEvent && latestTurnEvent.lastMessage
+          ? { lastMessage: latestTurnEvent.lastMessage }
+          : {}),
+      });
+    }
+    return publishTerminalResult(result, "terminated");
   };
 
   const waitForRetry = options.waitForRetry ?? waitForRetryDelay;
   let candidateIndex = 0;
+  let processCandidateCount = 0;
+  let nextCandidateLoopSeqOffset = 0;
   let failedCandidateCount = 0;
   // The provider heuristic remains legacy-only. Registry mode suppresses auth
   // by canonical deployment/route scope through ModelHealthAttemptState.
@@ -1048,6 +1525,32 @@ export async function runSingleTeammate(
     externalReplayRisk: false,
   };
   let resumeHandoff: PendingResumeHandoff | undefined;
+  let failureSequence = 0;
+  let failureChain: RecoveryFailureChainV1 = { version: 1, decisions: Object.freeze([]) };
+  const failureRecord = (
+    message: string,
+    layer: RecoveryFailureRecordV1["layer"],
+    phase: string,
+    model?: string,
+  ): RecoveryFailureRecordV1 => Object.freeze({
+    code: layer === "recovery" ? phase : classifyRetryError(message),
+    layer,
+    phase,
+    sequence: ++failureSequence,
+    sanitizedMessage: message,
+    ...(model === undefined ? {} : { model }),
+  });
+  const addFailureDecision = (code: string, decision: string, evidenceRef?: string): void => {
+    failureChain = Object.freeze({
+      ...failureChain,
+      decisions: Object.freeze([...failureChain.decisions, Object.freeze({
+        code,
+        sequence: ++failureSequence,
+        decision,
+        ...(evidenceRef === undefined ? {} : { evidenceRef }),
+      })]),
+    });
+  };
   const appendReplayFenceDiagnostic = (
     result: SingleResult,
     facts: ReplayFenceTotals,
@@ -1130,6 +1633,9 @@ export async function runSingleTeammate(
       }
     }
     if (modelToUse) recordAttemptedModel(modelToUse);
+    processCandidateCount += 1;
+    const candidateLoopSeqOffset = nextCandidateLoopSeqOffset;
+    let candidateMaxLoopSeq = candidateLoopSeqOffset;
 
     let settled = false;
     let completionState: "buffering" | "forwarding" | "discarded" = "buffering";
@@ -1137,6 +1643,7 @@ export async function runSingleTeammate(
       result: SingleResult;
       terminalStatus?: AgentTerminalStatus;
     }> = [];
+    const pendingTerminalTurnEvents: AgentTurnEvent[] = [];
     // Capture the child's published session file so a mid-run failure under
     // this candidate can resume that checkpoint only on a compatible Pi route.
     const hostOnChildEvent = options.onChildEvent;
@@ -1215,6 +1722,9 @@ export async function runSingleTeammate(
     });
     const baseAttemptOptions: RunTeammateOptions = {
       ...options,
+      initialTurnContext,
+      turnLoopSeqOffset: candidateLoopSeqOffset,
+      emitInitialTurnTrigger: processCandidateCount === 1,
       ...(handoff === undefined ? {} : {
         resumeSessionFile: handoff,
         resumePrompt: MODEL_FALLBACK_RESUME_PROMPT,
@@ -1240,7 +1750,7 @@ export async function runSingleTeammate(
         },
       } : {}),
       ...(options.onResultPublished !== undefined ? {
-        onResultPublished: async (result: SingleResult, originCwd: string): Promise<void> => {
+        onResultPublished: async (result: SingleResult, originCwd: string) => {
           if (registrationCandidate === undefined) {
             removeUntrustedResultProvenance(result);
           } else {
@@ -1252,7 +1762,7 @@ export async function runSingleTeammate(
             );
             result.attemptedModels = attemptedModels.length > 1 ? [...attemptedModels] : undefined;
           }
-          await options.onResultPublished?.(result, originCwd);
+          return options.onResultPublished?.(result, originCwd);
         },
       } : {}),
       // Only arm an in-process switch when Pi can select the successor through
@@ -1288,6 +1798,21 @@ export async function runSingleTeammate(
         }
         hostOnChildEvent?.(event);
       },
+      ...(options.recordTurnEvent === undefined ? {} : {
+        recordTurnEvent: (event: AgentTurnEvent): void => {
+          latestTurnEvent = event;
+          candidateMaxLoopSeq = Math.max(candidateMaxLoopSeq, event.loopSeq);
+          const terminal = event.type === "turn-settled"
+            || event.type === "failed"
+            || event.type === "terminated";
+          if (!terminal) {
+            if (completionState !== "discarded") options.recordTurnEvent?.(event);
+            return;
+          }
+          if (completionState === "forwarding") options.recordTurnEvent?.(event);
+          else if (completionState === "buffering") pendingTerminalTurnEvents.push(event);
+        },
+      }),
     };
     const attemptOptions: RunTeammateOptions = options.onTurnComplete || options.onResultPublished
       ? {
@@ -1314,6 +1839,11 @@ export async function runSingleTeammate(
                 // Warm follow-up turns establish the same durable boundary before completion delivery.
                 void publishResult(result, cwd).then(() => {
                   publishTurnComplete(result, effectiveStatus);
+                }).catch((error) => {
+                  logDiagnosticWarn(
+                    `[pi-maestro-teammate] warm-turn result publication failed for ${result.correlationId}; `
+                    + `terminal delivery was withheld: ${error instanceof Error ? error.message : String(error)}`,
+                  );
                 });
               }
             } else if (completionState === "buffering") {
@@ -1324,6 +1854,9 @@ export async function runSingleTeammate(
       : baseAttemptOptions;
     const commitCompletion = (): void => {
       completionState = "forwarding";
+      for (const event of pendingTerminalTurnEvents.splice(0)) {
+        options.recordTurnEvent?.(event);
+      }
       for (const completion of pendingCompletions.splice(0)) {
         publishTurnComplete(completion.result, completion.terminalStatus);
       }
@@ -1331,6 +1864,7 @@ export async function runSingleTeammate(
     const discardCompletion = (): void => {
       completionState = "discarded";
       pendingCompletions.length = 0;
+      pendingTerminalTurnEvents.length = 0;
     };
 
     try {
@@ -1346,13 +1880,22 @@ export async function runSingleTeammate(
         // the workspace document decides, which is what makes `mode:
         // "backend-registry"` in `.pi/teammate-backends.json` actually switch
         // the dispatch path rather than only describe an intent.
-        const registry = modelRegistryContext?.registry
-          ?? options.backendRegistry
-          ?? dispatchRegistrySync(
-            options.baseCwd,
-            () => ({ hostOptions: attemptOptions, cwd, replyTo }),
-            options.remoteManagerOf,
-          );
+        const registry = params.placement !== undefined
+          ? options.backendRegistry ?? dispatchFabricPlacementRegistrySync(
+              options.baseCwd,
+              () => ({ hostOptions: attemptOptions, cwd, replyTo }),
+              options.fabricRouteResolverOf!,
+              options.remoteManagerOf,
+            )
+          : modelRegistryContext?.registry
+            ?? options.backendRegistry
+            ?? dispatchRegistrySync(
+                options.baseCwd,
+                () => ({ hostOptions: attemptOptions, cwd, replyTo }),
+                options.remoteManagerOf,
+                undefined,
+                options.fabricRouteResolverOf,
+              );
         if (registry === undefined) {
           // A `cli/<tool>` model is served by a registered backend and by
           // nothing else. Legacy mode resolves no registry, so falling through
@@ -1379,11 +1922,13 @@ export async function runSingleTeammate(
               + "— refusing to run a backend-selected task on the pi subprocess path",
             );
           }
+          await applyTodoPromptContext();
+          if (options.signal?.aborted) return cancelAtBoundary("while Todo prompt context resolved");
           attempt = outcomeOf(await runSingleAttempt(
             params, agentConfig, cwd, correlationId, replyTo, startTime, modelToUse, attemptOptions,
           ));
         } else {
-          const spec = registrationCandidate === undefined
+          let spec = registrationCandidate === undefined
             ? backendSpecOf(params, cwd, modelToUse, remoteRouting)
             : modelRegistrationBackendSpecOf(params, cwd, registrationCandidate);
           if (registrationCandidate !== undefined
@@ -1398,31 +1943,30 @@ export async function runSingleTeammate(
             : modelRegistryContext?.resolutionsByCorrelationId
               .get(correlationId)
               ?.get(registrationCandidate.modelRegistrationId);
-          const { backend, config, capabilities } = preflightResolution
-            ?? await registry.resolve(spec, spec.backend);
-          resolvedCapabilities = capabilities;
-          // Adjudicate here too, not only in `runGraph`. Five production call
-          // sites dispatch a single teammate directly, and a task whose backend
-          // cannot serve a required capability was reaching the model anyway:
-          // the field was dropped in silence, so the transcript looked like a
-          // successful run that simply never used the queue. Rejecting before
-          // `backend.start` keeps the promise adjudication makes — the missing
-          // capability surfaces without burning a model turn.
-          const capabilityErrors = validateBackendCapabilities(
-            [{ spec, ...(spec.name === undefined ? {} : { name: spec.name }) }],
-            () => ({ name: backend.name, capabilities }),
-          ).errors;
-          if (capabilityErrors.length > 0) {
-            // The resolved backend does not vary with the model candidate, so
-            // no later candidate can serve this task either. Settling the trial
-            // permit is left to the `finally` below, which is reached with
-            // `settled` still false and releases a HALF_OPEN acquisition
-            // exactly once. Releasing here as well called `releaseCandidate`
-            // twice, and that method re-opens the circuit rather than handing
-            // an unspent permit back — a backend whose capabilities do not
-            // match the task was charging a model's health for it.
-            return rejectAndPublish(capabilityErrors.join("\n"));
+          let prepared: PreparedBackendAttempt;
+          try {
+            prepared = await prepareBackendAttemptOnce(
+              registry,
+              spec,
+              spec.backend,
+              preflightResolution,
+            );
+          } catch (error) {
+            if (error instanceof BackendCapabilityAdmissionError) {
+              // The resolved backend does not vary with the model candidate, so
+              // no later candidate can serve this task either. Settling the
+              // trial permit is left to the `finally` below.
+              return rejectAndPublish(error.message);
+            }
+            throw error;
           }
+          const { config, capabilities } = prepared;
+          resolvedCapabilities = capabilities;
+          await applyTodoPromptContext();
+          if (options.signal?.aborted) return cancelAtBoundary("while Todo prompt context resolved");
+          spec = registrationCandidate === undefined
+            ? backendSpecOf(params, cwd, modelToUse, remoteRouting)
+            : modelRegistrationBackendSpecOf(params, cwd, registrationCandidate);
           // Whether the backend published a channel of its own. Tracked rather
           // than decided by backend name: a backend that spawns a child hands
           // the host a real pipe carrying lease control and a session dir, and
@@ -1452,9 +1996,9 @@ export async function runSingleTeammate(
           if (bindings !== undefined) {
             bindings.set(correlationId, { hostOptions: attemptOptions, cwd, replyTo });
           }
-          let run: import("pi-maestro-backend-core/v1/backend").BackendRun;
+          let run: BackendRun;
           try {
-            run = await backend.start(spec, backendOptions);
+            run = await prepared.start(spec, backendOptions);
           } catch (error) {
             bindings?.delete(correlationId);
             throw error;
@@ -1482,6 +2026,20 @@ export async function runSingleTeammate(
           }
           try {
             attempt = await run.outcome;
+            if (prepared.backendName !== PI_SUBPROCESS) {
+              void attempt.reclamation.then((outcome) => {
+                try {
+                  options.onReclamationOutcome?.(
+                    correlationId,
+                    outcome.status === "reclaimed"
+                      ? { status: "reclaimed", forced: false }
+                      : { status: "unreaped", forced: false, reason: "exit-unconfirmed" },
+                  );
+                } catch {
+                  // Reclamation observers are advisory after the backend has released its process.
+                }
+              });
+            }
           } finally {
             options.signal?.removeEventListener("abort", abortRun);
             bindings?.delete(correlationId);
@@ -1492,7 +2050,7 @@ export async function runSingleTeammate(
           // Recorded by the dispatch rather than by the backend: a backend that
           // forgot to name itself would otherwise be indistinguishable from the
           // legacy path, which names nothing because no backend served it.
-          attempt.result.backend = backend.name;
+          attempt.result.backend = prepared.backendName;
           // Emulation is recorded per run, so a consumer reading a structured
           // value can tell whether it came from a native contract or from
           // host-side extraction. Derived from the same adjudication the graph
@@ -1500,7 +2058,7 @@ export async function runSingleTeammate(
           const emulated = adjudicateTask(
             { spec, ...(spec.name === undefined ? {} : { name: spec.name }) },
             0,
-            backend.name,
+            prepared.backendName,
             capabilities,
           ).emulated;
           if (emulated.length > 0) {
@@ -1512,7 +2070,7 @@ export async function runSingleTeammate(
               ...emulated.map((capability) => ({
                 capability,
                 support: "emulated" as const,
-                note: `served by host-side compensation in backend "${backend.name}"`,
+                note: `served by host-side compensation in backend "${prepared.backendName}"`,
               })),
             ];
           }
@@ -1521,7 +2079,11 @@ export async function runSingleTeammate(
         discardCompletion();
         throw error;
       }
-      const candidateResult = attempt.result;
+      const candidateResult = attachPublicResultContext(attempt.result);
+      nextCandidateLoopSeqOffset = Math.max(
+        nextCandidateLoopSeqOffset + 1,
+        candidateMaxLoopSeq + 1,
+      );
       if (registrationCandidate === undefined) {
         removeUntrustedResultProvenance(candidateResult);
       } else {
@@ -1532,7 +2094,6 @@ export async function runSingleTeammate(
           registrationCandidate,
         );
       }
-      attachDiscoveryWarning(candidateResult);
       lastResult = candidateResult;
       candidateResult.originCwd ??= cwd;
       if (modelToUse === undefined) {
@@ -1561,6 +2122,13 @@ export async function runSingleTeammate(
         }
         settlePendingModelAcquisitions(true);
         candidateResult.attemptedModels = attemptedModels.length > 1 ? attemptedModels : undefined;
+        if (failureChain.initiating || failureChain.decisions.length > 0) {
+          failureChain = Object.freeze({
+            ...failureChain,
+            terminal: failureRecord("Recovery completed successfully.", "recovery", "fallback-succeeded", modelToUse),
+          });
+          candidateResult.recoveryFailureChain = failureChain;
+        }
         await publishResult(candidateResult, cwd);
         commitCompletion();
         return candidateResult;
@@ -1582,6 +2150,31 @@ export async function runSingleTeammate(
       }
 
       const error = resultFailureMessage(candidateResult.messages);
+      if (failureChain.initiating === undefined && candidateResult.recoveryFailureChain?.initiating) {
+        failureChain = Object.freeze({
+          ...failureChain,
+          initiating: candidateResult.recoveryFailureChain.initiating,
+        });
+      }
+      const structuredInitiating = candidateResult.recoveryFailureChain?.initiating;
+      const structuredRetryKind = structuredInitiating === undefined
+        ? classifyRetryInput({ source: "recovery-diagnostic", message: error })
+        : classifyRetryInput({
+            source: structuredInitiating.layer === "transport" ? "transport" : "provider",
+            message: structuredInitiating.sanitizedMessage,
+          });
+      const fallbackFailure = candidateResult.recoveryFailureChain !== undefined
+        ? structuredRetryKind !== undefined && structuredRetryKind !== "non-retryable"
+        : isFallbackProviderError(error);
+      // Reclamation is also the final evidence drain boundary for attempts that
+      // could actually enter fallback. Non-provider terminal paths retain their
+      // legacy settlement timing and never authorize replay.
+      const finalReclamation = fallbackFailure
+        ? await attempt.reclamation
+        : { status: "reclaimed" as const };
+      if (fallbackFailure && candidateResult.replayEvidence) {
+        candidateResult.replayEvidence = Object.freeze({ ...candidateResult.replayEvidence, finalized: true });
+      }
       let registryFailureClassification: ReturnType<typeof classifyModelHealthFailure> | undefined;
       if (modelRegistryContext !== undefined) {
         if (permit !== undefined && !settled) {
@@ -1590,7 +2183,6 @@ export async function runSingleTeammate(
         }
         settlePendingModelAcquisitions(false, error);
       }
-      const fallbackFailure = isFallbackProviderError(error);
       const recoveryFacts = attempt.recovery;
       const authoritativeFailure = recoveryFacts.settlementAuthority === "authoritative";
       const preActivityInfrastructureExit = recoveryFacts.preActivityInfrastructureExit;
@@ -1598,7 +2190,9 @@ export async function runSingleTeammate(
       // chain, not only the final Pi process that happened to fail.
       replayTotals.completedToolCount += recoveryFacts.completedToolCount;
       replayTotals.inFlightToolCount += recoveryFacts.inFlightToolCount;
-      replayTotals.externalReplayRisk ||= recoveryFacts.externalReplayRisk;
+      replayTotals.externalReplayRisk ||= candidateResult.replayEvidence === undefined
+        ? recoveryFacts.externalReplayRisk
+        : hasExternalReplayRisk(candidateResult.replayEvidence);
       const replayFenceClear = !buildReplayFence({
         completedToolCount: replayTotals.completedToolCount,
         unknownEffect: replayTotals.inFlightToolCount > 0 || replayTotals.externalReplayRisk,
@@ -1641,6 +2235,11 @@ export async function runSingleTeammate(
       // not a blocked decision; only the fresh-replay paths below append
       // diagnostics.
       if (!resumableCheckpoint && fallbackFailure && !authoritativeFailure && !preActivityInfrastructureExit) {
+        addFailureDecision(
+          "settlement-authority-insufficient",
+          "fresh fallback denied: child settlement was not authoritative",
+          "settlementAuthority",
+        );
         candidateResult.messages.push({
           role: "system",
           content:
@@ -1649,6 +2248,7 @@ export async function runSingleTeammate(
             + `Legacy or interrupted child streams have degraded recovery capability and cannot be fresh-replayed safely.`,
         });
       } else if (resumableCheckpoint && resumeUnknownEffect && fallbackFailure) {
+        addFailureDecision("checkpoint-resume-replay-risk", "checkpoint resume denied", "replayEvidence");
         // A checkpoint exists but the failed run left a tool in flight or
         // external replay risk: resuming the session could repeat side
         // effects the history does not record. Block the resume path and
@@ -1664,10 +2264,16 @@ export async function runSingleTeammate(
             + `the run settles as failed instead.`,
         });
       } else if (!resumableCheckpoint && (fallbackFailure || preActivityInfrastructureExit) && !replayFenceClear) {
+        addFailureDecision("fresh-replay-risk", "fresh fallback denied", "replayEvidence");
         appendReplayFenceDiagnostic(candidateResult, replayTotals);
       } else if (modelSelectionUnsupported && failoverConditionsMet) {
         // Every other condition for failover held, so without this record the
         // result is indistinguishable from one that had no candidate left.
+        addFailureDecision(
+          "model-selection-unsupported",
+          "fallback denied: backend cannot select the remaining model candidates",
+          "capabilityDeliveries",
+        );
         candidateResult.capabilityDeliveries = [
           ...(candidateResult.capabilityDeliveries ?? []),
           {
@@ -1690,21 +2296,25 @@ export async function runSingleTeammate(
       }
 
       if (fallbackEligible) {
-        // Awaiting here serialises attempts: the replacement must not start
-        // while the failed runtime may still deliver callbacks.
-        const reclamation = await attempt.reclamation;
-        if (reclamation.status === "unreaped") {
+        // The failed runtime was reclaimed above before final replay evidence
+        // was read; replacement admission still fails closed if it was unreaped.
+        if (finalReclamation.status === "unreaped") {
           candidateResult.messages.push({
             role: "system",
             content:
               `Teammate did not confirm reclamation of the failed child; `
               + `model fallback was stopped to fence stale callbacks for correlationId=${correlationId}.`,
           });
+          addFailureDecision("reclamation-unconfirmed", "fallback denied: failed child was not reclaimed");
           fallbackEligible = false;
         }
       }
 
       if (fallbackEligible) {
+        addFailureDecision(
+          resumableCheckpoint ? "checkpoint-resume" : "fresh-fallback",
+          resumableCheckpoint ? "checkpoint resume admitted" : "fresh fallback admitted",
+        );
         if (permit?.kind === "legacy" && !settled) {
           if (preActivityInfrastructureExit) breaker.releaseCandidate(permit.acquisition);
           else breaker.recordRetryableFailure(permit.acquisition);
@@ -1753,12 +2363,14 @@ export async function runSingleTeammate(
       }
       if (modelRegistryContext === undefined) settlePendingModelAcquisitions(false);
       candidateResult.attemptedModels = attemptedModels.length > 1 ? attemptedModels : undefined;
+      const terminalMessage = candidateResult.messages.at(-1)?.content ?? error;
+      failureChain = Object.freeze({
+        ...failureChain,
+        terminal: failureRecord(terminalMessage, "recovery", "fallback-terminal", modelToUse),
+      });
+      candidateResult.recoveryFailureChain = failureChain;
+      await publishResult(candidateResult, cwd);
       commitCompletion();
-      // The final failed candidate may bypass publishResult when no completion
-      // observer armed the attempt options. Durable completion delivery
-      // requires a publicationId on every result, so mint one here if the
-      // attempt path never assigned one.
-      candidateResult.publicationId ??= randomUUID();
       return candidateResult;
     } finally {
       // Every half-open permit must settle exactly once. releasePermit is a
@@ -1770,6 +2382,14 @@ export async function runSingleTeammate(
   if (options.signal?.aborted) return cancelAtBoundary("after model candidate processing");
   if (lastResult) {
     lastResult.attemptedModels = attemptedModels.length > 1 ? attemptedModels : undefined;
+    if (lastResult.exitCode !== 0) {
+      const terminalMessage = lastResult.messages.at(-1)?.content ?? "Teammate recovery exhausted.";
+      failureChain = Object.freeze({
+        ...failureChain,
+        terminal: failureRecord(terminalMessage, "recovery", "fallback-terminal", lastResult.model),
+      });
+      lastResult.recoveryFailureChain = failureChain;
+    }
     await publishResult(lastResult, cwd);
     publishTurnComplete(lastResult);
     return lastResult;
@@ -1805,10 +2425,35 @@ export async function runGraph(
     if (tasks[i].name) indexByName.set(tasks[i].name!, i);
   }
 
-  const publishGraphRejection = (
+  const publishSyntheticResult = async (
+    result: SingleResult,
+    callbacks: RunTeammateOptions,
+  ): Promise<void> => {
+    const originCwd = callbacks.baseCwd;
+    result.originCwd ??= originCwd;
+    try {
+      const publication = await callbacks.onResultPublished?.(result, originCwd);
+      if (publication && !publication.resourceAcknowledged) {
+        throw new TeammatePublicationCaptureError(result.correlationId, publication.captureError);
+      }
+    } catch (error) {
+      if (error instanceof TeammatePublicationCaptureError) throw error;
+      logDiagnosticWarn(
+        `[pi-maestro-teammate] result publication observer failed for ${result.correlationId}: `
+        + `${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    try {
+      callbacks.onTurnComplete?.(result, result.terminalStatus);
+    } catch {
+      // Completion observers cannot prevent the remaining graph tasks from settling.
+    }
+  };
+
+  const publishGraphRejection = async (
     message: string,
     dependencies: number[][] = tasks.map(() => []),
-  ): SingleResult[] => tasks.map((task, index) => {
+  ): Promise<SingleResult[]> => Promise.all(tasks.map(async (task, index) => {
     const result: SingleResult = {
       agent: task.agent,
       name: task.name,
@@ -1820,9 +2465,6 @@ export async function runGraph(
       correlationId: taskCorrelationIds[index],
       durationMs: 0,
       terminalStatus: "failed",
-      // Graph-level rejections bypass runSingleTeammate's publishResult, so
-      // durable completion delivery would otherwise throw on the missing
-      // publicationId.
       publicationId: randomUUID(),
     };
     const now = Date.now();
@@ -1845,13 +2487,9 @@ export async function runGraph(
     } catch {
       // Progress observers are advisory and cannot interrupt graph settlement.
     }
-    try {
-      options.onTurnComplete?.(result);
-    } catch {
-      // Validation observers cannot prevent the remaining graph tasks from settling.
-    }
+    await publishSyntheticResult(result, options);
     return result;
-  });
+  }));
 
   // Defensive validation for direct runGraph callers — the teammate tool
   // path already rejects these in normalizeTeammateParams.
@@ -1868,6 +2506,15 @@ export async function runGraph(
 
   if (hasCycle(deps)) {
     return publishGraphRejection("Circular dependency detected in task graph", deps);
+  }
+
+  const hasFabricPlacement = tasks.some((task) => task.placement !== undefined);
+  if (hasFabricPlacement && options.fabricRouteResolverOf === undefined) {
+    return publishGraphRejection(
+      "Teammate graph carries a Fabric placement, but this dispatch has no live Fabric route resolver provider; "
+      + "refusing to run a placed task on this machine",
+      deps,
+    );
   }
 
   let graphModelRegistryContext = options.modelRegistryDispatch as MutableModelRegistryDispatchContext | undefined;
@@ -1903,11 +2550,22 @@ export async function runGraph(
           outputSchema: task.outputSchema,
           todos: task.todos,
           briefing: task.briefing,
+          placement: task.placement,
         };
         const taskCorrelationId = taskCorrelationIds[index]!;
         const plan = graphModelRegistryContext!.plansByCorrelationId.get(taskCorrelationId)
           ?? modelRegistrationPlan(graphModelRegistryContext!.authority, params, agentConfig);
         if (graphModelRegistryContext!.resolutionsByCorrelationId.has(taskCorrelationId)) return [];
+        const registry = task.placement === undefined
+          ? graphModelRegistryContext!.registry
+          : options.backendRegistry ?? dispatchFabricPlacementRegistrySync(
+              options.baseCwd,
+              () => {
+                throw new Error("model-registration graph preflight never starts a run");
+              },
+              options.fabricRouteResolverOf!,
+              options.remoteManagerOf,
+            );
         return preflightModelRegistrationPlan(
           graphModelRegistryContext!,
           taskCorrelationId,
@@ -1916,6 +2574,7 @@ export async function runGraph(
           plan,
           options,
           tasks.length,
+          registry,
         );
       }));
       for (const warning of warningGroups.flat()) {
@@ -1945,71 +2604,95 @@ export async function runGraph(
   // Capability adjudication sits beside the structural checks, not at dispatch.
   // Registry-mode candidates were all adjudicated above; the frozen
   // legacy/backend-registry path keeps its existing primary-only check.
-  let graphRegistry: BackendRegistry | undefined;
-  try {
-    graphRegistry = graphModelRegistryContext === undefined
-      ? options.backendRegistry
-        ?? dispatchRegistrySync(
-          options.baseCwd,
-          () => {
-            throw new Error("capability adjudication never starts a run");
-          },
-          options.remoteManagerOf,
-        )
-      : undefined;
-  } catch (cause) {
-    // A malformed or unloadable registration is a graph-level rejection, not a
-    // throw out of runGraph: every other validation failure settles each task
-    // so the caller and the UI see a result rather than a pending row.
-    return publishGraphRejection(
-      `Teammate backend registry could not be loaded: ${String(cause)}`,
-      deps,
-    );
-  }
-  if (graphRegistry !== undefined) {
-    const registry = graphRegistry;
-    const adjudicated = tasks.map((task) => ({
+  if (graphModelRegistryContext === undefined) {
+    let placementlessRegistry: BackendRegistry | undefined;
+    let placedRegistry: BackendRegistry | undefined;
+    try {
+      placementlessRegistry = options.backendRegistry ?? dispatchRegistrySync(
+        options.baseCwd,
+        () => {
+          throw new Error("capability adjudication never starts a run");
+        },
+        options.remoteManagerOf,
+        undefined,
+        options.fabricRouteResolverOf,
+      );
+      placedRegistry = hasFabricPlacement
+        ? options.backendRegistry ?? dispatchFabricPlacementRegistrySync(
+            options.baseCwd,
+            () => {
+              throw new Error("capability adjudication never starts a run");
+            },
+            options.fabricRouteResolverOf!,
+            options.remoteManagerOf,
+          )
+        : undefined;
+    } catch (cause) {
+      // A malformed or unloadable registration is a graph-level rejection, not a
+      // throw out of runGraph: every other validation failure settles each task
+      // so the caller and the UI see a result rather than a pending row.
+      return publishGraphRejection(
+        `Teammate backend registry could not be loaded: ${String(cause)}`,
+        deps,
+      );
+    }
+
+    const adjudicated: Array<{
+      spec: TeammateRunSpec;
+      name?: string;
+      registry: BackendRegistry;
+    }> = [];
+    for (const task of tasks) {
+      const registry = task.placement === undefined ? placementlessRegistry : placedRegistry;
+      if (registry === undefined) continue;
       // NormalizedTask holds the prompt in `prompt`; without this the
       // adjudicated spec would carry an empty task while dispatch sends the
       // real one, and any routing rule reading it would disagree with dispatch.
-      spec: backendSpecOf(
+      const spec = backendSpecOf(
         { ...task, task: task.prompt },
         task.cwd ?? options.baseCwd,
         task.model,
         remoteLocationRouting(task.cwd),
-      ),
-      ...(task.name === undefined ? {} : { name: task.name }),
-    }));
-    let backends;
-    try {
-      backends = await Promise.all(adjudicated.map(async ({ spec }) => {
-        // Same selector dispatch will use; adjudicating the default while
-        // dispatch runs a task-named backend would check the wrong table.
-        const { backend, capabilities } = await registry.resolve(spec, spec.backend);
-        return { name: backend.name, capabilities };
-      }));
-    } catch (cause) {
-      return publishGraphRejection(
-        `Teammate backend could not be resolved for this graph: ${String(cause)}`,
-        deps,
       );
-    }
-    const verdict = validateBackendCapabilities(adjudicated, (_task, index) => backends[index]!);
-    if (verdict.errors.length > 0) {
-      return publishGraphRejection(verdict.errors.join("\n"), deps);
-    }
-    for (const warning of verdict.warnings) {
-      options.onProgress?.({
-        agent: "teammate",
-        status: "running",
-        recentTools: [],
-        toolCount: 0,
-        tokens: 0,
-        durationMs: 0,
-        lastActivityAt: Date.now(),
-        startedAt: Date.now(),
-        lastMessage: warning,
+      adjudicated.push({
+        spec,
+        ...(task.name === undefined ? {} : { name: task.name }),
+        registry,
       });
+    }
+    if (adjudicated.length > 0) {
+      let backends;
+      try {
+        backends = await Promise.all(adjudicated.map(async ({ spec, registry }) => {
+          // Each task is resolved against the same registry its execution path
+          // uses: placementless legacy tasks do not inherit a graph peer's
+          // Fabric overlay.
+          const { backend, capabilities } = await registry.resolve(spec, spec.backend);
+          return { name: backend.name, capabilities };
+        }));
+      } catch (cause) {
+        return publishGraphRejection(
+          `Teammate backend could not be resolved for this graph: ${String(cause)}`,
+          deps,
+        );
+      }
+      const verdict = validateBackendCapabilities(adjudicated, (_task, index) => backends[index]!);
+      if (verdict.errors.length > 0) {
+        return publishGraphRejection(verdict.errors.join("\n"), deps);
+      }
+      for (const warning of verdict.warnings) {
+        options.onProgress?.({
+          agent: "teammate",
+          status: "running",
+          recentTools: [],
+          toolCount: 0,
+          tokens: 0,
+          durationMs: 0,
+          lastActivityAt: Date.now(),
+          startedAt: Date.now(),
+          lastMessage: warning,
+        });
+      }
     }
   }
 
@@ -2150,12 +2833,12 @@ export async function runGraph(
     }
   }
 
-  function publishSyntheticFailure(
+  async function publishSyntheticFailure(
     task: NormalizedTask,
     taskIndex: number,
     message: string,
     terminalStatus?: AgentTerminalStatus,
-  ): void {
+  ): Promise<void> {
     failed.add(taskIndex);
     const result: SingleResult = {
       agent: task.agent,
@@ -2168,16 +2851,24 @@ export async function runGraph(
       correlationId: taskCorrelationIds[taskIndex],
       durationMs: 0,
       terminalStatus: terminalStatus ?? "failed",
-      // Synthetic failures bypass runSingleTeammate's publishResult, so durable
-      // completion delivery would otherwise throw on the missing publicationId.
       publicationId: randomUUID(),
     };
     results[taskIndex] = result;
     reportTaskFailure(task, taskIndex, message, terminalStatus);
+    await publishSyntheticResult(result, graphRunOptions);
+  }
+
+  async function publishQueuedSyntheticFailure(
+    task: NormalizedTask,
+    taskIndex: number,
+    message: string,
+  ): Promise<void> {
     try {
-      options.onTurnComplete?.(result, result.terminalStatus);
-    } catch {
-      // Synthetic lifecycle observers cannot block dependency propagation.
+      await publishSyntheticFailure(task, taskIndex, message);
+    } finally {
+      // Publication rejection is terminal for this run, but dependency waiters
+      // must still observe the failed task and release their own graph slots.
+      notifyComplete(taskIndex);
     }
   }
 
@@ -2192,8 +2883,7 @@ export async function runGraph(
     const depsOk = await waitForDeps(idx);
 
     if (!depsOk) {
-      publishSyntheticFailure(task, idx, "Skipped: upstream dependency failed");
-      notifyComplete(idx);
+      await publishQueuedSyntheticFailure(task, idx, "Skipped: upstream dependency failed");
       return;
     }
 
@@ -2201,19 +2891,17 @@ export async function runGraph(
     try {
       resolvedTask = resolveVariables(task.prompt, outputs, taskNames);
     } catch (err) {
-      publishSyntheticFailure(
+      await publishQueuedSyntheticFailure(
         task,
         idx,
         `Variable resolution failed: ${err instanceof Error ? err.message : String(err)}`,
       );
-      notifyComplete(idx);
       return;
     }
 
     const resolvedTaskBoundaryError = taskPromptBoundaryError(resolvedTask);
     if (resolvedTaskBoundaryError) {
-      publishSyntheticFailure(task, idx, `Resolved task prompt ${resolvedTaskBoundaryError}.`);
-      notifyComplete(idx);
+      await publishQueuedSyntheticFailure(task, idx, `Resolved task prompt ${resolvedTaskBoundaryError}.`);
       return;
     }
 
@@ -2224,7 +2912,7 @@ export async function runGraph(
 
     try {
       if (graphRunOptions.signal?.aborted) {
-        publishSyntheticFailure(task, idx, "Cancelled before child process launch.", "terminated");
+        await publishSyntheticFailure(task, idx, "Cancelled before child process launch.", "terminated");
         return;
       }
 
@@ -2245,6 +2933,7 @@ export async function runGraph(
           outputSchema: task.outputSchema,
           todos: task.todos,
           briefing: task.briefing,
+          placement: task.placement,
         },
         {
           ...graphRunOptions,
@@ -2287,7 +2976,7 @@ export async function runGraph(
         failed.add(idx);
       }
     } catch (err) {
-      publishSyntheticFailure(
+      await publishSyntheticFailure(
         task,
         idx,
         `Execution error: ${err instanceof Error ? err.message : String(err)}`,

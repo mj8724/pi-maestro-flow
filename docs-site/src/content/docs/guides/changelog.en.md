@@ -5,13 +5,119 @@ icon: "🔄"
 
 This page records user-visible features, behavior changes, fixes, and upgrade requirements from the previous stable release to the current version of the pi maestro flow suite.
 
-> **Current stable release: v0.22.0 (2026-08-20).** Teammate 2.0.0 backend registry (breaking major, first public 2.x), MCPX dashboard, prompt enhance, `/notify` toasts, usage insights; engine synced to `maestro-flow@0.5.79`; bundles Cockpit 0.17.0 and Settings-Core 0.2.0. Follow-up 0.22.1 / 0.22.2 are packaging-fix patches (published to npm, see below) that do not change the install command or announcement banner.
+> **Current stable release: v0.30.0 (2026-09-08).** Gateway handoff, Skill, and Maestro CLI control surfaces; progressive Todo reads and resumable New Context updates; exact engine pin `maestro-flow@0.5.86`; bundles Teammate 2.6.2, Cockpit 0.23.0, Settings-Core 0.2.1, Backend-Core 0.1.3, and Backends 0.1.3.
 
-## Unreleased (next version, in development)
+## v0.30.0 (2026-09-08)
 
-> The items below are a snapshot of changes merged to `master` after `v0.22.0` but not yet released as a tagged version. Entries accumulate as commits land and are promoted to a formal section on release.
+> This release ships Flow 0.30.0 and Teammate 2.6.2. Cockpit 0.23.0, Settings-Core 0.2.1, Backend-Core 0.1.3, and Backends 0.1.3 are unchanged; the exact engine pin remains `maestro-flow@0.5.86`. Before release metadata: 14 commits, 82 implementation/test/support files, +4,037 / −270 lines.
 
-- **Released patches 0.22.1 / 0.22.2 (2026-08-21, packaging fixes only, npm `latest`)**: 0.22.1 declares flow's runtime dependency on `pi-maestro-backends` (previously installed only transitively via teammate); 0.22.2 switches the `maestro-flow` engine constraint from an exact pin `0.5.79` to a caret `^0.5.79` (the engine is pure-patch cadence, backward compatible; bumping an engine patch no longer requires changing the flow pin; cockpit/teammate/settings-core stay exact-pinned, since under 0.x a caret is a false relaxation for minor-jumping packages). Pure packaging fixes, so the install command and banner stay at `@0.22.0`.
+- **Expanded Gateway control plane**: durable handoff services, policy-bound Skill access, and fixed-schema Maestro CLI search/load/stage operations add authorization, idempotent projection, private execution authority, receipts, and duplicate-stage protection.
+- **Progressive Todo reads**: `list` returns compact indexes, `get` pages individual fields, activation returns a bounded execution brief, and Todo v8 deduplicates large content into referenced records.
+- **Resumable New Context updates**: an active Todo can atomically persist progress, handoff, and resources before scheduling `new_context`; agent completion also records whether its runtime remains wakeable.
+- **Knowledge and Skill safety**: knowledge staging uses private `--content-file` inputs so candidate content stays out of argv, and the final deduplicated Skill stack is checked against the context budget.
+- **Provider and SSH interoperability**: API Manager adds OpenCode request header presets and correct clearing behavior; SSH Gateway sessions expose `monitorHandle`, while dynamic calls require schema discovery first.
+- **Teammate 2.6.2**: built-in agent mirrors are deduplicated, settled-agent messaging consistently points callers to a fresh dispatch, and declarations are refreshed.
+- **Documentation and defaults**: the `/gateway`, Gateway MCP, `mcp` proxy, and Board boundaries are documented; spec/knowhow skills can auto-trigger and compaction uses the configured default model.
+
+Upgrade: `pi install npm:pi-maestro-flow@0.30.0`
+
+## v0.29.0 (2026-09-07)
+
+> This release ships Flow 0.29.0 and Teammate 2.6.1. Cockpit 0.23.0, Settings-Core 0.2.1, Backend-Core 0.1.3, and Backends 0.1.3 are unchanged; the exact engine pin moves from `maestro-flow@0.5.84` to `0.5.86`. 83 implementation/test/support files, +5,694 / −455 lines (excluding Flow version/pin, lockfile, release-note, and documentation updates).
+
+- **Workspace-shared Gateway Board**: versioned board contracts, a durable store, optimistic revisions, claim generations and leases, dependency-aware transitions, completion policy, and Session/Plan/Todo/resource/endpoint links; the `board` tool operates shared state through authenticated local IPC.
+- **Gateway workspace services**: catalog, contracts, policy, runtime, CLI, and board/workspace/job/file/session/teammate services add workspace discovery, logs, file transfer, teammate starts, and lifecycle boundaries.
+- **Durable Todo handoffs**: create/update/advance persist up to three ordered next steps and task-relative file loading values (`required`, `conditional`, `skip`, `unknown`), projected through schemas, serialization, root/child guidance, and rendering.
+- **Deterministic New Context recovery**: recovery capsules select the relevant actor-, Goal-, and approved-Plan-scoped handoff, bound the payload, and emit checkpoint and file-loading guidance.
+- **Plan/Act model restoration**: Plan entry records the planning model, confirmation displays the transition, and Execute/Exit deterministically restore the prior Act model.
+- **Teammate 2.6.1**: shell-free, provenance-bearing Pi launcher resolution handles explicit overrides, native PATH entries, verified Windows shims and host package bins, plus a compatibility fallback; spawn/child-error/close events carry bounded stderr, exit code, signal, phase, and launcher source.
+- **Shared foreground detach**: Teammate and `bash_bg run` use the new public foreground-detach coordinator to share one session-scoped Alt+B listener; nested calls detach outermost-first while the process continues under background job lifecycle management.
+- **Compaction IPC resilience**: disconnected teammate IPC no longer receives telemetry, and EPIPE/channel-closed errors converge as known transport termination.
+
+Upgrade: `pi install npm:pi-maestro-flow@0.29.0`
+
+## v0.28.0 (2026-09-06)
+
+> This release ships Flow 0.28.0, Teammate 2.6.0, and Cockpit 0.23.0; Backend-Core 0.1.2 → 0.1.3 and Backends 0.1.2 → 0.1.3; Settings-Core 0.2.1 is unchanged; the exact engine pin stays at `maestro-flow@0.5.84` (upstream 0.5.85/0.5.86 contain only knowledge-CLI and release-machine fixes; this release explicitly accepts the lag). 26 commits, 280 files / +35,564 / −3,282 (excluding release metadata).
+
+- **Flow + Teammate SSH remote channels**: an SSH host-reference provider can declare the `openTeammateRemoteChannel` capability to open a dedicated channel for teammate RPC; the Flow `ssh-manager` gains an admission broker (2 per host / 8 global caps, abort- and shutdown-safe), and `sshHostReferenceIssue` compatibility moves into the broker. `SshHostReferenceIssue` gains `unsupported-managed-key` / `unsupported-jump-host` / `untrusted-host`.
+- **Smart model selection**: a global Teammate Smart Mode (off/economy/balanced/sota) persisted in the model-routing v3 store, a routing-tab Ctrl+S toggle, and a reversible marked block injected into the root agent system prompt; Flow adds a `model_intelligence` view (OpenRouter five-dimension benchmark ranks + 24h file cache) and a `taskType` parameter on `model_availability` — ranks are advisory and never override availability.
+- **Receipt-bound wake protocol v1**: auto-compaction wakes are fenced by capability envelopes, wakeId binding, absolute deadlines, and supersede/expiry detection; the Flow relay broadcasts v1 capabilities, the teammate consumer implements the receipt state machine (prepared→queued→consumed→turn-started + cancel/fail) with pre-settlement IPC drain; failure decisions add `settlement-authority-insufficient` / `model-selection-unsupported`.
+- **Plan New Context continuation**: Plan confirmation executes the deterministic reset via `scheduleNewContext`, with `continueAfterReset` resuming execution messages after the checkpoint commits and `onCancelled` clearing stale handoffs; the carry-forward budget rises to 20KB (`NEW_CONTEXT_MAX_PLAN_HANDOFF_BYTES`).
+- **Gateway resident service**: an idempotent `service ensure` action and a Windows Startup resident backend (Startup-folder shortcut, explicitly not a Windows Service) with manifest validation, schtasks creation-termination tracking, and absence-observation clock guard; private-state lock hardening (TOCTOU narrowing, reclaim-marker symlink/replace detection, heartbeat partial-write loop); a packaged `pi-maestro-gateway` CLI and public `gateway/v1` export.
+- **Cockpit 0.23.0**: new target routing / integration widgets and compact-form styling for compaction summaries.
+- **Committed earlier in the window**: gateway local runtime and SSH orchestration, ssh pairing store / resident service / pi-config sync, session-history recovery unification, the process-wide `/advisor` broker, durable completion publication, browser lifecycle hardening, computer-use pointer feedback, hidden Windows child consoles, and serialized Plan handoff submission.
+
+Upgrade: `pi install npm:pi-maestro-flow@0.28.0`
+
+## v0.27.0 (2026-09-03)
+
+> This release ships Flow 0.27.0, Teammate 2.5.0, and Cockpit 0.22.0; Settings-Core 0.2.1, Backend-Core 0.1.2, and Backends 0.1.2 are unchanged; exact engine pin `maestro-flow@0.5.83` → `0.5.84`. 42 implementation and documentation files / +1,003 / −134 (excluding release metadata).
+
+- **Flow New Context defaults on**: `compaction.newContext.enabled` now defaults to enabled. Deterministic resets remain settlement-bound and preserve the bounded recovery capsule; context pressure recommends a reset after completed Todos or prioritizes the next safe reset boundary.
+- **Flow Session History**: the always-available, host-authorized, read-only `session_history` tool performs bounded session listing, literal search, and exact-turn reads across current, workspace, and teammate scopes. It exposes only visible active-chain messages, keeps tool results opt-in, and never reveals transcript paths, hidden rows, thinking, or tool-call arguments.
+- **Flow Session Resources, Plans, and Workflow mirrors**: `resource` reads exact `session://` entries discovered by either `compact_history` or `session_history`. Plan contracts now require an end-of-execution knowledge assessment: stage only qualifying non-obvious lessons or explicitly report zero candidates without fabrication. Same-generation Todo mirror reconciliation preserves local timing metadata and skill activation.
+- **Teammate 2.5.0**: cancelled explicit resets clear the parent wait and timer without a false recovery failure; the planner gains a Knowledge Outcome section with an explicit zero-candidate contract.
+- **Cockpit 0.22.0**: unset settings now show their inherited effective value, with the Flow New Context toggle covered through rendering, editing, and persistence. A local V2 read-model adapter keeps bare Cockpit loadable through the V1 fallback when its optional Teammate peer is absent.
+- **Engine sync**: Flow exact-pins the latest `maestro-flow@0.5.84`.
+
+Upgrade: `pi install npm:pi-maestro-flow@0.27.0`
+
+## v0.26.0 (2026-09-02)
+
+> This release ships Flow 0.26.0, Teammate 2.4.0, and Cockpit 0.21.0; Settings-Core 0.2.1, Backend-Core 0.1.2, and Backends 0.1.2 are unchanged; exact engine pin `maestro-flow@0.5.83`. 51 files / +2,747 −538 (excluding this release metadata).
+
+- **Flow explicit New-Context mode**: a new `compaction.newContext.enabled` switch keeps `new_context` and `compact_history` out of a fresh model tool registry while disabled (the default); once enabled, both register at Session start or before the next Agent turn. `new_context` performs a deterministic, no-model-summary same-session reset and hands the next stage a Todo/Goal/Plan Recovery Capsule v2 including validated `resourceUris`.
+- **Flow Compact History recovery**: `compact_history` is current-session-only and host-authorized, exposing `timeline`, `search`, `read_turn`, and `read_checkpoint` actions plus exact `session://` entry resources; recovery capsules are parsed into Checkpoint ID / Previous Checkpoint so a reset boundary stays recoverable.
+- **Flow context-pressure guidance**: compaction scheduling projects estimated tokens, window headroom, hard-threshold margin, and soft-band push/prune budgets into Todo output, with a `[context-pressure-advisory]` handoff marker when `advance transition=new_context` is advised; failed handoffs are marked `[new-context-transition-failed]` instead of failing silently.
+- **Flow Todo handoff & duration charts**: terminal Todo handoffs can render the Todo duration bar chart (`todoDurationChart`) end to end from Cockpit events to rendering.
+- **Teammate 2.4.0**: new `SessionHistory.compactions()` bounded, versioned checkpoint query API; workspace-peer stale-lock fix (`acquiredAt` hard bound plus process-liveness check) so PID reuse can no longer cause permanent lockouts.
+- **Cockpit 0.21.0**: viewport-stability rendering rework with expanded regression coverage; public v1 events surface the `todoDurationChart` flag.
+
+Upgrade: `pi install npm:pi-maestro-flow@0.26.0`
+
+## v0.25.0 (2026-09-01)
+
+> This release ships Flow 0.25.0, Teammate 2.3.0, Cockpit 0.20.0, Backend-Core 0.1.2, and Backends 0.1.2; Settings-Core 0.2.1 is unchanged; exact engine pin `maestro-flow` 0.5.82 → 0.5.83. 52 implementation commits / 358 files / +59,108 −17,907 (excluding this release metadata).
+
+- **Flow SSH and connectivity**: add encrypted `/ssh` host references and configuration, improve DSH remote SSH launch, add authenticated browser-extension pairing on an explicit channel, and connect flow-schedule, data-manager, and session Artifacts with ownership metadata.
+- **Flow orchestration boundaries**: add atomic Todo batch mutations, task timing, and result cards; harden compaction, tool-result spill, provider/usage history, and browser tooling. Goal verification now allows bounded 10-minute verifiers and 5-minute acceptance commands, while canonical Workflow identity drift and terminal state fail closed; Plan approval no longer forces Goal creation.
+- **Flow context continuity**: add bounded `session_history` and exact `session://` entry resources; explicit `new_context` resets are opt-in and carry deterministic Todo/Goal/Plan recovery capsules with validated resource references.
+- **Flow Todo durability**: Todo tasks retain validated `resourceUris`, while agent output eviction preserves records referenced by durable completion manifests and aliases.
+- **Teammate 2.3.0**: add agent/runtime provenance, Monitor window lifecycle and remote-window protocols, and a workspace-peer observation rewrite; harden SSH/remote workers, ACP configuration, completion-outbox GC, and cross-window delivery ordering and crash consistency.
+- **Teammate model routing and settlement**: saved Profiles can be listed, resolved, and activated by stable ID or name, with `/teammate-model` opening the Profiles tab; structured-output failures preserve provider causes alongside the applicable settlement diagnostic. Managed SSH host references preserve the OpenSSH default port without materializing an inline override; runtime-broker mailbox recovery exposes awaitable client prewarm for deterministic startup ordering.
+- **Cockpit 0.20.0**: add window autocomplete, session/window owner identity, structured tool-call/result cards, Todo task cards and duration charts; stabilize the regular main-screen viewport and working row, and show only relevant shortcut hints while Todo is collapsed.
+- **Backend contracts**: expose the SSH host contract from Backend-Core and improve DSH SSH launch and remote event handling in Backends, while preserving the OpenSSH default port for managed SSH hosts.
+
+Upgrade: `pi install npm:pi-maestro-flow@0.25.0`
+
+
+
+> This release ships Flow 0.24.0, Teammate 2.2.0, and Cockpit 0.19.0. Settings-Core 0.2.1, Backend-Core 0.1.1, Backends 0.1.1, and the `maestro-flow@^0.5.82` engine range remain unchanged.
+
+- **Flow process lifecycle**: Maestro CLI, self-evolve stages, and SmartSearch share fail-closed process-tree reclamation; CLI runners accept `AbortSignal`, FFF initialization follows session cancellation, and SmartSearch enforces a host wall-clock deadline.
+- **Flow Plan and providers**: approved Plan decomposition/compaction handoffs preserve Goal continuation; `/api-manager` and the settings shell keep managed provider registries synchronized, including explicit-empty lists and legacy fallback.
+- **Teammate messaging**: `steer` now uses Pi's queued non-interrupting turn-boundary delivery; explicit `interrupt` performs abort + prompt and safely degrades to `follow_up` when interruption cannot be confirmed.
+- **Teammate durability and coordination**: adds the `pi-teammate-outbox` CLI and lock-race coverage for remnant cleanup; teammate-send can address workspace-peer agents and dispatch accepts a `steeringMode` override.
+- **Teammate resources and terminal state**: terminal results publish before completion callbacks; streaming progress is bounded; sleeping-runtime defaults are smaller and environment-configurable; corrupt outbox GC indexes self-heal.
+- **Cockpit responsiveness**: `/usage` gains manual refresh and a polling toggle; Todo state-change events project immediately; input-history saves are crash-consistent with transient retry; ambient writes are deduplicated on a 500ms animation cadence.
+- **MCPX**: quick tunnels now use HTTP/2.
+
+Upgrade: `pi install npm:pi-maestro-flow@0.24.0`
+
+## v0.23.0 (2026-08-27)
+
+> This release ships Flow 0.23.0, Teammate 2.1.0, Cockpit 0.18.0, Settings-Core 0.2.1, Backend-Core 0.1.1, and Backends 0.1.1; engine pin `maestro-flow` 0.5.79 → 0.5.82 (caret). 121 commits / 789 files / +135,044 −12,784.
+
+- **Teammate runtime identity & runtime-broker v3**: workspace identity is centralized in `getRuntimeWorkspaceIdentity` (canonical path + stable `workspaceId` + legacy id list), shared by flow-schedule, completion delivery, workspace peers and mailbox, still matching pre-realpath legacy ids. The runtime-broker protocol bumps to schema v3 with a `broker.probe` handshake, paginated `stream.events.page` (stable `throughRevision` upper bound to bound replay snapshots), and a readiness challenge. completion-outbox / mailbox file stores gain crash-consistent replace ordering and GC; workspace peers add an immutable per-session owner claim with lock-protected acquire and stale takeover.
+- **Fork / wait-cycle / todo-context public contracts**: add `fork-snapshot` (`context: "fork"` children start from an ancestor-chain snapshot), `wait-cycle` self-wait deadlock detection (observe `wait` rejects a barrier that would require a cyclic target), and a versioned `todo-context` public API (`./v1/todo-context` export) so forked/spawned teammates receive compact Todo state directly in their prompt with no extra IPC.
+- **completion-manifest extraction + compaction state relay**: extract the completion-intent manifest into a standalone `completion-manifest` module (version, dir, byte caps, canonical-name resolver, ordered replace, summary truncation) shared by the durability provider and agent output store; the manifest is persisted with revision fencing and replayed, invalid transactions are quarantined. Add `teammate-compaction-relay`: detects fork-context child startup and publishes compaction phase events (pending/continuation/completed/failed) over the Pi child IPC, so the parent Cockpit tracks mid-turn auto-compaction recovery without polling.
+- **plan-decompose tool**: add `plan-decompose` — given the approved Plan handoff key it returns a self-contained decomposition prompt that the main flow turns into one complete, topologically ordered Todo batch (the simplified counterpart of Maestro's decomposition.goals). Plan execution guidance now routes complex approved work through plan-decompose before creating Todos. Plan confirmation is simplified: it no longer carries the full refine output and R-toggle preview, only a refine-attached metadata flag plus Apply/Discard actions. Plan review threads the notify user-attention handler so blocking prompts fire desktop alerts.
+- **Desktop notify + user-attention prompts**: `/notify` now prefers native desktop notifications (`desktop-notifier`, falling back to `ctx.ui.notify` toast) and adds an `onInput` category fired when Pi is blocked waiting for a user decision. A shared `user-attention` handler wires permission prompts and the ask tool to the same path. `/notify` switches are now `on|off|error|complete|input|status`.
+- **Browser bridge (explicit limited channel)**: add an optional token-authenticated Chrome MV3 extension channel. It is selected only with `app.channel:"extension"`; disconnects and unsupported APIs fail closed with no automatic takeover or fallback. The first adapter supports URL/title, goto/evaluate, raw CDP/batch, cookies, tabs, and CDP screenshots rather than full Puppeteer parity. `browser status` reports live server/authentication/tab and named-entry metadata, while `/install` checks only a historical verified marker plus valid configuration. The extension and setup guide ship under `optional/`.
+- **flow-schedule workspace identity + Todo mutation gating**: the flow-schedule actor runtime resolves identity via `getRuntimeWorkspaceIdentity` and accepts `todoMutationSupported`, so the tool gates Todo mutations on managed-worker windows.
+- **Cockpit session-projection fences + CLI agent badge + usage bars**: agents-store and endpoint-store carry a `SessionProjectionIdentity` (workspaceId/sessionId/sourceId/generation), fencing rows and endpoints to the live root session and rejecting stale registry generations on connect. External CLI backends (`cli/*` model prefix) render a dedicated badge, and the stall timeout is owned locally (30s) instead of importing the broker constant. A usage module (`usage/core.ts` + `extension.ts`) polls provider quota/balance/spend and renders bars on a dedicated footer line, configured via Cockpit config (`usage.enabled/footer/pollIntervalMs/barWidth/commandKey`) and the settings provider.
+- **observe lastResult unconditional rendering**: observe output now renders `lastResult` unconditionally — a one-line flattened excerpt without verbose and the full multiline block under verbose — so a polling observer can tell "finished what it was asked" from "not started yet" without requesting detail. Paired with a window-side `mainLastSettle` single-slot projection that keeps the most recent `agent_settled` result across turns.
 - **Teammate runtime core upgrade — model-registry model registration**: replaces the backend-registry v2 mode with canonical model-registration ids + deployment topology + a four-gate pipeline (registered/resolvable/sessionAvailable/healthy); DSH deployments use an adapter-model selector; remote routing is available only in the current root Monitor session with a deterministic `unavailableReason`; a shared model health coordinator and circuit-breaker policy (`model-circuit-breaker`); `model-routing` wires in registration-id resolution and circuit-strategy sync; `registry-host` reads the model-registry mode and projects pair publications with three-state mode switching. New `pi-teammate-models` CLI (list/edit/add) and connection TUI wizards (`connection-forms` / `connection-wizards` reuse cli-edit/cli-add), with `model-mapping-overlay` / `remote-config-pane` / `locale-catalog-model` adaptations.
 - **completion-durability delivery (teammate output no longer lost on interrupt/compaction)**: `completion-outbox` (coordinator/file-store/registry/types) persists an outbox + redelivery; `public/v1/completion-durability` registry symbols and provider contract; `runs/execution` + `extension/index` + `extension/teammate-proxy` bind the sub-session, replay `receiveMessageEnd`, and seed `reply_to`/`correlationId` delivery; flow-side `FlowCompletionDurabilityProvider` + `agent-output-capture`/`store` metadata. Multiple follow-up review fixes (crash consistency, backward compatibility + pin semantics, WAL recovery and caller notification, aggregated import paths).
 - **briefing assembly**: `runs/briefing.assembleTaskPrompt` lazily inlines `agent://` / `file:` references into subtask prompts; `execution` assembles uniformly before using `params.task`.

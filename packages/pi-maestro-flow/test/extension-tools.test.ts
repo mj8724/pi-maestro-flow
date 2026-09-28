@@ -19,15 +19,18 @@ import registerMaestroExtension, {
   shouldActivateWorkflowSession,
   shouldAttachWorkflowSession,
   shouldRestoreWorkflowGoal,
+  settleFailedCompaction,
   todoActorFromTeammateStarted,
+  workflowArtifactKnowledgeSessionId,
   workflowSnapshotForAttachedSession,
 } from "../src/extension/index.ts";
 import type { WorkflowSnapshot } from "../src/session/types.ts";
 import { shutdownIntelligenceTools } from "../src/tools/intelligence.ts";
 import { readAgentOutput } from "../src/teammate/agent-output-store.ts";
 import { isRunControlReadAction } from "../src/tools/run-control.ts";
+import { setTodoDurationChartEnabled } from "../src/todo-chart-state.ts";
 import { PLAN_TOGGLE_KEY } from "../src/tools/plan.ts";
-import { NATIVE_FALLBACK_COMPACTION_MARKER } from "../src/compaction/compaction-arbiter.ts";
+import { CompactionArbiter, NATIVE_FALLBACK_COMPACTION_MARKER } from "../src/compaction/compaction-arbiter.ts";
 import {
   MAESTRO_GLOBAL_SHORTCUTS,
   auditShortcutConflicts,
@@ -67,6 +70,17 @@ function createChineseHarness(entries: ChineseEntry[], cwd: string, homeDir: str
   } as unknown as ExtensionContext;
   const mode = registerChineseResponseMode(api, { homeDir });
   return { commands, sessionStartHandlers, beforeAgentStartHandlers, notifications, ctx, mode };
+}
+
+function registerRootMaestroExtension(api: ExtensionAPI): void {
+  const previous = process.env.PI_TEAMMATE_CHILD;
+  delete process.env.PI_TEAMMATE_CHILD;
+  try {
+    registerMaestroExtension(api);
+  } finally {
+    if (previous === undefined) delete process.env.PI_TEAMMATE_CHILD;
+    else process.env.PI_TEAMMATE_CHILD = previous;
+  }
 }
 
 test("Chinese response mode restores, persists, and appends its prompt once", async () => {
@@ -159,7 +173,7 @@ test("workspace extension path loads before runtime actions are bound", () => {
   assert.equal(result.status, 0, result.stderr || result.stdout);
 });
 
-test("Workflow Goal restore requires a workflow-owned Goal matching the canonical Session", () => {
+test("Workflow Goal restore reconciles any workflow-owned Goal against valid canonical authority", () => {
   const snapshot = workflowAttachSnapshot();
   const owned = { workflowSessionId: "session-1" };
   assert.equal(shouldRestoreWorkflowGoal("startup", undefined, snapshot), false);
@@ -169,7 +183,17 @@ test("Workflow Goal restore requires a workflow-owned Goal matching the canonica
   assert.equal(shouldRestoreWorkflowGoal("startup", owned, snapshot), true);
   assert.equal(shouldRestoreWorkflowGoal("reload", owned, snapshot), true);
   assert.equal(shouldRestoreWorkflowGoal("resume", owned, snapshot), true);
-  assert.equal(shouldRestoreWorkflowGoal("resume", { workflowSessionId: "session-other" }, snapshot), false);
+  assert.equal(
+    shouldRestoreWorkflowGoal("resume", { workflowSessionId: "session-other" }, snapshot),
+    true,
+    "a stale workflow-owned Goal must enter reconciliation so the canonical Session can replace it",
+  );
+  const inconsistent = structuredClone(snapshot);
+  inconsistent.canonicalClaim = { activeSessionId: "session-other", status: "valid" };
+  assert.equal(shouldRestoreWorkflowGoal("resume", owned, inconsistent), false);
+  const invalid = structuredClone(snapshot);
+  invalid.canonicalClaim = { activeSessionId: "session-1", status: "invalid", error: "broken" };
+  assert.equal(shouldRestoreWorkflowGoal("resume", owned, invalid), false);
   assert.equal(shouldRestoreWorkflowGoal("new", owned, snapshot), false);
   assert.equal(shouldRestoreWorkflowGoal("fork", owned, snapshot), false);
 });
@@ -189,6 +213,14 @@ test("statusline snapshot is filtered to the Workflow Session the Pi session lea
   assert.equal(workflowSnapshotForAttachedSession(snapshot, undefined), undefined);
   assert.equal(workflowSnapshotForAttachedSession(undefined, "session-1"), undefined);
   assert.equal(workflowSnapshotForAttachedSession({ ...snapshot, session: undefined }, "session-1"), undefined);
+});
+
+test("Artifact Knowledge resolves only from the Workflow Session attached to this Pi session", () => {
+  const snapshot = workflowAttachSnapshot();
+  assert.equal(workflowArtifactKnowledgeSessionId(snapshot, true, "session-1"), "session-1");
+  assert.equal(workflowArtifactKnowledgeSessionId(snapshot, false, "session-1"), undefined);
+  assert.equal(workflowArtifactKnowledgeSessionId(snapshot, true, "session-other"), undefined);
+  assert.equal(workflowArtifactKnowledgeSessionId(snapshot, true, undefined), undefined);
 });
 
 test("teammate started events expose a Todo actor before the teammate calls Todo", () => {
@@ -363,7 +395,29 @@ test("shortcut command menu fixes, re-audits, and restores without touching othe
   assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), { "app.model.select": "alt+shift+p" });
 });
 
-test("extension registers LSP, browser, and BM25 discovery", async () => {
+test("session_compact_failed settles only the extension compaction that owns the active lease", () => {
+  const arbiter = new CompactionArbiter();
+  arbiter.observeStart();
+  assert.equal(
+    settleFailedCompaction(arbiter, { aborted: true, fromExtension: false }),
+    false,
+    "a denied hook emits a host cancellation event but must preserve the existing owner",
+  );
+  assert.equal(arbiter.currentOwner(), "native");
+  assert.equal(settleFailedCompaction(arbiter, { aborted: false, fromExtension: true }), true);
+  assert.equal(arbiter.currentOwner(), undefined);
+  assert.equal(
+    settleFailedCompaction(arbiter, { aborted: true, fromExtension: true }),
+    false,
+    "duplicate failure events are idempotent",
+  );
+
+  arbiter.observeStart();
+  assert.equal(settleFailedCompaction(arbiter, { aborted: true, fromExtension: true }), true);
+  assert.equal(arbiter.currentOwner(), undefined);
+});
+
+test("extension registers Board, LSP, browser, BM25 discovery, and the Gateway command", async () => {
   const tools: ToolDefinition[] = [];
   const active: string[] = [];
   const commands: string[] = [];
@@ -396,7 +450,8 @@ test("extension registers LSP, browser, and BM25 discovery", async () => {
     },
   });
 
-  registerMaestroExtension(api);
+  registerRootMaestroExtension(api);
+  assert.equal(handlers.get("session_compact_failed")?.length, 1, "root compaction failures release lifecycle state");
   assert.equal(getTeammateChildToolBroker("todo"), undefined, "Todo authority must not outlive a root session");
   assert.equal(getTeammatePermissionBroker(), undefined, "permission authority must not outlive a root session");
   assert.equal(
@@ -405,15 +460,20 @@ test("extension registers LSP, browser, and BM25 discovery", async () => {
     "child extension inheritance must be session-owned",
   );
   const names = tools.map((tool) => tool.name);
+  assert.ok(names.includes("board"));
   assert.ok(names.includes("lsp"));
   assert.ok(names.includes("browser"));
   assert.ok(names.includes("computer_use"));
   assert.ok(names.includes("search_tool_bm25"));
+  assert.equal(names.filter((name) => name === "board").length, 1);
   assert.equal(names.filter((name) => name === "lsp").length, 1);
   assert.equal(names.filter((name) => name === "browser").length, 1);
   assert.equal(names.filter((name) => name === "computer_use").length, 1);
   assert.equal(names.filter((name) => name === "search_tool_bm25").length, 1);
   assert.ok(names.includes("run-control"));
+  assert.ok(names.includes("session_history"), "unified session history remains available independently of new-context compaction");
+  assert.equal(names.includes("compact_history"), false, "the legacy compact history tool name stays hidden");
+  assert.equal(names.includes("new_context"), false, "the lazy new-context tool must not register before the first enabled sync");
   assert.equal(names.includes("swarm_runtime"), false);
   assert.ok(commands.includes("maestro-session"));
   assert.ok(commands.includes("maestro-todo"));
@@ -424,6 +484,9 @@ test("extension registers LSP, browser, and BM25 discovery", async () => {
   assert.ok(commands.includes("maestro-skills"));
   assert.ok(commands.includes("maestro-keybindings"));
   assert.ok(commands.includes("export-session-info"));
+  assert.ok(commands.includes("gateway"));
+  assert.ok(commands.includes("new_context_without_llm"));
+  assert.equal(commands.includes("mcpx"), false);
   assert.equal(commands.includes("swarm"), false);
   assert.ok(renderers.includes("run-event"));
   assert.ok(renderers.includes("maestro-session-info"));
@@ -471,6 +534,7 @@ test("extension registers LSP, browser, and BM25 discovery", async () => {
   assert.ok(maestroProperties?.concurrency, "maestro explore schema should expose a concurrency bound");
 
   const askTool = tools.find((tool) => tool.name === "ask-user-question");
+  assert.equal(askTool?.executionMode, "sequential");
   assert.ok(askTool?.renderResult);
   const renderAskResult = askTool.renderResult as unknown as (
     result: unknown,
@@ -556,8 +620,33 @@ test("extension registers LSP, browser, and BM25 discovery", async () => {
   // guards against renderers that throw. Returning a non-Component therefore
   // escapes as an uncaughtException and kills the TUI.
   const todoTool = tools.find((tool) => tool.name === "todo");
-  assert.match(todoTool?.description ?? "", /blockedBy integer N means the earlier array item tasks\[N\]/);
-  assert.match(todoTool?.description ?? "", /blockedBy: \[0\]/);
+  assert.match(todoTool?.description ?? "", /progressive reads/);
+  assert.match(todoTool?.description ?? "", /Batch blockedBy uses earlier 0-based array indexes/);
+  assert.match(todoTool?.description ?? "", /single-task dependencies use task IDs/);
+  assert.match(todoTool?.description ?? "", /without an active task, omit completion fields/);
+  assert.match(todoTool?.description ?? "", /update: use id or atomic updates\[\]/);
+  assert.match(todoTool?.description ?? "", /delete: id or atomic ids\[\]/);
+  const todoParametersJson = JSON.stringify(todoTool?.parameters);
+  assert.match(todoParametersJson, /advance/);
+  assert.match(todoParametersJson, /"ids"/);
+  assert.match(todoParametersJson, /"updates"/);
+  assert.match(todoParametersJson, /required=needed for the next action/);
+  assert.match(todoParametersJson, /conditional=load only when 'when' applies/);
+  assert.match(todoParametersJson, /skip=no incremental value by default/);
+  assert.match(todoParametersJson, /unknown=relevance is not established/);
+  const todoGuidelines = todoTool?.promptGuidelines?.join("\n") ?? "";
+  assert.match(todoGuidelines, /live execution state machine/);
+  assert.match(todoGuidelines, /before any tool call or work belonging to another Todo/);
+  assert.match(todoGuidelines, /never batch-complete/);
+  assert.match(todoGuidelines, /Only provide handoff\.nextSteps when an authorized later phase exists/);
+  assert.match(todoGuidelines, /for final or blocked work, explicitly clear stale nextSteps/);
+  assert.match(todoGuidelines, /actor-scoped/);
+  assert.match(todoGuidelines, /\[context-pressure-advisory\]/);
+  assert.match(todoGuidelines, /task activated in that same result/);
+  assert.match(todoGuidelines, /standalone new_context tool/);
+  assert.match(todoGuidelines, /cannot change the completed advance retroactively/);
+  assert.match(todoGuidelines, /critical makes it a priority before beginning the next Todo/);
+  assert.match(todoGuidelines, /never infer a pressure reminder without a Todo completion checkpoint/);
   const todoSchema = todoTool?.parameters as {
     properties?: {
       tasks?: {
@@ -573,7 +662,13 @@ test("extension registers LSP, browser, and BM25 discovery", async () => {
   );
   assert.equal(todoSchema?.properties?.tasks?.items?.properties?.blockedBy?.items?.type, "integer");
   assert.equal(todoSchema?.properties?.tasks?.items?.properties?.blockedBy?.items?.minimum, 0);
+  assert.ok(todoTool?.renderCall);
   assert.ok(todoTool?.renderResult);
+  const renderTodoCall = todoTool.renderCall as unknown as (
+    args: Record<string, unknown>,
+    theme: { fg(name: string, text: string): string; bold(text: string): string },
+    context: { isPartial: boolean },
+  ) => { render(width: number): string[] };
   const renderTodoResult = todoTool.renderResult as unknown as (
     result: unknown,
     options: { expanded: boolean; isPartial: boolean },
@@ -581,17 +676,207 @@ test("extension registers LSP, browser, and BM25 discovery", async () => {
     context: { args: Record<string, unknown> },
   ) => { render(width: number): string[] };
   const todoTheme = { fg: (_name: string, text: string) => text, bold: (text: string) => text };
-  const todoTasks = Array.from({ length: 9 }, (_, index) => ({ id: `t${index}`, status: "pending" }));
+  const todoCallLines = renderTodoCall(
+    { action: "create", subject: "hidden\tTodo\u001b[31m\nsubject" },
+    todoTheme,
+    { isPartial: true },
+  ).render(80);
+  assert.match(todoCallLines.join(""), /todo/);
+  assert.doesNotMatch(todoCallLines.join(""), /create|hidden|subject|[\r\n\t\x1b]/, "Working renderer exposes only the tool name");
+
+  const todoTasks = Array.from({ length: 15 }, (_, index) => ({
+    id: `t${index}`,
+    subject: index === 8 ? "Task 9\t\u001b[31m\nowned\r" : `Task ${index + 1}`,
+    status: index === 8 ? "in_progress" : "pending",
+  }));
   const todoListComponent = renderTodoResult({
-    content: [{ type: "text", text: todoTasks.map((_, index) => `- [ ] Task ${index + 1}`).join("\n") }],
-    details: { action: "list", tasks: todoTasks },
+    content: [{ type: "text", text: todoTasks.map((task) => `- ${task.subject}`).join("\n") }],
+    details: { action: "list", tasks: todoTasks, displayTaskIds: todoTasks.map((task) => task.id) },
   }, { expanded: false, isPartial: false }, todoTheme, { args: { action: "list" } });
   assert.equal(typeof todoListComponent.render, "function", "todo list result must be a TUI Component");
   const todoListLines = todoListComponent.render(80).map((line) => line.trimEnd());
-  assert.deepEqual(todoListLines, ["  ✓ todo list · 9 tasks (9 open)"]);
+  assert.equal(todoListLines.length, 12, "card + earlier marker + 8-task window + later marker");
+  assert.equal(visibleWidth(todoListLines[0]), 79, "Todo card leaves the terminal autowrap column unused");
+  assert.match(todoListLines.join("\n"), /↑ 4 earlier tasks/);
+  assert.match(todoListLines.join("\n"), /↓ 3 later tasks/);
+  assert.match(todoListLines.join("\n"), /▶ in progress\s+#t8\s+Task 9\s+\[31m owned/);
+  assert.doesNotMatch(todoListLines.join(""), /[\r\n\x1b]/, "Todo rendering strips C0 controls at the card boundary");
   for (let width = 1; width <= 120; width++) {
     for (const line of todoListComponent.render(width)) assert.ok(visibleWidth(line) <= width, `width ${width}: ${line}`);
   }
+
+  const filteredComponent = renderTodoResult({
+    content: [{ type: "text", text: "▶ #t8 Task 9" }],
+    details: { action: "list", tasks: todoTasks, displayTaskIds: ["t8"] },
+  }, { expanded: false, isPartial: false }, todoTheme, { args: { action: "list", filter: { status: "in_progress" } } });
+  const filteredLines = filteredComponent.render(100).join("\n");
+  assert.match(filteredLines, /1 task.*1 in progress/);
+  assert.match(filteredLines, /#t8/);
+  assert.doesNotMatch(filteredLines, /#t(?:7|9)\b/, "filtered list renders only action-scoped task IDs");
+
+  const emptyFilterComponent = renderTodoResult({
+    content: [{ type: "text", text: "No tasks found." }],
+    details: { action: "list", tasks: todoTasks, displayTaskIds: [] },
+  }, { expanded: false, isPartial: false }, todoTheme, { args: { action: "list", filter: { status: "completed" } } });
+  const emptyFilterLines = emptyFilterComponent.render(100).join("\n");
+  assert.match(emptyFilterLines, /No tasks found\./);
+  assert.doesNotMatch(emptyFilterLines, /#t\d+/, "zero-match filter never falls back to the global snapshot");
+
+  const completedHistory = Array.from({ length: 3 }, (_, index) => ({
+    id: `old${index}`,
+    subject: `Completed ${index + 1}`,
+    status: "completed",
+  }));
+  const createComponent = renderTodoResult({
+    content: [{ type: "text", text: "Created 15 tasks." }],
+    details: {
+      action: "create",
+      tasks: [...completedHistory, ...todoTasks],
+      displayTaskIds: todoTasks.map((task) => task.id),
+    },
+  }, { expanded: false, isPartial: false }, todoTheme, { args: { action: "create", tasks: todoTasks } });
+  const createLines = createComponent.render(100);
+  assert.equal(createLines.length, 19, "create renders all 15 new tasks plus two recent completed tasks");
+  assert.match(createLines[0], /15 created.*2 recent done/);
+  assert.doesNotMatch(createLines.join("\n"), /earlier tasks|later tasks/);
+  assert.match(createLines.join("\n"), /Task 1/);
+  assert.match(createLines.join("\n"), /Task 15/);
+  assert.match(createLines.join("\n"), /#old1.*Completed 2/);
+  assert.match(createLines.join("\n"), /#old2.*Completed 3/);
+  assert.doesNotMatch(createLines.join("\n"), /#old0\b/, "create limits completed context to the two most recent tasks");
+
+  const createBacklogTasks = todoTasks.map((task, index) => ({
+    ...task,
+    status: index === 10 || index === 11 ? "completed" : task.status,
+  }));
+  const createOverBacklog = renderTodoResult({
+    content: [{ type: "text", text: "Created 2 tasks." }],
+    details: { action: "create", tasks: createBacklogTasks, displayTaskIds: ["t13", "t14"] },
+  }, { expanded: false, isPartial: false }, todoTheme, { args: { action: "create", tasks: [{}, {}] } });
+  const backlogCreateLines = createOverBacklog.render(100);
+  assert.equal(backlogCreateLines.length, 6, "create shows new tasks and only two recent completed backlog tasks");
+  assert.match(backlogCreateLines[0], /2 created.*2 recent done/);
+  assert.match(backlogCreateLines.join("\n"), /#t(?:10|11|13|14)\b/);
+  assert.doesNotMatch(backlogCreateLines.join("\n"), /#t12\b/, "pending backlog remains hidden");
+
+  const initialAdvanceTasks = todoTasks.map((task, index) => ({
+    ...task,
+    status: index === 0 ? "in_progress" : index === 14 ? "deleted" : "pending",
+  }));
+  const initialAdvanceLines = renderTodoResult({
+    content: [{ type: "text", text: "Activated #t0." }],
+    details: { action: "advance", tasks: initialAdvanceTasks },
+  }, { expanded: false, isPartial: false }, todoTheme, { args: { action: "advance" } }).render(100);
+  assert.equal(initialAdvanceLines.filter((line) => /#t\d+/.test(line)).length, 8);
+  assert.match(initialAdvanceLines.join("\n"), /#t0.*Task 1/);
+  assert.doesNotMatch(initialAdvanceLines.join("\n"), /✓ completed/);
+  assert.match(initialAdvanceLines.join("\n"), /↓ 6 later tasks/);
+
+  const advanceTasks = todoTasks.map((task, index) => ({
+    ...task,
+    status: index < 5 ? "completed" : index === 5 ? "in_progress" : index === 14 ? "deleted" : "pending",
+    assignee: index === 5
+      ? { kind: "teammate", id: "builder-correlation", label: "builder" }
+      : { kind: "root", id: "root", label: "root" },
+    summary: index === 4 ? "Finished task five" : undefined,
+    durationMs: index === 4 ? 65_000 : undefined,
+  }));
+  const advanceComponent = renderTodoResult({
+    content: [{ type: "text", text: "Completed #t4. Activated #t5." }],
+    details: { action: "advance", tasks: advanceTasks },
+  }, { expanded: false, isPartial: false }, todoTheme, { args: { action: "advance", id: "t4" } });
+  const advanceLines = advanceComponent.render(100);
+  assert.match(advanceLines[0], /9 remaining.*5 done/);
+  assert.match(advanceLines.join("\n"), /▶ in progress\s+#t5\s+Task 6\s+@builder/);
+  assert.match(advanceLines.join("\n"), /✓ completed\s+#t3\s+Task 4/);
+  assert.match(advanceLines.join("\n"), /✓ completed\s+#t4\s+Task 5/);
+  assert.match(advanceLines.join("\n"), /↳ Finished task five · active 1m5s/, "advance shows completion information for the task named by args.id");
+  assert.doesNotMatch(advanceLines.join("\n"), /#t(?:[0-2]|14)\b/);
+  assert.equal(advanceLines.filter((line) => /#t\d+/.test(line)).length, 8, "advance reserves two of eight slots for recent completed tasks");
+  assert.match(advanceLines.join("\n"), /↑ 3 earlier tasks/);
+  assert.match(advanceLines.join("\n"), /↓ 3 later tasks/);
+
+  const tailAdvanceTasks = todoTasks.map((task, index) => ({
+    ...task,
+    status: index < 12 ? "completed" : index === 12 ? "in_progress" : index === 14 ? "deleted" : "pending",
+  }));
+  const tailAdvanceLines = renderTodoResult({
+    content: [{ type: "text", text: "Completed #t11. Activated #t12." }],
+    details: { action: "advance", tasks: tailAdvanceTasks },
+  }, { expanded: false, isPartial: false }, todoTheme, { args: { action: "advance" } }).render(100);
+  assert.equal(tailAdvanceLines.filter((line) => /#t\d+/.test(line)).length, 4);
+  assert.match(tailAdvanceLines.join("\n"), /#t10.*Task 11/);
+  assert.match(tailAdvanceLines.join("\n"), /#t11.*Task 12/);
+  assert.match(tailAdvanceLines.join("\n"), /#t12.*Task 13/);
+  assert.match(tailAdvanceLines.join("\n"), /#t13.*Task 14/);
+  assert.equal(tailAdvanceLines.filter((line) => /✓ completed/.test(line)).length, 2);
+  assert.match(tailAdvanceLines.join("\n"), /↑ 10 earlier tasks/);
+  assert.doesNotMatch(tailAdvanceLines.join("\n"), /later tasks/);
+
+  const allCompletedTasks = todoTasks.map((task, index) => ({
+    ...task,
+    status: "completed",
+    summary: index === 13 ? "Finished\tpenultimate\u001b[31m" : index === 14 ? "Finished final task" : undefined,
+    durationMs: index === 13 ? 123_000 : index === 14 ? 3_600_000 : undefined,
+    completedAt: index + 1,
+  }));
+  const allCompletedComponent = renderTodoResult({
+    content: [{ type: "text", text: "Completed #t14. All tasks completed." }],
+    details: { action: "advance", tasks: allCompletedTasks },
+  }, { expanded: false, isPartial: false }, todoTheme, { args: { action: "advance" } });
+  const allCompletedLines = allCompletedComponent.render(500);
+  assert.match(allCompletedLines[0], /0 remaining.*15 done/);
+  assert.match(allCompletedLines.join("\n"), /✓ all tasks complete/);
+  assert.doesNotMatch(
+    allCompletedLines.join("\n"),
+    /✓ completed|Task 14|Task 15|Finished penultimate|Finished final task/,
+    "terminal advance omits individual completed-task rows and details",
+  );
+  assert.doesNotMatch(allCompletedLines.join("\n"), /Task time · Y=time · X=task/);
+  const yRows = allCompletedLines.filter((line) => line.includes("┤"));
+  assert.equal(yRows.length, 4, "duration chart has a bounded four-level Y axis");
+  assert.match(yRows[0], /1h\s+┤/);
+  assert.equal((yRows[0].match(/█/g) ?? []).length, 1, "only the longest task reaches the top tick");
+  assert.equal((yRows[3].match(/█/g) ?? []).length, 2, "short positive durations retain a visible minimum column");
+  assert.ok(allCompletedLines.some((line) => /0s\s+┼\s+─+/.test(line)), "chart renders the zero baseline");
+  assert.ok(allCompletedLines.some((line) => /#t0.*#t13.*#t14/.test(line)), "X axis renders task sequence labels");
+  assert.doesNotMatch(allCompletedLines.join(""), /[\r\n\t\x1b]/);
+  const compactChartLines = allCompletedComponent.render(70);
+  assert.equal(compactChartLines.filter((line) => line.includes("┼")).length, 2, "overflowing tasks split into aligned chart bands");
+  assert.ok(compactChartLines.every((line) => visibleWidth(line) <= 70));
+  setTodoDurationChartEnabled(false);
+  const hiddenChartLines = allCompletedComponent.render(100);
+  assert.match(hiddenChartLines.join("\n"), /✓ all tasks complete/);
+  assert.doesNotMatch(hiddenChartLines.join("\n"), /[┤┼█]/, "Cockpit can hide an already-rendered terminal advance chart");
+  setTodoDurationChartEnabled(true);
+  for (let width = 1; width <= 120; width++) {
+    for (const line of renderTodoResult({
+      content: [{ type: "text", text: "Completed #t14. All tasks completed." }],
+      details: { action: "advance", tasks: allCompletedTasks },
+    }, { expanded: false, isPartial: false }, todoTheme, { args: { action: "advance", id: "t14" } }).render(width)) {
+      assert.ok(visibleWidth(line) <= width, `final chart width ${width}: ${line}`);
+    }
+  }
+  const ansiTodoTheme = {
+    fg: (_name: string, text: string) => `\x1b[31m${text}\x1b[0m`,
+    bold: (text: string) => `\x1b[1m${text}\x1b[22m`,
+  };
+  const ansiCompletedLines = renderTodoResult({
+    content: [{ type: "text", text: "Completed #t14. All tasks completed." }],
+    details: { action: "advance", tasks: allCompletedTasks },
+  }, { expanded: false, isPartial: false }, ansiTodoTheme, { args: { action: "advance", id: "t14" } }).render(500);
+  assert.ok(ansiCompletedLines.some((line) => line.includes("\x1b[31m█\x1b[0m")), "ANSI-colored bars render without falling back to raw result text");
+  assert.ok(ansiCompletedLines.every((line) => visibleWidth(line) <= 500));
+
+  const blockedSummaryLines = renderTodoResult({
+    content: [{ type: "text", text: "Blocked task" }],
+    details: {
+      action: "list",
+      tasks: [{ id: "blocked", subject: "Waiting", status: "blocked", blockedBy: ["1", "#upstream"] }],
+    },
+  }, { expanded: false, isPartial: false }, todoTheme, { args: { action: "list" } }).render(100);
+  assert.doesNotMatch(blockedSummaryLines[0], /blocked/, "Todo headers omit blocked counts and member noise");
+  assert.match(blockedSummaryLines.join("\n"), /! blocked.*#blocked.*Waiting.*← #1, #upstream/, "blocked rows show dependency IDs once with # sequence labels");
 
   let permissionPrompts = 0;
   const ctx = {
@@ -657,7 +942,7 @@ test("teammate tool_result persistence backfills graph task names from progress"
         return () => undefined;
       },
     });
-    registerMaestroExtension(api);
+    registerRootMaestroExtension(api);
 
     const toolResultHandlers = handlers.get("tool_result") ?? [];
     assert.ok(toolResultHandlers.length > 0, "tool_result hook must be registered");
@@ -729,7 +1014,7 @@ test("teammate complete event listener persists background structured results", 
         return () => undefined;
       },
     });
-    registerMaestroExtension(api);
+    registerRootMaestroExtension(api);
 
     // GUI forwarder + persistence listener both subscribe to the completion event.
     const completeHandlers = handlers.get("teammate:complete") ?? [];
@@ -764,10 +1049,13 @@ test("teammate complete event listener persists background structured results", 
 
 test("teammate child registers interaction, local Bash, and parent-permission surfaces", async () => {
   const tools: ToolDefinition[] = [];
+  const active: string[] = [];
   const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
   const api = new Proxy({} as ExtensionAPI, {
     get(_target, property) {
-      if (property === "registerTool") return (tool: ToolDefinition) => { tools.push(tool); };
+      if (property === "registerTool") return (tool: ToolDefinition) => { tools.push(tool); active.push(tool.name); };
+      if (property === "getActiveTools") return () => [...active];
+      if (property === "setActiveTools") return (names: string[]) => { active.splice(0, active.length, ...names); };
       if (property === "events") return { on: () => () => undefined, emit: () => undefined };
       if (property === "on") return (event: string, handler: (...args: unknown[]) => unknown) => {
         const list = handlers.get(event) ?? [];
@@ -787,9 +1075,38 @@ test("teammate child registers interaction, local Bash, and parent-permission su
     else process.env.PI_TEAMMATE_CHILD = previous;
   }
 
-  assert.deepEqual(tools.map((tool) => tool.name), [...MAESTRO_CHILD_TOOL_NAMES]);
+  assert.deepEqual(
+    tools.map((tool) => tool.name),
+    MAESTRO_CHILD_TOOL_NAMES.filter((name) => name !== "new_context"),
+  );
+  assert.ok(tools.some((tool) => tool.name === "session_history"));
+  assert.equal(tools.some((tool) => tool.name === "compact_history"), false);
+  assert.equal(tools.some((tool) => tool.name === "new_context"), false);
+  const childTodo = tools.find((tool) => tool.name === "todo");
+  assert.match(childTodo?.description ?? "", /immediately finish it with `todo advance`/);
+  assert.match(childTodo?.description ?? "", /optional resourceUris\/handoff/);
+  assert.match(JSON.stringify(childTodo?.parameters), /advance/);
+  const childTodoGuidelines = childTodo?.promptGuidelines?.join("\n") ?? "";
+  assert.match(childTodoGuidelines, /immediately when your active task finishes/);
+  assert.match(childTodoGuidelines, /never defer several completions until your final answer/);
+  assert.match(childTodoGuidelines, /durable Todo\.handoff for up to 3 ordered next steps/);
+  assert.match(childTodoGuidelines, /required, conditional with an explicit trigger, skip, or unknown/);
+  assert.match(childTodoGuidelines, /for final or blocked work, explicitly clear stale nextSteps/);
+  assert.match(childTodoGuidelines, /actor-scoped/);
+  assert.match(childTodoGuidelines, /\[context-pressure-advisory\]/);
+  assert.match(childTodoGuidelines, /task activated in that same result/);
+  assert.match(childTodoGuidelines, /standalone new_context tool/);
+  assert.match(childTodoGuidelines, /cannot change the completed advance retroactively/);
+  assert.match(childTodoGuidelines, /critical makes it a priority before beginning the next Todo/);
+  assert.match(childTodoGuidelines, /never infer a pressure reminder without a Todo completion checkpoint/);
+  const workflowMirrorSkill = readFileSync(join(import.meta.dirname, "../../../.pi/skills/maestro/SKILL.md"), "utf8");
+  assert.match(workflowMirrorSkill, /Advance only with `todo\(\{ action: "next" \}\)`/);
   assert.deepEqual([...handlers.keys()], [
+    "tool_result",
+    "session_shutdown",
     "session_start",
+    "before_agent_start",
+    "agent_start",
     "tool_call",
     "context",
     "before_provider_request",
@@ -797,10 +1114,10 @@ test("teammate child registers interaction, local Bash, and parent-permission su
     "agent_settled",
     "session_before_compact",
     "session_compact",
-    "session_shutdown",
+    "session_compact_failed",
   ]);
-  assert.equal(handlers.get("tool_call")?.length, 2, "compaction guard precedes child permission handling");
-  assert.equal(handlers.has("before_agent_start"), false, "child must not own parent Goal/Todo/Workflow startup");
+  assert.equal(handlers.get("tool_call")?.length, 3, "compaction and search guards precede child permission handling");
+  assert.equal(handlers.get("before_agent_start")?.length, 1, "child only uses before_agent_start to sync the gated new-context tool");
   let providerAborts = 0;
   const providerCtx = {
     cwd: "D:/workspace",
@@ -820,6 +1137,7 @@ test("teammate child registers interaction, local Bash, and parent-permission su
   assert.equal(guardedPayload, undefined, "child aborts invalid thinking instead of degrading it");
   assert.equal(providerAborts, 1);
   await handlers.get("session_start")?.[0]?.({ reason: "new" }, providerCtx);
+  assert.equal(active.includes("compact_history"), false, "enabling New Context must not expose the legacy tool name");
   const structuredOutputDecision = await handlers.get("tool_call")?.[1]?.({
     type: "tool_call",
     toolName: "structured_output",
@@ -893,14 +1211,16 @@ test("teammate child registers interaction, local Bash, and parent-permission su
   assert.match(settledFailureNotifications[0] ?? "", /Child settled context compaction failed/);
 });
 
-test("intelligence shutdown awaits both managers and contains cleanup failures", async () => {
+test("intelligence shutdown closes browser entries before the process-owned bridge and contains cleanup failures", async () => {
   const calls: string[] = [];
   await shutdownIntelligenceTools({
     lsp: { async shutdown() { await new Promise((resolve) => setTimeout(resolve, 10)); calls.push("lsp"); } },
     browser: { async closeAll() { calls.push("browser"); throw new Error("close failed"); } },
+    bridge: { async shutdown() { calls.push("bridge"); } },
     computerUse: { async shutdown() { calls.push("computer_use"); } },
   }, 100);
-  assert.deepEqual(calls.sort(), ["browser", "computer_use", "lsp"]);
+  assert.deepEqual([...calls].sort(), ["bridge", "browser", "computer_use", "lsp"]);
+  assert.ok(calls.indexOf("bridge") > calls.indexOf("browser"), "owned extension tabs must close before bridge shutdown");
 });
 
 function statuslessWorkflowAttachSnapshot(
